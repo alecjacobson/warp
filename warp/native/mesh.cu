@@ -265,7 +265,8 @@ uint64_t wp_mesh_create_device(
     int support_winding_number,
     int constructor_type,
     int* groups,
-    int bvh_leaf_size
+    int bvh_leaf_size,
+    int adaptive_world_id_width
 )
 {
     ContextGuard guard(context);
@@ -330,7 +331,8 @@ uint64_t wp_mesh_create_device(
 #endif
     {
         if (!wp::bvh_create_device(
-                mesh.context, mesh.lowers, mesh.uppers, num_tris, constructor_type, groups, bvh_leaf_size, mesh.bvh
+                mesh.context, mesh.lowers, mesh.uppers, num_tris, constructor_type, groups, bvh_leaf_size,
+                adaptive_world_id_width, mesh.bvh
             )) {
             wp_mesh_free_device_allocations(mesh, mesh_device);
             return 0;
