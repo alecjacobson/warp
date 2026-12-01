@@ -875,6 +875,12 @@ The gradient wrapper can also be stored in a variable and called later:
         grad_square = wp.grad(square)
         grad_x[tid] = grad_square(x[tid])
 
+When you need both the function value and its gradients, use :func:`value_and_grad()`.
+Unpack the value first, followed by one gradient per input in argument order.
+For example, ``value, dy, dx = wp.value_and_grad(wp.atan2)(y, x)`` gives the
+angle and its two partial derivatives. The same usage contexts and limitations
+as :func:`grad()` apply to every returned value.
+
 Usage Contexts
 ^^^^^^^^^^^^^^
 

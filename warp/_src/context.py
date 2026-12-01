@@ -1888,21 +1888,18 @@ def func_replay(forward_fn):
 
 
 class GradWrapper:
-    """Wrapper returned by warp.grad() that enables function gradient computation in the forward pass.
+    """Static handle for an in-kernel gradient call."""
 
-    When this wrapper is called with the same arguments as the original function,
-    it generates code that computes the gradient of the function's outputs with
-    respect to its inputs, assuming an adjoint return value of 1.0.
-
-    This class should not be instantiated directly. Use ``warp.grad(func)`` instead.
-    """
-
-    def __init__(self, func: Function):
+    def __init__(self, func: Function, *, return_value: bool = False):
         self.func = func
+        self.return_value = return_value
+
+    @property
+    def name(self):
+        return "value_and_grad" if self.return_value else "grad"
 
     def __call__(self, *args, **kwargs):
-        # This should never be called at Python runtime
-        raise RuntimeError("grad() wrapper can only be called inside Warp kernels and functions.")
+        raise RuntimeError(f"{self.name}() wrapper can only be called inside Warp kernels and functions.")
 
     def __repr__(self):
         return f"GradWrapper({self.func.key})"
@@ -1968,6 +1965,36 @@ def grad(func: Callable) -> GradWrapper:
         return GradWrapper(func)
 
     raise TypeError(f"grad() expects a Warp function, got {type(func)}")
+
+
+def value_and_grad(func: Callable) -> GradWrapper:
+    """Return a callable that evaluates a Warp function and its input gradients together.
+
+    Args:
+        func: A single-output Warp function or differentiable built-in.
+
+    Returns:
+        A callable for use inside Warp kernels and functions. Its flat tuple contains
+        the function value followed by the gradients from :func:`warp.grad` in input
+        order. Parameters annotated with :class:`warp.Function` have no gradient entry.
+        Both the value and the gradients are treated as constants during automatic
+        differentiation. The callable can also be used inside :func:`warp.func_grad`.
+
+    Example:
+        >>> @wp.kernel(enable_backward=False)
+        ... def evaluate(x: wp.array[float], out: wp.array[float]):
+        ...     value, dx = wp.value_and_grad(wp.sqrt)(x[0])
+        ...     out[0] = value
+        ...     out[1] = dx
+        >>> out = wp.empty(2, dtype=float)
+        >>> wp.launch(evaluate, dim=1, inputs=[wp.array([4.0], dtype=float), out])
+        >>> out.numpy().tolist()
+        [2.0, 0.25]
+    """
+    if isinstance(func, Function):
+        return GradWrapper(func, return_value=True)
+
+    raise TypeError(f"value_and_grad() expects a Warp function, got {type(func)}")
 
 
 def kernel(
@@ -3463,9 +3490,12 @@ class ModuleHasher:
         return ch.digest()
 
     def get_binding_bytes(self, obj) -> bytes:
-        """Identify the function, ``wp.grad()`` handle, or type that a name denotes."""
+        """Identify the function, gradient handle or handle factory, or type that a name denotes."""
         if isinstance(obj, GradWrapper):
-            return b"grad:" + self.get_binding_bytes(obj.func)
+            # the handle's mode changes the generated return type
+            return bytes(obj.name, "utf-8") + b":" + self.get_binding_bytes(obj.func)
+        if obj is grad or obj is value_and_grad:
+            return bytes(obj.__name__, "utf-8")
         if isinstance(obj, Function):
             if obj.is_builtin():
                 return self.hash_builtin_function(obj)
@@ -3566,6 +3596,8 @@ class ModuleBuilder:
         """Build the kernels and every function they reach, starting from an empty builder state."""
         self.functions: dict[Function, None] = {}  # functions built so far, callees before callers (ordered set)
         self.wp_grad_targets: set[Function] = set()  # Functions requested by wp.grad() in this build.
+        self.adjoint_declarations: set[Function] = set()  # Adjoints called from another custom adjoint.
+        self.value_and_grad_targets: set[Function] = set()  # Generated adjoints that also return their replayed value.
         self.structs: dict[warp._src.codegen.Struct, None] = {}  # structs to emit, in dependency order (ordered set)
         self.native_types: dict[type, None] = {}  # native types whose layout the generated code checks (ordered set)
         self.deferred_functions: list[Function] = []  # custom gradient and replay functions, built after the kernels
@@ -3997,6 +4029,8 @@ class ModuleBuilder:
                     forward_only=forward_only,
                     reverse_only=reverse_only,
                     inline_hint=func.inline_hint,
+                    return_replay_value=func in self.value_and_grad_targets,
+                    declare_adjoint=func in self.adjoint_declarations,
                 )
             else:
                 source += warp._src.codegen.codegen_snippet(
@@ -4005,6 +4039,7 @@ class ModuleBuilder:
                     snippet=func.native_snippet,
                     adj_snippet=func.adj_native_snippet,
                     replay_snippet=func.replay_snippet,
+                    declare_adjoint=func in self.adjoint_declarations,
                     forward_only=forward_only,
                     reverse_only=reverse_only,
                 )

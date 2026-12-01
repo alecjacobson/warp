@@ -341,6 +341,75 @@ def test_grad(test, device):
 
 
 @wp.func
+def scaled_piecewise(op: wp.Function, x: float, scale: float):
+    if x < 0.0:
+        return x + scale
+    return op(x) * scale
+
+
+@wp.func
+def eval_piecewise(x: float):
+    evaluate = wp.value_and_grad(scaled_piecewise)
+    value, dx, ds = evaluate(square, x, scale=3.0)
+    return wp.vec3(value, dx, ds)
+
+
+@wp.kernel(enable_backward=False)
+def value_and_grad_kernel():
+    wp.expect_eq(eval_piecewise(-2.0), wp.vec3(1.0, 1.0, 1.0))
+    wp.expect_eq(eval_piecewise(2.0), wp.vec3(12.0, 12.0, 4.0))
+
+    root, dx = wp.value_and_grad(wp.sqrt)(4.0)
+    wp.expect_eq(root, 2.0)
+    wp.expect_eq(dx, 0.25)
+    sine, slope = wp.value_and_grad(wp.sin)(0.0)
+    wp.expect_eq(sine, 0.0)
+    wp.expect_eq(slope, 1.0)
+
+
+@wp.func
+def counted_square(x: float, counter: wp.array[int]):
+    wp.atomic_add(counter, 0, 1)
+    return x * x
+
+
+@wp.func
+def record_input(x: float, counter: wp.array[int]):
+    counter[1] = int(x)
+    return x
+
+
+@wp.func_grad(counted_square)
+def adj_counted_square(x: float, counter: wp.array[int], adj_ret: float):
+    value, dx = wp.value_and_grad(square)(x)
+    # This forward store is omitted in record_input's adjoint replay.
+    recorded, _, _dc = wp.value_and_grad(record_input)(x, counter)
+    wp.adjoint[x] += (value + dx + recorded) * adj_ret
+
+
+@wp.func
+def counted_energy(x: float, counter: wp.array[int]):
+    return counted_square(x, counter) + x
+
+
+@wp.kernel(enable_backward=False)
+def counted_energy_kernel(counter: wp.array[int]):
+    value, dx, _dc = wp.value_and_grad(counted_energy)(2.0, counter)
+    wp.expect_eq(value, 6.0)
+    wp.expect_eq(dx, 11.0)
+
+    v, g, _ = wp.value_and_grad(counted_square)(3.0, counter)
+    wp.expect_eq(v, 9.0)
+    wp.expect_eq(g, 18.0)
+
+
+def test_value_and_grad_evaluation_count(test, device):
+    counter = wp.zeros(2, dtype=int, device=device)
+    wp.launch(counted_energy_kernel, dim=1, inputs=[counter], device=device)
+    np.testing.assert_array_equal(counter.numpy(), [2, 3])
+
+
+@wp.func
 def scaled_by(op: wp.Function, x: float, scale: float):
     return op(x) * scale
 
@@ -630,6 +699,35 @@ class TestFunc(unittest.TestCase):
             finally:
                 printed = capture.end()
             self.assertEqual(tuple(printed.split()), expected)
+
+    def test_value_and_grad_specialization_cache(self):
+        def make_kernel(op):
+            @wp.kernel(enable_backward=False, module="unique")
+            def evaluate(out: wp.array[float]):
+                handle = wp.value_and_grad(scaled_piecewise)
+                value, dx, _ = handle(op, 2.0, 3.0)
+                out[0] = value
+                out[1] = dx
+
+            return evaluate
+
+        out = wp.empty(2, dtype=float, device="cpu")
+        for op, expected in ((square, [12.0, 12.0]), (cube, [24.0, 36.0])):
+            wp.launch(make_kernel(op), dim=1, inputs=[out], device="cpu")
+            np.testing.assert_array_equal(out.numpy(), expected)
+
+    def test_value_and_grad_invalid_target(self):
+        with self.assertRaisesRegex(TypeError, "expects a Warp function"):
+            wp.value_and_grad(math.sin)
+        with self.assertRaisesRegex(RuntimeError, "inside Warp kernels and functions"):
+            wp.value_and_grad(square)(2.0)
+
+        @wp.kernel(enable_backward=False, module="unique")
+        def invalid():
+            wp.value_and_grad(multi_valued_func)(1.0, 2.0)
+
+        with self.assertRaisesRegex(wp.WarpCodegenError, "requires a single return value"):
+            wp.load_module(module=invalid.module, device="cpu")
 
     def test_func_decorator_does_not_retain_caller(self):
         """Release unrelated caller objects without relying on cyclic collection."""
@@ -948,6 +1046,10 @@ add_function_test(
 )
 add_kernel_test(
     TestFunc, kernel=test_return_annotation_none, name="test_return_annotation_none", dim=1, devices=devices
+)
+add_kernel_test(TestFunc, kernel=value_and_grad_kernel, name="test_value_and_grad", dim=1, devices=devices)
+add_function_test(
+    TestFunc, func=test_value_and_grad_evaluation_count, name="test_value_and_grad_evaluation_count", devices=devices
 )
 add_function_test(TestFunc, func=test_grad, name="test_grad", devices=devices)
 add_function_test(TestFunc, func=test_grad_in_func_grad, name="test_grad_in_func_grad", devices=devices)

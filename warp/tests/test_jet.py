@@ -952,6 +952,7 @@ def spring_hessian_vector_in_kernel(
     x1: wp.array[wp.vec3],
     d0: wp.array[wp.vec3],
     d1: wp.array[wp.vec3],
+    derivative: wp.array[float],
     hv_directional: wp.array2d[wp.vec3],
     hv_seeded: wp.array2d[wp.vec3],
 ):
@@ -959,7 +960,8 @@ def spring_hessian_vector_in_kernel(
 
     # Reverse mode taken inside the kernel over a first-order jet: no tape and no
     # global .grad array.
-    g0, g1, _a, _b = wp.grad(spring_directional_derivative)(x0[i], x1[i], d0[i], d1[i])
+    value, g0, g1, _a, _b = wp.value_and_grad(spring_directional_derivative)(x0[i], x1[i], d0[i], d1[i])
+    derivative[i] = value
     hv_directional[i, 0] = g0
     hv_directional[i, 1] = g1
 
@@ -971,7 +973,7 @@ def spring_hessian_vector_in_kernel(
 
 
 def test_jet_in_kernel_grad_hessian_vector(test, device):
-    """Check wp.grad inside a kernel over first-order jets gives the Hessian-vector product."""
+    """Check the directional derivative and Hessian-vector product from a first-order jet."""
     x0_np = np.array([[0.0, 0.0, 0.0], [1.0, 2.0, -1.0]], dtype=np.float32)
     x1_np = np.array([[2.0, 0.0, 0.0], [1.0, 2.0, 2.0]], dtype=np.float32)
     d0_np = np.array([[1.0, -2.0, 0.5], [0.0, 1.0, 1.0]], dtype=np.float32)
@@ -982,16 +984,21 @@ def test_jet_in_kernel_grad_hessian_vector(test, device):
     expected = np.einsum("mij,mj->mi", hess_np, np.concatenate((d0_np, d1_np), axis=1))
 
     arrays = [wp.array(a, dtype=wp.vec3, device=device) for a in (x0_np, x1_np, d0_np, d1_np)]
+    derivative = wp.empty(m, dtype=float, device=device)
     hv_directional = wp.zeros((m, 2), dtype=wp.vec3, device=device)
     hv_seeded = wp.zeros((m, 2), dtype=wp.vec3, device=device)
     wp.launch(
         spring_hessian_vector_in_kernel,
         dim=m,
         inputs=arrays,
-        outputs=[hv_directional, hv_seeded],
+        outputs=[derivative, hv_directional, hv_seeded],
         device=device,
     )
 
+    delta = x1_np - x0_np
+    length = np.linalg.norm(delta, axis=1)
+    expected_derivative = (1.0 - 1.0 / length) * np.sum(delta * (d1_np - d0_np), axis=1)
+    np.testing.assert_allclose(derivative.numpy(), expected_derivative)
     np.testing.assert_allclose(hv_directional.numpy().reshape(m, 6), expected, rtol=1.0e-4, atol=1.0e-5)
     np.testing.assert_allclose(hv_seeded.numpy().reshape(m, 6), expected, rtol=1.0e-4, atol=1.0e-5)
 
