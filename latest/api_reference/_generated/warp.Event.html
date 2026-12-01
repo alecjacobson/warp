@@ -8,7 +8,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
-    <title>warp.Event &#8212; Warp 1.20.0.dev0</title>
+    <title>warp.Event &#8212; Warp 1.21.0.dev0</title>
   
   
   
@@ -43,7 +43,7 @@
 
 
 
-    <script src="../../_static/documentation_options.js?v=1cb47380"></script>
+    <script src="../../_static/documentation_options.js?v=6078d90f"></script>
     <script src="../../_static/doctools.js?v=fd6eb6e6"></script>
     <script src="../../_static/sphinx_highlight.js?v=6ffebe34"></script>
     <script src="../../_static/clipboard.min.js?v=a7894cd8"></script>
@@ -70,7 +70,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.20.0.dev0" />
+  <meta name="docsearch:version" content="1.21.0.dev0" />
   
     
     <script src="../../_static/searchtools.js"></script>
@@ -147,11 +147,11 @@
       
     
     
-    <img src="../../_static/nvidia-logo-horiz-rgb-blk-for-screen.svg" class="logo__image only-light" alt="Warp 1.20.0.dev0 - Home"/>
-    <img src="../../_static/nvidia-logo-horiz-rgb-wht-for-screen.svg" class="logo__image only-dark pst-js-only" alt="Warp 1.20.0.dev0 - Home"/>
+    <img src="../../_static/nvidia-logo-horiz-rgb-blk-for-screen.svg" class="logo__image only-light" alt="Warp 1.21.0.dev0 - Home"/>
+    <img src="../../_static/nvidia-logo-horiz-rgb-wht-for-screen.svg" class="logo__image only-dark pst-js-only" alt="Warp 1.21.0.dev0 - Home"/>
   
   
-    <p class="title logo__title">Warp 1.20.0.dev0</p>
+    <p class="title logo__title">Warp 1.21.0.dev0</p>
   
 </a></div>
     
@@ -291,11 +291,11 @@
       
     
     
-    <img src="../../_static/nvidia-logo-horiz-rgb-blk-for-screen.svg" class="logo__image only-light" alt="Warp 1.20.0.dev0 - Home"/>
-    <img src="../../_static/nvidia-logo-horiz-rgb-wht-for-screen.svg" class="logo__image only-dark pst-js-only" alt="Warp 1.20.0.dev0 - Home"/>
+    <img src="../../_static/nvidia-logo-horiz-rgb-blk-for-screen.svg" class="logo__image only-light" alt="Warp 1.21.0.dev0 - Home"/>
+    <img src="../../_static/nvidia-logo-horiz-rgb-wht-for-screen.svg" class="logo__image only-dark pst-js-only" alt="Warp 1.21.0.dev0 - Home"/>
   
   
-    <p class="title logo__title">Warp 1.20.0.dev0</p>
+    <p class="title logo__title">Warp 1.21.0.dev0</p>
   
 </a>
 
@@ -397,7 +397,7 @@
 <li class="toctree-l1"><a class="reference internal" href="../../user_guide/basics.html">Basics</a></li>
 <li class="toctree-l1"><a class="reference internal" href="../../user_guide/runtime.html">Runtime</a></li>
 <li class="toctree-l1 has-children"><a class="reference internal" href="../../user_guide/differentiability.html">Differentiability</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
-<li class="toctree-l2"><a class="reference internal" href="../../user_guide/forward_mode_jets.html">Forward-Mode Jets</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../user_guide/forward_mode_jets.html">Forward-mode jets</a></li>
 </ul>
 </details></li>
 <li class="toctree-l1 has-children"><a class="reference internal" href="../../user_guide/programming_model.html">Programming Model</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
@@ -410,6 +410,8 @@
 <li class="toctree-l1 has-children"><a class="reference internal" href="../../user_guide/interoperability.html">Interoperability</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
 <li class="toctree-l2"><a class="reference internal" href="../../user_guide/interoperability/pytorch.html">PyTorch Interoperability</a></li>
 <li class="toctree-l2"><a class="reference internal" href="../../user_guide/interoperability/jax.html">JAX Interoperability</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../user_guide/interoperability/array_function_overrides.html">Array Function Overrides</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../user_guide/interoperability/cutile.html">cuTile Python Interoperability</a></li>
 </ul>
 </details></li>
 <li class="toctree-l1 has-children"><a class="reference internal" href="../../user_guide/execution_and_performance.html">Execution and Performance</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
@@ -512,7 +514,16 @@
 <h1>warp.Event<a class="headerlink" href="#warp-event" title="Link to this heading">#</a></h1>
 <dl class="py class">
 <dt class="sig sig-object py" id="warp.Event">
-<span class="property"><span class="k"><span class="pre">class</span></span><span class="w"> </span></span><span class="sig-prename descclassname"><span class="pre">warp.</span></span><span class="sig-name descname"><span class="pre">Event</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="o"><span class="pre">*</span></span><span class="n"><span class="pre">args</span></span></em>, <em class="sig-param"><span class="o"><span class="pre">**</span></span><span class="n"><span class="pre">kwargs</span></span></em><span class="sig-paren">)</span><a class="reference external" href="https://github.com/NVIDIA/warp/blob/main/warp/_src/context.py#L5697-L5815"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#warp.Event" title="Link to this definition">#</a></dt>
+<span class="property"><span class="k"><span class="pre">class</span></span><span class="w"> </span></span><span class="sig-prename descclassname"><span class="pre">warp.</span></span><span class="sig-name descname"><span class="pre">Event</span></span><span class="sig-paren">(</span>
+
+<dl>
+<dd><em class="sig-param"><span class="n"><span class="pre">device</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">cuda_event</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">enable_timing</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">False</span></span></em>,</dd>
+<dd><em class="sig-param"><span class="n"><span class="pre">interprocess</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">False</span></span></em>,</dd>
+</dl>
+
+<span class="sig-paren">)</span><a class="reference external" href="https://github.com/NVIDIA/warp/blob/main/warp/_src/context.py#L5767-L5885"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#warp.Event" title="Link to this definition">#</a></dt>
 <dd><p>A CUDA event that can be recorded onto a stream.</p>
 <p>Events can be used for device-side synchronization, which do not block
 the host thread.</p>
@@ -520,15 +531,15 @@ the host thread.</p>
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span></dt>
 <dd class="field-odd"><ul class="simple">
-<li><p><strong>device</strong> – The CUDA device whose streams this event may be recorded onto.
+<li><p><strong>device</strong> (<a class="reference internal" href="warp.Device.html#warp.Device" title="warp._src.context.Device"><em>Device</em></a><em> | </em><a class="reference external" href="https://docs.python.org/3/builtins/stdtypes.html#str" title="(in Python v3.15)"><em>str</em></a><em> | </em><em>None</em>) – The CUDA device whose streams this event may be recorded onto.
 If <code class="docutils literal notranslate"><span class="pre">None</span></code>, then the current default device will be used.</p></li>
 <li><p><strong>cuda_event</strong> – A pointer to a previously allocated CUDA event. If
 <cite>None</cite>, then a new event will be allocated on the associated device.</p></li>
-<li><p><strong>enable_timing</strong> – If <code class="docutils literal notranslate"><span class="pre">True</span></code> this event will record timing data.
+<li><p><strong>enable_timing</strong> (<a class="reference internal" href="warp.bool.html#warp.bool" title="warp.bool"><em>bool</em></a>) – If <code class="docutils literal notranslate"><span class="pre">True</span></code> this event will record timing data.
 <a class="reference internal" href="warp.get_event_elapsed_time.html#warp.get_event_elapsed_time" title="warp.get_event_elapsed_time"><code class="xref py py-func docutils literal notranslate"><span class="pre">get_event_elapsed_time()</span></code></a> can be used to measure the
 time between two events created with <code class="docutils literal notranslate"><span class="pre">enable_timing=True</span></code> and
 recorded onto streams.</p></li>
-<li><p><strong>interprocess</strong> – If <code class="docutils literal notranslate"><span class="pre">True</span></code> this event may be used as an interprocess event.</p></li>
+<li><p><strong>interprocess</strong> (<a class="reference internal" href="warp.bool.html#warp.bool" title="warp.bool"><em>bool</em></a>) – If <code class="docutils literal notranslate"><span class="pre">True</span></code> this event may be used as an interprocess event.</p></li>
 </ul>
 </dd>
 <dt class="field-even">Raises<span class="colon">:</span></dt>
@@ -559,7 +570,7 @@ recorded onto streams.</p></li>
 </div>
 <dl class="py class">
 <dt class="sig sig-object py" id="warp.Event.Flags">
-<span class="property"><span class="k"><span class="pre">class</span></span><span class="w"> </span></span><span class="sig-name descname"><span class="pre">Flags</span></span><a class="reference external" href="https://github.com/NVIDIA/warp/blob/main/warp/_src/context.py#L5705-L5709"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#warp.Event.Flags" title="Link to this definition">#</a></dt>
+<span class="property"><span class="k"><span class="pre">class</span></span><span class="w"> </span></span><span class="sig-name descname"><span class="pre">Flags</span></span><a class="reference external" href="https://github.com/NVIDIA/warp/blob/main/warp/_src/context.py#L5775-L5779"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#warp.Event.Flags" title="Link to this definition">#</a></dt>
 <dd><dl class="py attribute">
 <dt class="sig sig-object py" id="warp.Event.Flags.DEFAULT">
 <span class="sig-name descname"><span class="pre">DEFAULT</span></span><span class="property"><span class="w"> </span><span class="p"><span class="pre">=</span></span><span class="w"> </span><span class="pre">0</span></span><a class="headerlink" href="#warp.Event.Flags.DEFAULT" title="Link to this definition">#</a></dt>
@@ -584,7 +595,7 @@ recorded onto streams.</p></li>
 
 <dl class="py method">
 <dt class="sig sig-object py" id="warp.Event.ipc_handle">
-<span class="sig-name descname"><span class="pre">ipc_handle</span></span><span class="sig-paren">(</span><span class="sig-paren">)</span><a class="reference external" href="https://github.com/NVIDIA/warp/blob/main/warp/_src/context.py#L5762-L5794"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#warp.Event.ipc_handle" title="Link to this definition">#</a></dt>
+<span class="sig-name descname"><span class="pre">ipc_handle</span></span><span class="sig-paren">(</span><span class="sig-paren">)</span><a class="reference external" href="https://github.com/NVIDIA/warp/blob/main/warp/_src/context.py#L5832-L5864"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#warp.Event.ipc_handle" title="Link to this definition">#</a></dt>
 <dd><p>Return a CUDA IPC handle of the event as a 64-byte <code class="docutils literal notranslate"><span class="pre">bytes</span></code> object.</p>
 <p>The event must have been created with <code class="docutils literal notranslate"><span class="pre">interprocess=True</span></code> in order to
 obtain a valid interprocess handle.</p>
@@ -607,7 +618,7 @@ obtain a valid interprocess handle.</p>
 
 <dl class="py property">
 <dt class="sig sig-object py" id="warp.Event.is_complete">
-<span class="property"><span class="k"><span class="pre">property</span></span><span class="w"> </span></span><span class="sig-name descname"><span class="pre">is_complete</span></span><span class="property"><span class="p"><span class="pre">:</span></span><span class="w"> </span><a class="reference internal" href="warp.bool.html#warp.bool" title="warp.bool"><span class="pre">bool</span></a></span><a class="reference external" href="https://github.com/NVIDIA/warp/blob/main/warp/_src/context.py#L5796-L5805"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#warp.Event.is_complete" title="Link to this definition">#</a></dt>
+<span class="property"><span class="k"><span class="pre">property</span></span><span class="w"> </span></span><span class="sig-name descname"><span class="pre">is_complete</span></span><span class="property"><span class="p"><span class="pre">:</span></span><span class="w"> </span><a class="reference internal" href="warp.bool.html#warp.bool" title="warp.bool"><span class="pre">bool</span></a></span><a class="reference external" href="https://github.com/NVIDIA/warp/blob/main/warp/_src/context.py#L5866-L5875"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#warp.Event.is_complete" title="Link to this definition">#</a></dt>
 <dd><p>A boolean indicating whether all work on the stream when the event was recorded has completed.</p>
 <p>This property may not be accessed during a graph capture on any stream.</p>
 </dd></dl>

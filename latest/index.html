@@ -8,7 +8,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" /><meta name="viewport" content="width=device-width, initial-scale=1" />
 
-    <title>NVIDIA Warp Documentation &#8212; Warp 1.20.0.dev0</title>
+    <title>NVIDIA Warp Documentation &#8212; Warp 1.21.0.dev0</title>
   
   
   
@@ -43,7 +43,7 @@
 
 
 
-    <script src="_static/documentation_options.js?v=1cb47380"></script>
+    <script src="_static/documentation_options.js?v=6078d90f"></script>
     <script src="_static/doctools.js?v=fd6eb6e6"></script>
     <script src="_static/sphinx_highlight.js?v=6ffebe34"></script>
     <script src="_static/clipboard.min.js?v=a7894cd8"></script>
@@ -69,7 +69,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.20.0.dev0" />
+  <meta name="docsearch:version" content="1.21.0.dev0" />
   
     
     <script src="_static/searchtools.js"></script>
@@ -146,11 +146,11 @@
       
     
     
-    <img src="_static/nvidia-logo-horiz-rgb-blk-for-screen.svg" class="logo__image only-light" alt="Warp 1.20.0.dev0 - Home"/>
-    <img src="_static/nvidia-logo-horiz-rgb-wht-for-screen.svg" class="logo__image only-dark pst-js-only" alt="Warp 1.20.0.dev0 - Home"/>
+    <img src="_static/nvidia-logo-horiz-rgb-blk-for-screen.svg" class="logo__image only-light" alt="Warp 1.21.0.dev0 - Home"/>
+    <img src="_static/nvidia-logo-horiz-rgb-wht-for-screen.svg" class="logo__image only-dark pst-js-only" alt="Warp 1.21.0.dev0 - Home"/>
   
   
-    <p class="title logo__title">Warp 1.20.0.dev0</p>
+    <p class="title logo__title">Warp 1.21.0.dev0</p>
   
 </a></div>
     
@@ -290,11 +290,11 @@
       
     
     
-    <img src="_static/nvidia-logo-horiz-rgb-blk-for-screen.svg" class="logo__image only-light" alt="Warp 1.20.0.dev0 - Home"/>
-    <img src="_static/nvidia-logo-horiz-rgb-wht-for-screen.svg" class="logo__image only-dark pst-js-only" alt="Warp 1.20.0.dev0 - Home"/>
+    <img src="_static/nvidia-logo-horiz-rgb-blk-for-screen.svg" class="logo__image only-light" alt="Warp 1.21.0.dev0 - Home"/>
+    <img src="_static/nvidia-logo-horiz-rgb-wht-for-screen.svg" class="logo__image only-dark pst-js-only" alt="Warp 1.21.0.dev0 - Home"/>
   
   
-    <p class="title logo__title">Warp 1.20.0.dev0</p>
+    <p class="title logo__title">Warp 1.21.0.dev0</p>
   
 </a>
 
@@ -396,7 +396,7 @@
 <li class="toctree-l1"><a class="reference internal" href="user_guide/basics.html">Basics</a></li>
 <li class="toctree-l1"><a class="reference internal" href="user_guide/runtime.html">Runtime</a></li>
 <li class="toctree-l1 has-children"><a class="reference internal" href="user_guide/differentiability.html">Differentiability</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
-<li class="toctree-l2"><a class="reference internal" href="user_guide/forward_mode_jets.html">Forward-Mode Jets</a></li>
+<li class="toctree-l2"><a class="reference internal" href="user_guide/forward_mode_jets.html">Forward-mode jets</a></li>
 </ul>
 </details></li>
 <li class="toctree-l1 has-children"><a class="reference internal" href="user_guide/programming_model.html">Programming Model</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
@@ -409,6 +409,8 @@
 <li class="toctree-l1 has-children"><a class="reference internal" href="user_guide/interoperability.html">Interoperability</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
 <li class="toctree-l2"><a class="reference internal" href="user_guide/interoperability/pytorch.html">PyTorch Interoperability</a></li>
 <li class="toctree-l2"><a class="reference internal" href="user_guide/interoperability/jax.html">JAX Interoperability</a></li>
+<li class="toctree-l2"><a class="reference internal" href="user_guide/interoperability/array_function_overrides.html">Array Function Overrides</a></li>
+<li class="toctree-l2"><a class="reference internal" href="user_guide/interoperability/cutile.html">cuTile Python Interoperability</a></li>
 </ul>
 </details></li>
 <li class="toctree-l1 has-children"><a class="reference internal" href="user_guide/execution_and_performance.html">Execution and Performance</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
@@ -815,12 +817,14 @@ tile-based GPU programming. Install the optional dependencies with
 <tr class="row-odd"><td><a class="reference external image-reference" href="https://github.com/NVIDIA/warp/blob/main/warp/examples/optim/example_implicit_projection.py"><img alt="_images/optim_implicit_projection.png" src="_images/optim_implicit_projection.png" />
 </a>
 </td>
-<td></td>
+<td><a class="reference external image-reference" href="https://github.com/NVIDIA/warp/blob/main/warp/examples/optim/example_quat_shape_align.py"><img alt="_images/optim_quat_shape_align.png" src="_images/optim_quat_shape_align.png" />
+</a>
+</td>
 <td></td>
 <td></td>
 </tr>
 <tr class="row-even"><td><p>implicit projection</p></td>
-<td></td>
+<td><p>quaternion shape alignment</p></td>
 <td></td>
 <td></td>
 </tr>
@@ -852,6 +856,34 @@ tile-based GPU programming. Install the optional dependencies with
 <tr class="row-even"><td><p>mlp</p></td>
 <td><p>nbody</p></td>
 <td><p>mcgp</p></td>
+<td></td>
+</tr>
+</tbody>
+</table>
+</div>
+</section>
+<section id="warp-examples-interop">
+<h3>warp/examples/interop<a class="headerlink" href="#warp-examples-interop" title="Link to this heading">#</a></h3>
+<p>The cuTile example also needs the <code class="docutils literal notranslate"><span class="pre">cutile</span></code> extra (<code class="docutils literal notranslate"><span class="pre">pip</span> <span class="pre">install</span> <span class="pre">&quot;warp-lang[examples,cutile]&quot;</span></code>)
+and an Ampere or newer GPU.</p>
+<div class="pst-scrollable-table-container"><table class="gallery table">
+<colgroup>
+<col style="width: 25.0%" />
+<col style="width: 25.0%" />
+<col style="width: 25.0%" />
+<col style="width: 25.0%" />
+</colgroup>
+<tbody>
+<tr class="row-odd"><td><a class="reference external image-reference" href="https://github.com/NVIDIA/warp/blob/main/warp/examples/interop/example_cutile_neural_sdf.py"><img alt="_images/interop_cutile_neural_sdf.png" src="_images/interop_cutile_neural_sdf.png" />
+</a>
+</td>
+<td></td>
+<td></td>
+<td></td>
+</tr>
+<tr class="row-even"><td><p>cutile neural sdf</p></td>
+<td></td>
+<td></td>
 <td></td>
 </tr>
 </tbody>
@@ -909,6 +941,7 @@ tile-based GPU programming. Install the optional dependencies with
 </ul>
 </li>
 <li class="toctree-l1"><a class="reference internal" href="user_guide/differentiability.html">Differentiability</a><ul>
+<li class="toctree-l2"><a class="reference internal" href="user_guide/differentiability.html#choosing-a-differentiation-tool">Choosing a Differentiation Tool</a></li>
 <li class="toctree-l2"><a class="reference internal" href="user_guide/differentiability.html#array-overwrites">Array Overwrites</a></li>
 <li class="toctree-l2"><a class="reference internal" href="user_guide/differentiability.html#copying-is-differentiable">Copying is Differentiable</a></li>
 <li class="toctree-l2"><a class="reference internal" href="user_guide/differentiability.html#jacobians">Jacobians</a></li>
@@ -1032,11 +1065,14 @@ tile-based GPU programming. Install the optional dependencies with
 <li class="toctree-l1"><a class="reference internal" href="domain_modules/sparse.html">Sparse Matrices</a><ul>
 <li class="toctree-l2"><a class="reference internal" href="domain_modules/sparse.html#working-with-sparse-matrices">Working with Sparse Matrices</a></li>
 <li class="toctree-l2"><a class="reference internal" href="domain_modules/sparse.html#iterative-linear-solvers">Iterative Linear Solvers</a></li>
+<li class="toctree-l2"><a class="reference internal" href="domain_modules/sparse.html#prepared-krylov-solves">Prepared Krylov solves</a></li>
 </ul>
 </li>
 <li class="toctree-l1"><a class="reference internal" href="domain_modules/fem.html">FEM Toolkit</a><ul>
 <li class="toctree-l2"><a class="reference internal" href="domain_modules/fem.html#integrands">Integrands</a></li>
+<li class="toctree-l2"><a class="reference internal" href="domain_modules/fem.html#quadrature">Quadrature</a></li>
 <li class="toctree-l2"><a class="reference internal" href="domain_modules/fem.html#basic-workflow">Basic Workflow</a></li>
+<li class="toctree-l2"><a class="reference internal" href="domain_modules/fem.html#differentiating-an-energy">Differentiating an energy</a></li>
 <li class="toctree-l2"><a class="reference internal" href="domain_modules/fem.html#introductory-examples">Introductory Examples</a></li>
 <li class="toctree-l2"><a class="reference internal" href="domain_modules/fem.html#advanced-usages">Advanced Usages</a></li>
 <li class="toctree-l2"><a class="reference internal" href="domain_modules/fem.html#fields">Fields</a></li>
@@ -1113,7 +1149,8 @@ tile-based GPU programming. Install the optional dependencies with
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#warp-examples-fem">warp/examples/fem</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#id1">warp/examples/geometry</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#warp-examples-optim">warp/examples/optim</a></li>
-<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#warp-examples-tile">warp/examples/tile</a><ul class="nav section-nav flex-column">
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#warp-examples-tile">warp/examples/tile</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#warp-examples-interop">warp/examples/interop</a><ul class="nav section-nav flex-column">
 </ul>
 </li>
 </ul>
