@@ -291,6 +291,7 @@ Kernel Programming
    overload
    static
    struct
+   value_and_grad
 
 Kernel Execution
 ----------------

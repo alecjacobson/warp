@@ -1888,21 +1888,18 @@ def func_replay(forward_fn):
 
 
 class GradWrapper:
-    """Wrapper returned by warp.grad() that enables function gradient computation in the forward pass.
+    """Static handle for an in-kernel gradient call."""
 
-    When this wrapper is called with the same arguments as the original function,
-    it generates code that computes the gradient of the function's outputs with
-    respect to its inputs, assuming an adjoint return value of 1.0.
-
-    This class should not be instantiated directly. Use ``warp.grad(func)`` instead.
-    """
-
-    def __init__(self, func: Function):
+    def __init__(self, func: Function, *, return_value: bool = False):
         self.func = func
+        self.return_value = return_value
+
+    @property
+    def name(self):
+        return "value_and_grad" if self.return_value else "grad"
 
     def __call__(self, *args, **kwargs):
-        # This should never be called at Python runtime
-        raise RuntimeError("grad() wrapper can only be called inside Warp kernels and functions.")
+        raise RuntimeError(f"{self.name}() wrapper can only be called inside Warp kernels and functions.")
 
     def __repr__(self):
         return f"GradWrapper({self.func.key})"
@@ -1968,6 +1965,36 @@ def grad(func: Callable) -> GradWrapper:
         return GradWrapper(func)
 
     raise TypeError(f"grad() expects a Warp function, got {type(func)}")
+
+
+def value_and_grad(func: Callable) -> GradWrapper:
+    """Return a callable that evaluates a Warp function and its input gradients together.
+
+    Args:
+        func: A single-output Warp function or differentiable built-in.
+
+    Returns:
+        A callable for use inside Warp kernels and functions. Its flat tuple contains
+        the function value followed by the gradients from :func:`warp.grad` in input
+        order. Parameters annotated with :class:`warp.Function` have no gradient entry.
+        Both the value and the gradients are treated as constants during automatic
+        differentiation. The callable can also be used inside :func:`warp.func_grad`.
+
+    Example:
+        >>> @wp.kernel(enable_backward=False)
+        ... def evaluate(x: wp.array[float], out: wp.array[float]):
+        ...     value, dx = wp.value_and_grad(wp.sqrt)(x[0])
+        ...     out[0] = value
+        ...     out[1] = dx
+        >>> out = wp.empty(2, dtype=float)
+        >>> wp.launch(evaluate, dim=1, inputs=[wp.array([4.0], dtype=float), out])
+        >>> out.numpy().tolist()
+        [2.0, 0.25]
+    """
+    if isinstance(func, Function):
+        return GradWrapper(func, return_value=True)
+
+    raise TypeError(f"value_and_grad() expects a Warp function, got {type(func)}")
 
 
 def kernel(
@@ -3521,6 +3548,8 @@ class ModuleBuilder:
         """Build the kernels and every function they reach, starting from an empty builder state."""
         self.functions: dict[Function, None] = {}  # functions built so far, callees before callers (ordered set)
         self.wp_grad_targets: set[Function] = set()  # Functions requested by wp.grad() in this build.
+        self.adjoint_declarations: set[Function] = set()  # Adjoints called from another custom adjoint.
+        self.value_and_grad_targets: set[Function] = set()  # Generated adjoints that also return their replayed value.
         self.structs: dict[warp._src.codegen.Struct, None] = {}  # structs to emit, in dependency order (ordered set)
         self.native_types: dict[type, None] = {}  # native types whose layout the generated code checks (ordered set)
         self.deferred_functions: list[Function] = []  # custom gradient and replay functions, built after the kernels
@@ -3871,6 +3900,8 @@ class ModuleBuilder:
                     forward_only=forward_only,
                     reverse_only=reverse_only,
                     inline_hint=func.inline_hint,
+                    return_replay_value=func in self.value_and_grad_targets,
+                    declare_adjoint=func in self.adjoint_declarations,
                 )
             else:
                 source += warp._src.codegen.codegen_snippet(
@@ -3879,6 +3910,7 @@ class ModuleBuilder:
                     snippet=func.native_snippet,
                     adj_snippet=func.adj_native_snippet,
                     replay_snippet=func.replay_snippet,
+                    declare_adjoint=func in self.adjoint_declarations,
                     forward_only=forward_only,
                     reverse_only=reverse_only,
                 )
@@ -4680,21 +4712,12 @@ class Module:
                     pass
 
             elif type(node) is ast.Assign:
-                # A function bound to a kernel-local (`f = mod.func`) or to several locals via
-                # tuple unpacking (`f, g = mod.a, mod.b`) is later called through the local(s),
-                # so the ast.Call above resolves to the local rather than to the function.
-                # Resolve each right-hand side here so the dependency on the bound function's
-                # module is still registered, mirroring Adjoint.get_references. Without this,
-                # reloading the bound function's module would not unload the dependent kernel
-                # and a stale executable could be reused.
-                rhs_nodes = node.value.elts if isinstance(node.value, ast.Tuple) else [node.value]
-                for rhs_node in rhs_nodes:
-                    try:
-                        rhs_func, _ = adj.resolve_static_expression(rhs_node, eval_types=False)
-                        if isinstance(rhs_func, warp._src.context.Function) and rhs_func.module is not None:
-                            add_ref(rhs_func.module)
-                    except Exception:
-                        pass
+                try:
+                    for func in warp._src.codegen.iter_bound_function_references(adj, node, callable_arg_values):
+                        if func.module is not None:
+                            add_ref(func.module)
+                except Exception:
+                    pass
 
         # scan for structs
         for arg in adj.args:

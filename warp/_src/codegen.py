@@ -1618,6 +1618,31 @@ def resolve_grad_call_reference_func(adj, func_node, callable_arg_values=None):
     return None
 
 
+def iter_bound_function_references(adj, node, callable_arg_values):
+    """Yield dependencies of functions and gradient handles bound to local names."""
+    lhs = node.targets[0]
+    rhs_nodes = node.value.elts if isinstance(node.value, ast.Tuple) else [node.value]
+    for rhs in rhs_nodes:
+        if isinstance(rhs, ast.Call):
+            if not isinstance(lhs, ast.Name):
+                continue
+            target = resolve_grad_call_reference_func(adj, rhs, callable_arg_values)
+            if target is not None:
+                yield target
+                # Calls through the handle can specialize wp.Function parameters.
+                for call in adj.syntax().reference_nodes:
+                    if isinstance(call, ast.Call) and isinstance(call.func, ast.Name) and call.func.id == lhs.id:
+                        yield from iter_call_callable_arg_targets(adj, target, call, callable_arg_values)
+        elif isinstance(rhs, (ast.Name, ast.Attribute)):
+            func, path = adj.resolve_static_expression(rhs, eval_types=False)
+            if path and func is warp:
+                func = warp._src.context.builtin_functions.get(path[-1])
+            if isinstance(func, warp._src.context.Function) and (
+                not func.is_builtin() or _builtin_affects_module_hash(func)
+            ):
+                yield func
+
+
 def resolve_reference_call_func(adj, call_node, callable_arg_values=None):
     """Resolve the Warp function called by ``call_node`` during reference scans."""
 
@@ -2446,6 +2471,7 @@ class Adjoint:
         adj.has_non_unrolled_constant_loop = False
 
         adj.return_var = None  # return type for function or kernel
+        adj.replay_returns: dict[int, str] = {}  # Assignments that capture the value before jumping to reverse.
         adj.loop_symbols = []  # symbols at the start of each loop
         adj.loop_const_iter_symbols = (
             set()
@@ -3566,19 +3592,24 @@ class Adjoint:
                 "to differentiate its Warp arguments."
             )
 
-    def add_grad_call(adj, func, args, kwargs):
-        """Generate code for calling the gradient of a function via warp.grad().
+    def replay_returns_forward_value(adj):
+        """Whether the adjoint replay computes the forward result at every return.
 
-        This generates inline code in the forward pass that:
-        1. Creates local variables for adjoint inputs (initialized to 0)
-        2. Creates local variable(s) for adjoint output (initialized to 1.0)
-        3. Calls the function's auto-generated adjoint
-        4. Returns the adjoint inputs as a tuple (or single value if 1 input)
-
-        Note:
-            This gradient call is forward-only and does NOT participate in automatic
-            differentiation.
+        A replay can omit stores or whole dynamic loops, or call custom replay
+        functions. Only share the computation when the two passes agree up to
+        the jumps from the original return sites into the reverse sweep.
         """
+        block = adj.blocks[0]
+        if not adj.replay_returns or len(block.body_forward) != len(block.body_replay):
+            return False
+
+        return all(
+            forward == replay or i in adj.replay_returns
+            for i, (forward, replay) in enumerate(zip(block.body_forward, block.body_replay, strict=True))
+        )
+
+    def add_grad_call(adj, func, args, kwargs, *, return_value=False):
+        """Call the adjoint with a unit seed and optionally return the function value."""
         func, bound_args, _ = adj.resolve_call(func, args, kwargs)
 
         if not func.is_differentiable:
@@ -3594,8 +3625,9 @@ class Adjoint:
         # Warn if this kernel has backward enabled, since the gradient call
         # is forward-only and won't participate in automatic differentiation.
         if adj.used_by_backward_kernel:
+            name = "value_and_grad" if return_value else "grad"
             log_warning(
-                f'grad() call for function "{func.key}" is used in a kernel with enable_backward=True. The gradient call does NOT participate in automatic differentiation - gradients will not flow through this call in the backward pass.'
+                f'{name}() call for function "{func.key}" is used in a kernel with enable_backward=True. The gradient call does NOT participate in automatic differentiation - gradients will not flow through this call in the backward pass.'
             )
 
         # Ensure the function is built so its adjoint code exists.
@@ -3637,6 +3669,11 @@ class Adjoint:
         else:
             return_types = [return_type]
 
+        if return_value and len(return_types) != 1:
+            raise WarpCodegenError(
+                f"value_and_grad() requires a single return value, but '{func.key}' returns {len(return_types)}"
+            )
+
         # Determine if we need to include the forward output in the adjoint call.
         # Builtins with require_original_output_arg=True or multiple outputs need it.
         # User functions don't include it (unless multiple outputs).
@@ -3656,13 +3693,27 @@ class Adjoint:
             func.require_original_output_arg or len(return_types) > 1
         ) and func.custom_grad_func is None
 
-        # Call the forward function first to get the output value(s)
-        # (needed for adjoint functions that require the original output)
-        fwd_output_vars = []
-        if include_fwd_output:
+        # Built-ins and custom adjoints expose separate forward and reverse
+        # entry points. Generated adjoints can also supply the value when
+        # their replay evaluates the same operations as the forward function.
+        reuse_replay = (
+            return_value
+            and not func.is_builtin()
+            and func.custom_grad_func is None
+            and func.custom_replay_func is None
+            and func.native_snippet is None
+            and func.adj.replay_returns_forward_value()
+        )
+        if adj.builder is not None and not func.is_builtin():
+            if reuse_replay:
+                adj.builder.value_and_grad_targets.add(func)
+            elif adj.custom_reverse_mode:
+                adj.builder.adjoint_declarations.add(func.custom_grad_func or func)
+
+        fwd_output_vars = [adj.add_var(typ) for typ in return_types] if include_fwd_output or return_value else []
+        if fwd_output_vars and not reuse_replay:
             if not func.is_builtin():
                 adj.called_user_functions.setdefault(func, None)
-            fwd_output_vars = [adj.add_var(typ) for typ in return_types]
             call_outputs = fwd_output_vars if len(return_types) > 1 else []
             assignment = f"{fwd_output_vars[0].emit()} = " if len(return_types) == 1 else ""
             arg_str = ", ".join(arg.emit() for arg in (*fwd_args_loaded, *call_outputs))
@@ -3704,23 +3755,21 @@ class Adjoint:
         adj_call_args_str = ", ".join(adj_call_args)
 
         # Call the function's adjoint (accumulates into local vars)
-        adj.add_forward(f"{func.namespace}adj_{func.native_func}({adj_call_args_str});")
-
-        # Return the accumulated adjoint(s)
-        if len(adj_input_vars) == 1:
-            return adj_input_vars[0]
-        else:
-            # Return as a tuple
-            result_var = adj.add_var(
-                warp._src.types.tuple_t(
-                    types=tuple(input_types.values()),
-                    values=(None,) * len(input_types),
-                )
+        if reuse_replay:
+            adj.add_forward(
+                f"{fwd_output_vars[0].emit()} = {func.namespace}value_and_grad_{func.native_func}({adj_call_args_str});"
             )
-            ctypes_str = ", ".join(Var.type_to_ctype(t) for t in input_types.values())
-            adj_returns = ", ".join(v.emit() for v in adj_input_vars)
-            adj.add_forward(f"{result_var.emit()} = wp::tuple_t<{ctypes_str}>({adj_returns});")
-            return result_var
+        else:
+            adj.add_forward(f"{func.namespace}adj_{func.native_func}({adj_call_args_str});")
+
+        if not return_value and len(adj_input_vars) == 1:
+            return adj_input_vars[0]
+
+        results = fwd_output_vars + adj_input_vars if return_value else adj_input_vars
+        result_type = warp._src.types.tuple_t(types=tuple(v.type for v in results), values=(None,) * len(results))
+        result_var = adj.add_var(result_type)
+        adj.add_forward(f"{result_var.emit()} = wp::tuple({', '.join(v.emit() for v in results)});")
+        return result_var
 
     def add_return(adj, var):
         if var is None or len(var) == 0:
@@ -3728,6 +3777,10 @@ class Adjoint:
             adj.add_forward("return;", f"goto label{adj.label_count};")
         elif len(var) == 1:
             adj.add_forward(f"return {var[0].emit()};", f"goto label{adj.label_count};")
+            block = adj.blocks[-1]
+            if len(adj.blocks) == 1 and len(block.body_forward) == len(block.body_replay):
+                # The return and its replay jump occupy the same position in both passes.
+                adj.replay_returns[len(block.body_replay) - 1] = f"{adj.indentation}ret_value = {var[0].emit()};"
             if not adj.type_contains_native_value(var[0].type):
                 adj.add_reverse("adj_" + str(var[0]) + " += adj_ret;")
         else:
@@ -5027,24 +5080,21 @@ class Adjoint:
                     out = adj.add_constant(obj)
                     return out
 
-        # Check if this is a warp.grad() call
         if adj.is_grad_expression(func):
-            # warp.grad(some_func) should return a GradWrapper
             if len(node.args) != 1 or node.keywords:
-                raise WarpCodegenError("grad() expects exactly one function argument")
+                raise WarpCodegenError(f"{func.__name__}() expects exactly one function argument")
 
             target_func = adj.resolve_arg(node.args[0])
             if not isinstance(target_func, warp._src.context.Function):
-                raise WarpCodegenError(f"grad() expects a Warp function, got {type(target_func).__name__}")
+                raise WarpCodegenError(f"{func.__name__}() expects a Warp function, got {type(target_func).__name__}")
 
-            return warp._src.context.GradWrapper(target_func)
+            return func(target_func)
 
-        # Check if we're calling a GradWrapper (result of warp.grad(func))
         if isinstance(func, warp._src.context.GradWrapper):
             # Evaluate arguments and generate gradient call
             args = tuple(adj.resolve_arg(x) for x in node.args)
             kwargs = {x.arg: adj.resolve_arg(x.value) for x in node.keywords}
-            return adj.add_grad_call(func.func, args, kwargs)
+            return adj.add_grad_call(func.func, args, kwargs, return_value=func.return_value)
 
         type_args = {}
 
@@ -6033,10 +6083,10 @@ class Adjoint:
                     continue
 
                 if name in adj.symbols:
-                    if isinstance(adj.symbols[name], warp._src.context.GradWrapper):
+                    if isinstance(wrapper := adj.symbols[name], warp._src.context.GradWrapper):
                         raise WarpCodegenError(
-                            f"Cannot reassign local '{name}' after binding it to wp.grad(...). Warp treats "
-                            "wp.grad(...) results as static function handles; use a different local variable "
+                            f"Cannot reassign local '{name}' after binding it to wp.{wrapper.name}(...). Warp treats "
+                            f"wp.{wrapper.name}(...) results as static function handles; use a different local variable "
                             "for the new value."
                         )
 
@@ -6127,10 +6177,10 @@ class Adjoint:
                         "must refer to a function throughout the kernel."
                     )
 
-                if isinstance(adj.symbols[name], warp._src.context.GradWrapper):
+                if isinstance(wrapper := adj.symbols[name], warp._src.context.GradWrapper):
                     raise WarpCodegenError(
-                        f"Cannot reassign local '{name}' after binding it to wp.grad(...). Warp treats "
-                        "wp.grad(...) results as static function handles; use a different local variable "
+                        f"Cannot reassign local '{name}' after binding it to wp.{wrapper.name}(...). Warp treats "
+                        f"wp.{wrapper.name}(...) results as static function handles; use a different local variable "
                         "for the new value."
                     )
 
@@ -6708,8 +6758,8 @@ class Adjoint:
             target = adj.eval(lhs)
             if isinstance(target, warp._src.context.GradWrapper):
                 raise WarpCodegenError(
-                    f"Cannot reassign local '{lhs.id}' after binding it to wp.grad(...). Warp treats "
-                    "wp.grad(...) results as static function handles; use a different local variable "
+                    f"Cannot reassign local '{lhs.id}' after binding it to wp.{target.name}(...). Warp treats "
+                    f"wp.{target.name}(...) results as static function handles; use a different local variable "
                     "for the new value."
                 )
 
@@ -7099,12 +7149,7 @@ class Adjoint:
         )
 
     def is_grad_expression(adj, func):
-        """Check if func is a warp.grad function."""
-        return (
-            isinstance(func, types.FunctionType)
-            and func.__module__ == "warp._src.context"
-            and func.__qualname__ == "grad"
-        )
+        return func is warp.grad or func is warp.value_and_grad
 
     # verify the return type of a wp.static() expression is supported inside a Warp kernel
     def verify_static_return_value(adj, value):
@@ -7584,16 +7629,24 @@ class Adjoint:
                     continue
                 resolved_names.add(key)
 
-            if isinstance(node, ast.Name) and node.id not in local_variables:
-                # look up in closure/global variables
-                obj = adj.resolve_external_reference(node.id)
-                if warp._src.types.is_value(obj):
-                    constants[node.id] = obj
+            if isinstance(node, (ast.Name, ast.Attribute)):
+                if isinstance(node, ast.Name):
+                    if node.id in local_variables:
+                        continue
+                    name = node.id
+                    obj = adj.resolve_external_reference(name)
+                else:
+                    obj, path = adj.resolve_static_expression(node, eval_types=False)
+                    name = ".".join(path)
 
-            elif isinstance(node, ast.Attribute):
-                obj, path = adj.resolve_static_expression(node, eval_types=False)
                 if warp._src.types.is_value(obj):
-                    constants[".".join(path)] = obj
+                    constants[name] = obj
+                elif isinstance(obj, warp._src.context.GradWrapper):
+                    # A captured handle's mode changes the generated return type.
+                    constants[name] = obj.return_value
+                    functions[obj.func] = None
+                elif obj is warp.value_and_grad:
+                    constants[name] = True
 
             elif isinstance(node, ast.Call):
                 if isinstance(node.func, ast.Name) and node.func.id in local_variables:
@@ -7629,19 +7682,8 @@ class Adjoint:
                     types[func] = None
 
             elif isinstance(node, ast.Assign):
-                # A function bound to a local (`f = mod.func`) or to several locals via tuple
-                # unpacking (`f, g = mod.a, mod.b`) is referenced only through the local(s)
-                # afterwards, so it would otherwise be missed here and left out of the module
-                # hash. Register each bound function explicitly to keep the hash sound.
-                rhs_nodes = node.value.elts if isinstance(node.value, ast.Tuple) else [node.value]
-                for rhs_node in rhs_nodes:
-                    rhs_func, path = adj.resolve_static_expression(rhs_node, eval_types=False)
-                    if path and rhs_func is warp:
-                        rhs_func = warp._src.context.builtin_functions.get(path[-1])
-                    if isinstance(rhs_func, warp._src.context.Function) and (
-                        not rhs_func.is_builtin() or _builtin_affects_module_hash(rhs_func)
-                    ):
-                        functions[rhs_func] = None
+                for func in iter_bound_function_references(adj, node, callable_arg_values):
+                    functions[func] = None
 
         adj.kernel_dim = max_dim if max_dim > 0 else 1
         # Treat every kernel as a potential `wp.tid()` user until exact code
@@ -7858,15 +7900,6 @@ static {inline_attr}{return_type} {name}(
 
 """
 
-cpu_reverse_function_template = """
-// {filename}:{lineno}
-static {inline_attr}void adj_{name}(
-    {reverse_args})
-{{
-{reverse_body}}}
-
-"""
-
 cuda_forward_function_template = """
 // {filename}:{lineno}
 {line_directive}static {inline_attr}CUDA_CALLABLE {return_type} {name}(
@@ -7876,16 +7909,7 @@ cuda_forward_function_template = """
 
 """
 
-cuda_reverse_function_template = """
-// {filename}:{lineno}
-{line_directive}static {inline_attr}CUDA_CALLABLE void adj_{name}(
-    {reverse_args})
-{{
-{reverse_body}{line_directive}}}
-
-"""
-
-# Fills the {inline_attr} slot in the four function templates above. Both macros are defined
+# Fills the inline attribute in function signatures. Both macros are defined
 # by builtin.h, so a hinted @wp.func stays valid for CPU and CUDA alike.
 _INLINE_ATTRS = {"noinline": "WP_NOINLINE ", "forceinline": "WP_FORCEINLINE "}
 
@@ -8555,7 +8579,7 @@ def codegen_func_forward(adj, func_type="kernel", device="cpu", grid_stride=Fals
     return "".join(l.lstrip() if l.lstrip().startswith("#line") else indent_block + l for l in lines)
 
 
-def codegen_func_reverse(adj, func_type="kernel", device="cpu", grid_stride=False):
+def codegen_func_reverse(adj, func_type="kernel", device="cpu", grid_stride=False, return_replay_value=False):
     if adj.slot_augassign_error is not None:
         raise WarpCodegenError(adj.slot_augassign_error)
 
@@ -8633,7 +8657,12 @@ def codegen_func_reverse(adj, func_type="kernel", device="cpu", grid_stride=Fals
     lines += ["//---------\n"]
     lines += ["// forward\n"]
 
-    for f in adj.blocks[0].body_replay:
+    if return_replay_value:
+        lines += [f"{adj.return_var[0].ctype()} ret_value{{}};\n"]
+
+    for i, f in enumerate(adj.blocks[0].body_replay):
+        if return_replay_value and i in adj.replay_returns:
+            lines += [adj.replay_returns[i] + "\n"]
         lines += [f + "\n"]
 
     # reverse pass
@@ -8643,12 +8672,27 @@ def codegen_func_reverse(adj, func_type="kernel", device="cpu", grid_stride=Fals
     for l in reversed(adj.blocks[0].body_reverse):
         lines += [l + "\n"]
 
-    if grid_stride and device == "cuda" and func_type == "kernel":
+    if return_replay_value:
+        lines += ["return ret_value;\n"]
+    elif grid_stride and device == "cuda" and func_type == "kernel":
         lines += ["continue;\n"]
     else:
         lines += ["return;\n"]
 
     return "".join(l.lstrip() if l.lstrip().startswith("#line") else indent_block + l for l in lines)
+
+
+def _adjoint_function(adj, template_prefix, inline_attr, device, return_type, name, args, body=None, line_directive=""):
+    """Emit a declaration or definition with the same adjoint calling convention."""
+    qualifier = "CUDA_CALLABLE " if device == "cuda" else ""
+    signature = f"static {inline_attr}{qualifier}{return_type} {name}(\n    {indent(args)})"
+    if body is None:
+        return f"{template_prefix}{signature};\n"
+
+    return (
+        f"{template_prefix}\n// {adj.filename}:{adj.fun_lineno}\n"
+        f"{line_directive}{signature}\n{{\n{body}{line_directive}}}\n\n"
+    )
 
 
 def codegen_func(
@@ -8659,6 +8703,8 @@ def codegen_func(
     forward_only=False,
     reverse_only=False,
     inline_hint=None,
+    return_replay_value=False,
+    declare_adjoint=False,
 ):
     if options is None:
         options = {}
@@ -8773,10 +8819,8 @@ def codegen_func(
 
     if device == "cpu":
         forward_template = cpu_forward_function_template
-        reverse_template = cpu_reverse_function_template
     elif device == "cuda":
         forward_template = cuda_forward_function_template
-        reverse_template = cuda_reverse_function_template
     else:
         raise ValueError(f"Device {device} is not supported")
 
@@ -8796,6 +8840,18 @@ def codegen_func(
             line_directive=func_line_directive,
         )
 
+    format_adjoint = functools.partial(
+        _adjoint_function,
+        adj,
+        template_prefix,
+        inline_attr,
+        device,
+        line_directive=func_line_directive if device == "cuda" else "",
+    )
+    reverse_name = f"adj_{c_func_name}"
+    if declare_adjoint and not reverse_only:
+        s += format_adjoint("void", reverse_name, reverse_args)
+
     if not adj.skip_reverse_codegen and not forward_only:
         if adj.custom_reverse_mode:
             reverse_body = "\t// user-defined adjoint code\n" + forward_body
@@ -8809,22 +8865,23 @@ def codegen_func(
                 reverse_body = codegen_func_reverse(adj, func_type="function", device=device)
             else:
                 reverse_body = "\t// reverse mode disabled (no backward-enabled kernel depends on this function)\n"
-        s += template_prefix + reverse_template.format(
-            name=c_func_name,
-            return_type=return_type,
-            inline_attr=inline_attr,
-            reverse_args=indent(reverse_args),
-            forward_body=forward_body,
-            reverse_body=reverse_body,
-            filename=adj.filename,
-            lineno=adj.fun_lineno,
-            line_directive=func_line_directive,
-        )
+        s += format_adjoint("void", reverse_name, reverse_args, reverse_body)
+
+    if return_replay_value:
+        # Custom adjoints may call this function before its definition.
+        name = f"value_and_grad_{c_func_name}"
+        if not reverse_only:
+            s += format_adjoint(return_type, name, reverse_args)
+        if not forward_only:
+            body = codegen_func_reverse(adj, func_type="function", device=device, return_replay_value=True)
+            s += format_adjoint(return_type, name, reverse_args, body)
 
     return s
 
 
-def codegen_snippet(adj, name, snippet, adj_snippet, replay_snippet, forward_only=False, reverse_only=False):
+def codegen_snippet(
+    adj, name, snippet, adj_snippet, replay_snippet, forward_only=False, reverse_only=False, declare_adjoint=False
+):
     if adj.return_var is not None and len(adj.return_var) == 1:
         return_type = adj.return_var[0].ctype()
     else:
@@ -8887,7 +8944,6 @@ def codegen_snippet(adj, name, snippet, adj_snippet, replay_snippet, forward_onl
 
     forward_template = cuda_forward_function_template
     replay_template = cuda_forward_function_template
-    reverse_template = cuda_reverse_function_template
 
     # @wp.func_native takes no inline hint, but the template slot still has to be filled.
     inline_attr = ""
@@ -8919,24 +8975,14 @@ def codegen_snippet(adj, name, snippet, adj_snippet, replay_snippet, forward_onl
                 line_directive="",
             )
 
-    # Pass 2: Reverse/adjoint only
-    if not forward_only:
-        if adj_snippet:
-            reverse_body = reverse_ref_aliases_str + adj_snippet
-        else:
-            reverse_body = reverse_ref_aliases_str
+    format_adjoint = functools.partial(
+        _adjoint_function, adj, template_prefix, inline_attr, "cuda", "void", f"adj_{name}", reverse_args
+    )
+    if declare_adjoint and not reverse_only:
+        s += format_adjoint()
 
-        s += template_prefix + reverse_template.format(
-            name=name,
-            return_type=return_type,
-            inline_attr=inline_attr,
-            reverse_args=indent(reverse_args),
-            forward_body=snippet,
-            reverse_body=reverse_body,
-            filename=adj.filename,
-            lineno=adj.fun_lineno,
-            line_directive="",
-        )
+    if not forward_only:
+        s += format_adjoint(reverse_ref_aliases_str + (adj_snippet or ""))
 
     return s
 
