@@ -123,26 +123,31 @@ def check_cases(test, points, triangle, device, exact=False):
         reference = np.array([hull_distance_squared(row[:n], row[n:], exact=exact) for row in p.astype(float)])
         scale2 = np.max(np.sum((p.astype(float) - p[:, :1].astype(float)) ** 2, axis=-1), axis=1)
         tolerance = 3e-6 if dtype == np.float32 else 2e-13
+        # Normalized values are O(1), so the default rtol=1e-7 would dominate atol.
         np.testing.assert_allclose(
-            d2 / np.maximum(scale2, 1e-100), reference / np.maximum(scale2, 1e-100), atol=tolerance
+            d2 / np.maximum(scale2, 1e-100), reference / np.maximum(scale2, 1e-100), atol=tolerance, rtol=0
         )
         np.testing.assert_allclose(
             np.sqrt(d2 / np.maximum(scale2, 1e-100)),
             np.sqrt(reference / np.maximum(scale2, 1e-100)),
             atol=tolerance,
+            rtol=0,
         )
         test.assertTrue(np.isfinite(coords).all())
         test.assertTrue(np.isfinite(d2).all())
         test.assertTrue((coords >= 0).all() and (coords <= 1).all())
         if triangle:
-            np.testing.assert_allclose(coords[:, :3].sum(axis=1), 1, atol=tolerance)
+            np.testing.assert_allclose(coords[:, :3].sum(axis=1), 1, atol=tolerance, rtol=0)
             x = np.sum(coords[:, :3, None] * p[:, :3], axis=1)
             y = p[:, 3] + coords[:, 3, None] * (p[:, 4] - p[:, 3])
         else:
             x = p[:, 0] + coords[:, 0, None] * (p[:, 1] - p[:, 0])
             y = p[:, 2] + coords[:, 1, None] * (p[:, 3] - p[:, 2])
         np.testing.assert_allclose(
-            np.sum((x - y) ** 2, axis=1) / np.maximum(scale2, 1e-100), d2 / np.maximum(scale2, 1e-100), atol=tolerance
+            np.sum((x - y) ** 2, axis=1) / np.maximum(scale2, 1e-100),
+            d2 / np.maximum(scale2, 1e-100),
+            atol=tolerance,
+            rtol=0,
         )
 
 
