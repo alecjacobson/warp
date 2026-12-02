@@ -404,6 +404,7 @@ def counted_energy_kernel(counter: wp.array[int]):
 
 
 def test_value_and_grad_evaluation_count(test, device):
+    """Count forward evaluations to check replay reuse and the separate forward call fallback."""
     counter = wp.zeros(2, dtype=int, device=device)
     wp.launch(counted_energy_kernel, dim=1, inputs=[counter], device=device)
     np.testing.assert_array_equal(counter.numpy(), [2, 3])
@@ -701,6 +702,8 @@ class TestFunc(unittest.TestCase):
             self.assertEqual(tuple(printed.split()), expected)
 
     def test_value_and_grad_specialization_cache(self):
+        """Recompile a kernel when a saved value_and_grad() handle receives a different function argument."""
+
         def make_kernel(op):
             @wp.kernel(enable_backward=False, module="unique")
             def evaluate(out: wp.array[float]):
@@ -717,6 +720,7 @@ class TestFunc(unittest.TestCase):
             np.testing.assert_array_equal(out.numpy(), expected)
 
     def test_value_and_grad_invalid_target(self):
+        """Reject non-Warp targets, Python-scope calls, and functions with several return values."""
         with self.assertRaisesRegex(TypeError, "expects a Warp function"):
             wp.value_and_grad(math.sin)
         with self.assertRaisesRegex(RuntimeError, "inside Warp kernels and functions"):
