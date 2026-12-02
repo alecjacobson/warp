@@ -1,5 +1,9 @@
 # Closest pairs for segments and triangles
 
+**Status**: Implemented in Warp; Newton integration is downstream work
+
+**Issue**: [GH-2360](https://github.com/NVIDIA/warp/issues/2360)
+
 ## Motivation
 
 Follow-up to [NVIDIA/warp#2150](https://github.com/NVIDIA/warp/issues/2150), tracked
