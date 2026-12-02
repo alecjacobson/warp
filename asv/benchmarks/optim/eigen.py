@@ -35,7 +35,6 @@ class SymmetricEigen:
     param_names = ["resolution", "modes", "algorithm", "device"]
     number = 1
     repeat = 5
-    rounds = 2
     timeout = 600
     field_dtype = wp.float64
     stiffness_form = _stiffness_form
