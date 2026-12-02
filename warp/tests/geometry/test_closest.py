@@ -291,6 +291,33 @@ def test_closest_thin_triangles(test, device):
     check_cases(test, cases, True, device, exact=True)
 
 
+def test_closest_edge_next_to_vertex(test, device):
+    """Return the open edge when the closest triangle point is next to a vertex."""
+    # The closest triangle point lies on the open edge far-corner, a small
+    # offset from corner. The other edge through corner is closest at corner
+    # itself, at a squared distance equal to within rounding, so the rounded
+    # distances cannot tell the two apart. Offsets stay well above one unit in
+    # the last place of the edge length, below which the edge parameter itself
+    # rounds to the vertex.
+    far, corner, third = (-1.0, 0.0, 0.0), (0.0, 0.0, 0.0), (-1.0, 1.0, 0.0)
+    for dtype, exponents in ((np.float32, (-12, -16, -20)), (np.float64, (-28, -40, -48))):
+        cases = []
+        on_edge = []
+        for tri in permutations((far, corner, third)):
+            for exponent in exponents:
+                for y in (0.125, 0.3, 1.0):
+                    for z in (-0.75, 0.2, 1.5):
+                        start = (-(2.0**exponent), -y, z)
+                        end = (start[0], -y - 1.0, z + np.sign(z))
+                        cases.append([*tri, start, end])
+                        on_edge.append([vertex != third for vertex in tri])
+        check_cases(test, cases, True, device, exact=True)
+        _, coordinates, _ = evaluate(cases, True, device, dtype)
+        coordinates = coordinates.numpy()
+        np.testing.assert_array_equal(coordinates[:, :3] > 0, on_edge)
+        np.testing.assert_array_equal(coordinates[:, 3], 0)
+
+
 def test_closest_capsule_witnesses(test, device):
     # Validate the capsule identity and reconstructed contacts in local/world
     # frames, including a zero-height capsule (sphere). Axis hits have no unique
@@ -416,6 +443,7 @@ for fn in (
     test_closest_extreme_scales,
     test_closest_mixed_segment_lengths,
     test_closest_thin_triangles,
+    test_closest_edge_next_to_vertex,
     test_closest_subnormal_face_denominator,
     test_closest_capsule_witnesses,
 ):

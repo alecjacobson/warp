@@ -63,6 +63,15 @@ when the unscaled squared normal underflows or overflows. Float64 retains the
 unscaled expressions. See the [normalization review](https://github.com/alecjacobson/warp/blob/alecjacobson/closest-points-reports/reports/closest-points/normalization-review.md)
 for the measured tradeoff and Newton-specific rationale.
 
+The three edge results are not ranked by squared distance alone. An edge whose
+closest point is a triangle vertex is never strictly closer than the other edge
+through that vertex, but next to a vertex the two rounded squared distances agree
+to within rounding and can order either way. Those pairs are decided by the rule
+instead. The selected pair is unchanged in exact arithmetic, and the returned
+barycentric coordinates then name the open edge, not the vertex, when the closest
+point lies next to a vertex. An edge point within one unit in the last place of
+the edge's end vertex still rounds to that vertex.
+
 These are floating-point algorithms, not exact arithmetic. Inputs and
 intermediates must fit the precision. Extreme dynamic ranges and ill-conditioned
 coordinates may still need rescaling or higher precision. No universal
@@ -116,7 +125,8 @@ The unit tests enumerate active sets of an independent convex quadratic program.
 Small and ill-conditioned cases use rational Gaussian elimination; larger random
 sets use NumPy least squares over active sets. Tests also check reconstructed
 witnesses, parameter domains, permutations, reversals, scale variation,
-degeneracies, thin triangles, almost-parallel segments, and autodiff on CPU/CUDA.
+degeneracies, thin triangles, almost-parallel segments, closest points next to
+a triangle vertex, and autodiff on CPU/CUDA.
 Capsule witness tests exercise cap/side contacts, penetration, axis crossings,
 zero half-height, rigid transforms, margins, and unique-normal surface projections.
 

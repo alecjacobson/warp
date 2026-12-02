@@ -136,16 +136,23 @@ def _segment_triangle(p: Any, q: Any, a: Any, b: Any, c: Any, scale_free: bool):
 
     s, t, best = closest_point_seg_seg(a, b, p, q)
     bary = type(a)(one - s, s, zero)
+    # An edge's closest point at a triangle vertex is never strictly closer
+    # than the closest point of the other edge through that vertex. Decide
+    # those pairs by this rule, not by comparing their rounded squared
+    # distances: the two agree to within rounding near a vertex, and letting
+    # the vertex win would hide the open-edge minimum next to it. Selects keep
+    # the added tests free of branches.
     edge_s, edge_t, d2 = closest_point_seg_seg(b, c, p, q)
-    if d2 < best:
-        bary = type(a)(zero, one - edge_s, edge_s)
-        t = edge_t
-        best = d2
+    take = edge_s > zero and (s == one or d2 < best)
+    bary = wp.where(take, type(a)(zero, one - edge_s, edge_s), bary)
+    t = wp.where(take, edge_t, t)
+    best = wp.where(take, d2, best)
+    # Before edge ca, the middle weight is zero only at vertex a or c.
     edge_s, edge_t, d2 = closest_point_seg_seg(c, a, p, q)
-    if d2 < best:
-        bary = type(a)(edge_s, zero, one - edge_s)
-        t = edge_t
-        best = d2
+    take = edge_s > zero and edge_s < one and (bary[1] == zero or d2 < best)
+    bary = wp.where(take, type(a)(edge_s, zero, one - edge_s), bary)
+    t = wp.where(take, edge_t, t)
+    best = wp.where(take, d2, best)
     return t, bary, best
 
 
