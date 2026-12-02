@@ -87,6 +87,7 @@ def check_rectangular_slot(native, rows, cols):
             result[r] = w[r] * restored[r, -1]
 
     def run(test, device):
+        """Check the value, gradient, and Hessian of products with a rectangular matrix slot."""
         f = np.arange(1, rows * cols + 1, dtype=float).reshape(rows, cols)
         v = np.arange(1, cols + 1, dtype=float)
         out = wp.empty(rows, space.scalar, device=device)
@@ -177,6 +178,7 @@ def check_hessian(energy):
             reference[k] = energy(p, q)
 
     def run(test, device):
+        """Compare the second-order jet Hessian to finite differences of first-order gradients."""
         actual = wp.empty(1, J2.scalar, device=device)
         reference = wp.empty(5, J1.scalar, device=device)
         h = 1e-4
@@ -201,7 +203,10 @@ def polar_kernel(x: wp.float64, out: wp.array[J2.scalar]):
 
 
 def test_repeated_svd2(test, device):
-    """At t=0 the polar diagonal is 1/sqrt(1+t²) and both singular values are sqrt(1+t²)."""
+    """Differentiate a polar factor and singular value twice at a repeated singular value.
+
+    Near t=0 the polar diagonal is 1/sqrt(1+t²) and both singular values are sqrt(1+t²).
+    """
     out = wp.empty(2, J2.scalar, device=device)
     wp.launch(polar_kernel, 1, inputs=[0.0, out], device=device)
     np.testing.assert_allclose(out.numpy()["hess"][:, 0, 0], [-1.0, 1.0], atol=1e-12)
