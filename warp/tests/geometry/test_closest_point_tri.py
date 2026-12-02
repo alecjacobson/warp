@@ -225,6 +225,19 @@ def test_point_triangle_rotated_slivers(test, device):
         check_cases(test, cases, device, precision)
 
 
+def test_point_triangle_short_edge_projection(test, device):
+    """Select the short edge of a sliver when the point lies beyond its midpoint."""
+    # From B, the projection onto the short edge BC is width^2 / 2. That is
+    # below the resolution of the unit-sized products d3 and d4, so their
+    # difference rounds to zero and used to select vertex B instead.
+    for precision, width in ((np.float32, 2.0**-20), (np.float64, 2.0**-30)):
+        p, a, b, c = [2, width / 2, 0], [0, 0, 0], [1, 0, 0], [1, width, 0]
+        bary, _, ids = evaluate([[p, a, b, c]], device, precision)
+        np.testing.assert_array_equal(bary[0], [0, 0.5, 0.5])
+        test.assertEqual(ids[0], wp.geometry.TriangleFeature.EDGE_12)
+        check_cases(test, [[p, *order] for order in permutations((a, b, c))], device, precision)
+
+
 def test_point_triangle_translation(test, device):
     tri = [[0, 0, 0], [2, 0, 0], [0, 2, 0]]
     cases = []
@@ -235,43 +248,68 @@ def test_point_triangle_translation(test, device):
         check_cases(test, cases, device, precision)
 
 
+def check_objective_gradient(test, device, precision, step, tol, case):
+    vector, scalar = (wp.vec3, wp.float32) if precision == np.float32 else (wp.vec3d, wp.float64)
+    raw = np.array([case], dtype=precision)
+    data = wp.array(raw, dtype=vector, device=device, requires_grad=True)
+    bary = wp.empty(1, dtype=vector, device=device, requires_grad=True)
+    d2 = wp.empty(1, dtype=scalar, device=device, requires_grad=True)
+    ids = wp.empty(1, dtype=int, device=device)
+    loss = wp.zeros(1, dtype=scalar, device=device, requires_grad=True)
+    with wp.Tape() as tape:
+        wp.launch(query, 1, inputs=[data, bary, d2, ids], device=device)
+        wp.launch(objective, 1, inputs=[bary, d2, loss], device=device)
+    tape.backward(loss)
+    numerical = np.zeros_like(raw)
+    for j in range(4):
+        for k in range(3):
+            plus, minus = raw.copy(), raw.copy()
+            plus[0, j, k] += step
+            minus[0, j, k] -= step
+            bp, dp, _ = evaluate(plus, device, precision)
+            bm, dm, _ = evaluate(minus, device, precision)
+            numerical[0, j, k] = (dp[0] - dm[0] + 0.3 * (bp[0, 1] - bm[0, 1]) + 0.7 * (bp[0, 2] - bm[0, 2])) / (
+                2 * step
+            )
+    np.testing.assert_allclose(data.grad.numpy(), numerical, atol=tol, rtol=tol, err_msg=f"case {case}")
+
+
 def test_point_triangle_gradients(test, device):
-    for precision, vector, scalar, step, tol in (
-        (np.float32, wp.vec3, wp.float32, 2e-3, 2e-3),
-        (np.float64, wp.vec3d, wp.float64, 1e-5, 2e-8),
-    ):
-        for p in (
-            [0.2, 0.3, 0.7],
-            [0.3, -0.4, 0.6],
-            [-0.3, -0.4, 0.7],
-            [-0.4, 0.3, 0.6],
-            [0.8, 0.9, 0.6],
-            [1.4, -0.1, 0.7],
-            [-0.1, 1.4, 0.7],
-        ):
-            raw = np.array([[p, [0, 0, 0], [1, 0, 0], [0, 1, 0]]], dtype=precision)
-            data = wp.array(raw, dtype=vector, device=device, requires_grad=True)
-            bary = wp.empty(1, dtype=vector, device=device, requires_grad=True)
-            d2 = wp.empty(1, dtype=scalar, device=device, requires_grad=True)
-            ids = wp.empty(1, dtype=int, device=device)
-            loss = wp.zeros(1, dtype=scalar, device=device, requires_grad=True)
-            with wp.Tape() as tape:
-                wp.launch(query, 1, inputs=[data, bary, d2, ids], device=device)
-                wp.launch(objective, 1, inputs=[bary, d2, loss], device=device)
-            tape.backward(loss)
-            actual = data.grad.numpy()
-            numerical = np.zeros_like(raw)
-            for j in range(4):
-                for k in range(3):
-                    plus, minus = raw.copy(), raw.copy()
-                    plus[0, j, k] += step
-                    minus[0, j, k] -= step
-                    bp, dp, _ = evaluate(plus, device, precision)
-                    bm, dm, _ = evaluate(minus, device, precision)
-                    numerical[0, j, k] = (dp[0] - dm[0] + 0.3 * (bp[0, 1] - bm[0, 1]) + 0.7 * (bp[0, 2] - bm[0, 2])) / (
-                        2 * step
-                    )
-            np.testing.assert_allclose(actual, numerical, atol=tol, rtol=tol)
+    """Match finite differences for barycentric and distance gradients in every region."""
+    width = 5e-3
+    groups = (
+        # The weight that is largest is recomputed by partition of unity, so
+        # cover regions where each of b1 and b2 (used by the objective) is largest.
+        (
+            [[0, 0, 0], [1, 0, 0], [0, 1, 0]],
+            (
+                [0.2, 0.3, 0.7],
+                [0.6, 0.2, 0.5],
+                [0.2, 0.6, 0.5],
+                [0.3, -0.4, 0.6],
+                [0.7, -0.5, 0.5],
+                [-0.3, -0.4, 0.7],
+                [-0.4, 0.3, 0.6],
+                [-0.5, 0.7, 0.5],
+                [0.8, 0.9, 0.6],
+                [0.9, 0.3, 0.5],
+                [1.4, -0.1, 0.7],
+                [-0.1, 1.4, 0.7],
+            ),
+            {np.float32: 2e-3, np.float64: 1e-5},
+        ),
+        # A sliver below the 0.01 shape threshold takes the separate sliver
+        # weights. Its barycentrics vary on the scale of its width.
+        (
+            [[0, 0, 0], [1, 0, 0], [0.5, width, 0]],
+            ([0.4, 0.3 * width, width], [0.4, -width, width], [0.8, 0.6 * width, width]),
+            {np.float32: 1e-4, np.float64: 1e-7},
+        ),
+    )
+    for precision, tol in ((np.float32, 2e-3), (np.float64, 2e-8)):
+        for tri, points, steps in groups:
+            for p in points:
+                check_objective_gradient(test, device, precision, steps[precision], tol, [p, *tri])
 
 
 def test_point_triangle_distance_gradients(test, device):
@@ -314,6 +352,7 @@ for test in (
     test_point_triangle_boundary_classification,
     test_point_triangle_exact_boundaries,
     test_point_triangle_rotated_slivers,
+    test_point_triangle_short_edge_projection,
     test_point_triangle_translation,
     test_point_triangle_gradients,
     test_point_triangle_distance_gradients,

@@ -269,6 +269,11 @@ def _point_triangle(p: Any, a: Any, b: Any, c: Any):
     d4 = wp.dot(ac, bp)
     d5 = wp.dot(ab, cp)
     d6 = wp.dot(ac, cp)
+    # Project onto BC directly rather than forming d4 - d3 and d5 - d6: those
+    # differences cancel when BC is short relative to AB and AC.
+    bc = (c - b) * factor
+    bc_b = wp.dot(bc, bp)
+    bc_c = -wp.dot(bc, cp)
     # Keep the established region determinants on well-shaped triangles.
     # Cross products avoid their cancellation on slivers; no feature is discarded.
     sliver = ns < type(a[0])(0.01) * (size * factor) * (size * factor)
@@ -283,16 +288,16 @@ def _point_triangle(p: Any, a: Any, b: Any, c: Any):
     if va < zero or vb < zero or vc < zero or va + vb + vc <= zero:
         if d1 <= zero and d2 <= zero:
             weights = type(a)(one, zero, zero)
-        elif d3 >= zero and d4 <= d3:
+        elif d3 >= zero and bc_b <= zero:
             weights = type(a)(zero, one, zero)
-        elif d6 >= zero and d5 <= d6:
+        elif d6 >= zero and bc_c <= zero:
             weights = type(a)(zero, zero, one)
         elif vc <= zero and d1 >= zero and d3 <= zero and d1 > d3:
             weights = type(a)(-d3, d1, zero)
         elif vb <= zero and d2 >= zero and d6 <= zero and d2 > d6:
             weights = type(a)(-d6, zero, d2)
-        elif va <= zero and d4 >= d3 and d5 >= d6 and (d4 > d3 or d5 > d6):
-            weights = type(a)(zero, d5 - d6, d4 - d3)
+        elif va <= zero and bc_b >= zero and bc_c >= zero and (bc_b > zero or bc_c > zero):
+            weights = type(a)(zero, bc_c, bc_b)
         else:
             weights = wp.max(weights, type(a)(zero))
     elif sliver:
@@ -311,28 +316,34 @@ def _point_triangle(p: Any, a: Any, b: Any, c: Any):
             v = vb / denominator
             w = (wp.dot(ac, ap) - v * abac) / ac2
         u = one - v - w
-        weights = wp.max(type(a)(u, v, w), type(a)(zero))
-        if va == zero:
-            weights[0] = zero
-        if vb == zero:
-            weights[1] = zero
-        if vc == zero:
-            weights[2] = zero
+        # Build whole vectors and scalars here and below. Warp's default
+        # in-place component assignment gives wrong adjoints for these updates.
+        weights = type(a)(
+            wp.where(va == zero, zero, wp.max(u, zero)),
+            wp.where(vb == zero, zero, wp.max(v, zero)),
+            wp.where(vc == zero, zero, wp.max(w, zero)),
+        )
     # Share one reciprocal across all feature regions and all three weights.
     # Do not skip it just because total rounds to one: its derivative can be nonzero.
     total = weights[0] + weights[1] + weights[2]
-    bary = type(a)(one, zero, zero)
+    b0 = one
+    b1 = zero
+    b2 = zero
     if total > zero:
-        bary = weights * (one / total)
+        inv_total = one / total
+        b0 = weights[0] * inv_total
+        b1 = weights[1] * inv_total
+        b2 = weights[2] * inv_total
     # Assign the largest weight by partition of unity. Unlike reconstructing
     # an arbitrarily chosen weight, this cannot erase a small positive weight.
-    if bary[0] >= bary[1] and bary[0] >= bary[2]:
-        bary[0] = one - (bary[1] + bary[2])
-    elif bary[1] >= bary[2]:
-        bary[1] = one - (bary[0] + bary[2])
+    if b0 >= b1 and b0 >= b2:
+        b0 = one - (b1 + b2)
+    elif b1 >= b2:
+        b1 = one - (b0 + b2)
     else:
-        bary[2] = one - (bary[0] + bary[1])
-    delta = bary[1] * ab0 + bary[2] * ac0 - ap0
+        b2 = one - (b0 + b1)
+    bary = type(a)(b0, b1, b2)
+    delta = b1 * ab0 + b2 * ac0 - ap0
     return bary, wp.dot(delta, delta), _triangle_feature(bary)
 
 

@@ -32,7 +32,9 @@ this one-triangle query.
 
 Well-shaped triangles use the established dot-product region determinants.
 On slivers, cross-product region tests avoid subtracting nearly equal Gram
-products. The shape threshold selects arithmetic; it never discards a feature. Fixed
+products. The vertex B, vertex C and edge BC tests project directly onto BC
+instead of differencing the AB and AC projections, which cancel when BC is
+short. The shape threshold selects arithmetic; it never discards a feature. Fixed
 power-of-two scaling reduces underflow/overflow without introducing rounding
 from arbitrary normalization. The face projection is tested before endpoint
 regions, so underflow in endpoint dot products does not misclassify a face
@@ -41,6 +43,9 @@ coordinate along the longer edge to avoid inconsistent independently rounded
 area weights. Region selection produces unnormalized nonnegative weights;
 all regions share a single reciprocal. The largest final weight is recovered
 by partition of unity, preserving small weights and exact boundary zeros.
+Weights are rebuilt as whole vectors or scalars rather than assigned by
+component: with Warp's default in-place component assignment, the adjoint is
+wrong when the assigned value reads the same vector.
 
 Gradients follow the selected continuous branch. Integer features, transitions,
 and nonunique minima do not have unique geometric derivatives. Representability
@@ -54,7 +59,8 @@ They check witnesses, distances, nonnegative barycentrics, partition of unity,
 feature consistency, and the exact feature for nondegenerate inputs. Fixtures
 cover all features, permutations, coplanarity, one-ULP boundary offsets, exact
 oblique edge projections, degenerate triangles, scales from 1e-15 to 1e15,
-rotated slivers, translation, finite-difference gradients in all seven regions,
+rotated slivers, translation, finite-difference gradients in all seven regions
+(with each weight in turn recomputed by partition of unity, and on a sliver),
 and the squared-distance envelope gradient at multiple scales on CPU and CUDA.
 
 `asv/benchmarks/closest_point_tri.py` compares against the actual native
