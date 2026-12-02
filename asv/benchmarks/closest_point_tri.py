@@ -324,8 +324,12 @@ def main():
     if args.accuracy_samples < 0:
         parser.error("Accuracy samples must be nonnegative; zero disables accuracy checks.")
     # Label results with the Warp that is imported, not the caller's directory.
+    # An installed wheel has no checkout; its version and implementation hash
+    # still identify it. Do not let git search an enclosing, unrelated repository.
     warp_root = Path(wp.__file__).resolve().parents[1]
-    warp_commit = subprocess.check_output(["git", "-C", str(warp_root), "rev-parse", "HEAD"], text=True).strip()
+    warp_commit = None
+    if (warp_root / ".git").exists():
+        warp_commit = subprocess.check_output(["git", "-C", str(warp_root), "rev-parse", "HEAD"], text=True).strip()
     implementation_sha256 = hashlib.sha256((warp_root / "warp/_src/geometry/closest.py").read_bytes()).hexdigest()
     cpu_before = cpu_resources()
     wp.init()
@@ -385,6 +389,7 @@ def main():
                 "timing": "median CUDA graph event intervals; events captured inside graph",
                 "newton_commit": reference_commit,
                 "newton_original_imported": bool(args.newton_source),
+                "warp_version": wp.__version__,
                 "warp_commit": warp_commit,
                 "implementation_sha256": implementation_sha256,
                 "benchmark_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
