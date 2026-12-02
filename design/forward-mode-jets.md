@@ -217,10 +217,10 @@ codegen can read it back, and cached by `(width, dtype, slots)`. All layouts of
 one width and dtype share the same jet types and arithmetic, so a space declared
 as `(wp.vec3, wp.vec3)` and one declared as `6` interoperate.
 
-**Second-order spaces** take scalar, `vec2` and `vec3` slots
-(`wp.JetSpace2((wp.vec3, wp.vec3))`), but not matrix slots. `seed(*values)` is
-available and builds a vector slot from one `variable` per component;
-`directional` is not, because a second-order jet is seeded along coordinates.
+**Second-order spaces** accept the same slot types as first-order spaces.
+`seed(*values)` seeds one coordinate direction per component, in row-major
+order for matrices. A matrix jet stores one vector jet per row, so indexing
+an entry yields its scalar value, gradient, and Hessian.
 
 ### Why registration on builtins is necessary
 
