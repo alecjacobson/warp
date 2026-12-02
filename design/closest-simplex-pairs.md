@@ -63,7 +63,10 @@ when the unscaled squared normal underflows or overflows. Float64 retains the
 unscaled expressions. See the [normalization review](https://github.com/alecjacobson/warp/blob/alecjacobson/closest-points-reports/reports/closest-points/normalization-review.md)
 for the measured tradeoff and Newton-specific rationale.
 
-The three edge results are not ranked by squared distance alone. An edge whose
+The three edge queries share the segment's squared length and, in float32, its
+unit direction, which are formed once. `closest_point_seg_seg` still forms its
+unit direction only on the path that uses it. The three edge results are not
+ranked by squared distance alone. An edge whose
 closest point is a triangle vertex is never strictly closer than the other edge
 through that vertex, but next to a vertex the two rounded squared distances agree
 to within rounding and can order either way. Those pairs are decided by the rule

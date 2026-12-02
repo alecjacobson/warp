@@ -10,14 +10,17 @@ from warp._src.context import register_api_function
 
 
 @wp.func(inline=True)
-def _segment_pair(p0: Any, p1: Any, q0: Any, q1: Any, scale_free: bool):
+def _segment_pair_directed(p0: Any, p1: Any, q0: Any, v: Any, e: Any, w: Any, normalize: bool):
+    # The second segment is q0 + t * v, with squared length e. The line
+    # parameter s is computed from w, the direction v at the scale described
+    # below. With normalize set, w is v and is scaled here, only on the path
+    # that uses it. A caller that pairs several first segments with one v
+    # scales it once instead and clears normalize.
     zero = type(p0[0])(0.0)
     one = type(p0[0])(1.0)
     u = p1 - p0
-    v = q1 - q0
     r = p0 - q0
     a = wp.dot(u, u)
-    e = wp.dot(v, v)
     f = wp.dot(v, r)
     s = zero
     t = zero
@@ -36,13 +39,13 @@ def _segment_pair(p0: Any, p1: Any, q0: Any, q1: Any, scale_free: bool):
         # reduce fourth-order products to second order. Dividing by e instead
         # can overflow when u is much longer than v. Float64 retains the
         # unscaled computation and its wider exponent range.
-        w = v
-        if scale_free:
-            w = v * (one / wp.sqrt(e))
-        n = wp.cross(u, w)
+        scaled = w
+        if normalize:
+            scaled = w * (one / wp.sqrt(e))
+        n = wp.cross(u, scaled)
         denom = wp.dot(n, n)
         if denom > zero:
-            s = wp.clamp(wp.dot(wp.cross(w, r), n) / denom, zero, one)
+            s = wp.clamp(wp.dot(wp.cross(scaled, r), n) / denom, zero, one)
         t = (b * s + f) / e
         if t < zero:
             t = zero
@@ -52,6 +55,12 @@ def _segment_pair(p0: Any, p1: Any, q0: Any, q1: Any, scale_free: bool):
             s = wp.clamp((b - c) / a, zero, one)
     delta = r + s * u - t * v
     return s, t, wp.dot(delta, delta)
+
+
+@wp.func(inline=True)
+def _segment_pair(p0: Any, p1: Any, q0: Any, q1: Any, scale_free: bool):
+    v = q1 - q0
+    return _segment_pair_directed(p0, p1, q0, v, wp.dot(v, v), v, scale_free)
 
 
 @wp.func(inline=True)
@@ -134,7 +143,13 @@ def _segment_triangle(p: Any, q: Any, a: Any, b: Any, c: Any, scale_free: bool):
             delta = v * ab + w * ac - offset
             return t, bary, wp.dot(delta, delta)
 
-    s, t, best = closest_point_seg_seg(a, b, p, q)
+    # The three edge queries share the segment. Form its squared length and,
+    # in float32, its unit direction once instead of once per edge.
+    length_sq = wp.dot(direction, direction)
+    scaled = direction
+    if scale_free and length_sq > zero:
+        scaled = direction * (one / wp.sqrt(length_sq))
+    s, t, best = _segment_pair_directed(a, b, p, direction, length_sq, scaled, False)
     bary = type(a)(one - s, s, zero)
     # An edge's closest point at a triangle vertex is never strictly closer
     # than the closest point of the other edge through that vertex. Decide
@@ -142,13 +157,13 @@ def _segment_triangle(p: Any, q: Any, a: Any, b: Any, c: Any, scale_free: bool):
     # distances: the two agree to within rounding near a vertex, and letting
     # the vertex win would hide the open-edge minimum next to it. Selects keep
     # the added tests free of branches.
-    edge_s, edge_t, d2 = closest_point_seg_seg(b, c, p, q)
+    edge_s, edge_t, d2 = _segment_pair_directed(b, c, p, direction, length_sq, scaled, False)
     take = edge_s > zero and (s == one or d2 < best)
     bary = wp.where(take, type(a)(zero, one - edge_s, edge_s), bary)
     t = wp.where(take, edge_t, t)
     best = wp.where(take, d2, best)
     # Before edge ca, the middle weight is zero only at vertex a or c.
-    edge_s, edge_t, d2 = closest_point_seg_seg(c, a, p, q)
+    edge_s, edge_t, d2 = _segment_pair_directed(c, a, p, direction, length_sq, scaled, False)
     take = edge_s > zero and edge_s < one and (bary[1] == zero or d2 < best)
     bary = wp.where(take, type(a)(edge_s, zero, one - edge_s), bary)
     t = wp.where(take, edge_t, t)
