@@ -365,6 +365,11 @@ add_example_test(
     name="optim.example_quat_shape_align",
     devices=test_devices,
 )
+add_example_test(
+    TestOptimExamples,
+    name="optim.example_eigen",
+    devices=test_devices,
+)
 
 
 class TestTileExamples(unittest.TestCase):

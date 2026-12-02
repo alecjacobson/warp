@@ -58,7 +58,7 @@ if __name__ == "__main__":
     parser.add_argument("--device", default=None)
     parser.add_argument("--resolution", type=int, default=8)
     parser.add_argument("--modes", type=int, default=4)
-    args = parser.parse_args()
+    args = parser.parse_known_args()[0]
     example = Example(args.resolution, args.modes, args.device)
     result = example.step().check()
     print("Eigenvalues:", result.eigenvalues.numpy())
