@@ -347,6 +347,7 @@ autosummary_filename_map = {
     "warp.optim.linear.cr": "warp.optim.linear.cr_function",
     "warp.optim.linear.bicgstab": "warp.optim.linear.bicgstab_function",
     "warp.optim.linear.gmres": "warp.optim.linear.gmres_function",
+    "warp.optim.eigen.lobpcg": "warp.optim.eigen.lobpcg_function",
 }
 
 AUTOSUMMARY_ANNOTATION_OVERRIDES = {
