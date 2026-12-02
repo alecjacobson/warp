@@ -294,25 +294,33 @@ def workload(count, name, precision="float32", capsule=True):
     return points.astype(precision)
 
 
-def capture(kernel, inputs, count, launches=30):
+def capture(kernel, inputs, count, launches=30, timed=False):
     wp.launch(kernel, count, inputs=inputs, device="cuda:0", block_dim=128)
     wp.synchronize_device("cuda:0")
+    if timed:
+        stream = wp.get_stream("cuda:0")
+        start = wp.Event("cuda:0", enable_timing=True)
+        end = wp.Event("cuda:0", enable_timing=True)
     with wp.ScopedCapture(device="cuda:0") as cap:
+        if timed:
+            stream.record_event(start, external=True)
         for _ in range(launches):
             wp.launch(kernel, count, inputs=inputs, device="cuda:0", block_dim=128)
-    return cap.graph
+        if timed:
+            stream.record_event(end, external=True)
+    return (cap.graph, start, end) if timed else cap.graph
 
 
 def graph_times(graphs, launches=30, samples=21):
+    # Both timestamps are graph nodes on the replay stream, so host submission
+    # cannot insert an idle gap between the kernels and the end event.
     times = {key: [] for key in graphs}
-    start, end = wp.Event(enable_timing=True), wp.Event(enable_timing=True)
-    for graph in graphs.values():
+    for graph, _, _ in graphs.values():
         wp.capture_launch(graph)
     for iteration in range(samples):
         for key in list(graphs)[:: 1 if iteration % 2 == 0 else -1]:
-            wp.record_event(start)
-            wp.capture_launch(graphs[key])
-            wp.record_event(end)
+            graph, start, end = graphs[key]
+            wp.capture_launch(graph)
             wp.synchronize_event(end)
             times[key].append(wp.get_event_elapsed_time(start, end) * 1000.0 / launches)
     return {key: float(np.median(values)) for key, values in times.items()}
@@ -361,6 +369,12 @@ def main():
         ).strip()
         if newton_commit != NEWTON_COMMIT:
             parser.error(f"The reference requires Newton {NEWTON_COMMIT}, got {newton_commit}.")
+        # HEAD alone does not identify the imported source: reject local edits.
+        changes = subprocess.check_output(
+            ["git", "-C", str(args.newton_source), "status", "--porcelain", "--", "newton"], text=True
+        )
+        if changes:
+            parser.error(f"The Newton reference has local changes:\n{changes}")
         sys.path.insert(0, str(args.newton_source.resolve()))
     wp.init()
     metadata = {
@@ -375,6 +389,7 @@ def main():
         "launches": args.launches,
         "block_dim": 128,
         "seed": 25,
+        "timing": "median CUDA graph event intervals; events captured inside graph",
     }
     results = []
     if args.segments:
@@ -388,7 +403,11 @@ def main():
                     out = wp.empty(args.count, dtype=vector, device="cuda:0")
                     outputs[method] = out
                     graphs[method] = capture(
-                        make_segment_kernel(method == "native", precision), [data, out], args.count, args.launches
+                        make_segment_kernel(method == "native", precision),
+                        [data, out],
+                        args.count,
+                        args.launches,
+                        timed=True,
                     )
                 timing = graph_times(graphs, args.launches, args.samples)
                 from warp.tests.geometry.test_closest import hull_distance_squared
@@ -421,13 +440,13 @@ def main():
                 out = wp.empty(args.count, dtype=wp.types.vector(8, wp.float32), device="cuda:0")
                 outputs[method] = out
                 graphs[method] = capture(
-                    make_kernel(method, triangle, args.initial_cull), [data, out], args.count, args.launches
+                    make_kernel(method, triangle, args.initial_cull), [data, out], args.count, args.launches, timed=True
                 )
             if args.newton_source:
                 kernel, table = make_original_kernel(triangle, args.initial_cull)
                 out = wp.empty(args.count, dtype=wp.types.vector(8, wp.float32), device="cuda:0")
                 outputs["original"] = out
-                graphs["original"] = capture(kernel, [data, out, table], args.count, args.launches)
+                graphs["original"] = capture(kernel, [data, out, table], args.count, args.launches, timed=True)
                 # Keep the original as the authoritative baseline. Specializing
                 # dispatch can change rounding at line-search ties and hence the
                 # subsequent iterates; report the difference rather than hide it.
