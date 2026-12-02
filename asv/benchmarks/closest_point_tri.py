@@ -146,10 +146,17 @@ def make_kernel(method, features=True, newton_function=triangle_closest_point):
     return query
 
 
+WORKLOADS = ("random", "near", "face", "edge", "vertex", "thin", "degenerate", "small", "large", "boundary")
+
+
 def workload(count, name, seed=418):
+    if name not in WORKLOADS:
+        raise ValueError(f"Unknown workload {name!r}; expected one of {WORKLOADS}.")
     rng = np.random.default_rng(seed)
     x = rng.normal(size=(4, count, 3))
-    if name == "near":
+    if name == "random":
+        pass
+    elif name == "near":
         bary = rng.dirichlet([1, 1, 1], count)
         x[0] = np.einsum("ij,jik->ik", bary, x[1:]) + rng.normal(0, 1e-4, (count, 3))
     elif name in ("face", "edge", "vertex", "boundary", "thin", "degenerate"):
@@ -181,14 +188,17 @@ def workload(count, name, seed=418):
 def capture(kernel, inputs, count, launches, timed=False):
     wp.launch(kernel, count, inputs=inputs, device="cuda:0", block_dim=128)
     wp.synchronize_device("cuda:0")
-    start, end = wp.Event(enable_timing=True), wp.Event(enable_timing=True)
+    if timed:
+        stream = wp.get_stream("cuda:0")
+        start = wp.Event("cuda:0", enable_timing=True)
+        end = wp.Event("cuda:0", enable_timing=True)
     with wp.ScopedCapture(device="cuda:0") as cap:
         if timed:
-            wp.record_event(start, external=True)
+            stream.record_event(start, external=True)
         for _ in range(launches):
             wp.launch(kernel, count, inputs=inputs, device="cuda:0", block_dim=128)
         if timed:
-            wp.record_event(end, external=True)
+            stream.record_event(end, external=True)
     return (cap.graph, start, end) if timed else cap.graph
 
 
@@ -261,7 +271,9 @@ def accuracy(raw, kernels, sample_count, device="cuda:0"):
         result[key] = {
             "samples": count,
             "nonfinite": int(np.count_nonzero(~finite)),
-            "invalid_barycentrics": int(np.count_nonzero(~(weights >= 0).all(axis=1))),
+            "invalid_barycentrics": int(
+                np.count_nonzero(~((weights >= 0).all(axis=1) & (np.abs(weights.sum(axis=1) - 1) <= 1e-5)))
+            ),
             "max_normalized_distance_squared_error": float(
                 np.max(np.abs(d2[finite] - expected_d2[finite]) / scale2[finite])
             )
@@ -273,7 +285,11 @@ def accuracy(raw, kernels, sample_count, device="cuda:0"):
             if np.any(finite)
             else None,
             "unique_feature_samples": int(np.count_nonzero(full_rank)),
-            "feature_mismatches": int(np.count_nonzero(full_rank & ((features != expected_ids) | ~finite))),
+            # The native helper returns no feature ID; its feature is inferred
+            # from reconstructed weights and so also counts rounding in them.
+            "inferred_feature_mismatches" if key == "native" else "feature_mismatches": int(
+                np.count_nonzero(full_rank & ((features != expected_ids) | ~finite))
+            ),
         }
     return result
 
@@ -297,11 +313,20 @@ def main():
     parser.add_argument(
         "--workloads",
         nargs="+",
-        default=["random", "near", "face", "edge", "vertex", "thin", "degenerate", "small", "large", "boundary"],
+        choices=WORKLOADS,
+        default=list(WORKLOADS),
     )
     parser.add_argument("--no-features", action="store_true")
     parser.add_argument("--output", type=Path, default=Path("point-triangle-benchmark.json"))
     args = parser.parse_args()
+    if min(args.count, args.samples, args.launches) <= 0:
+        parser.error("Count, samples, and launches must be positive.")
+    if args.accuracy_samples < 0:
+        parser.error("Accuracy samples must be nonnegative; zero disables accuracy checks.")
+    # Label results with the Warp that is imported, not the caller's directory.
+    warp_root = Path(wp.__file__).resolve().parents[1]
+    warp_commit = subprocess.check_output(["git", "-C", str(warp_root), "rev-parse", "HEAD"], text=True).strip()
+    implementation_sha256 = hashlib.sha256((warp_root / "warp/_src/geometry/closest.py").read_bytes()).hexdigest()
     cpu_before = cpu_resources()
     wp.init()
     newton_function = triangle_closest_point
@@ -360,10 +385,8 @@ def main():
                 "timing": "median CUDA graph event intervals; events captured inside graph",
                 "newton_commit": reference_commit,
                 "newton_original_imported": bool(args.newton_source),
-                "warp_commit": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
-                "implementation_sha256": hashlib.sha256(
-                    (Path(__file__).resolve().parents[2] / "warp/_src/geometry/closest.py").read_bytes()
-                ).hexdigest(),
+                "warp_commit": warp_commit,
+                "implementation_sha256": implementation_sha256,
                 "benchmark_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
                 "count": args.count,
                 "samples": args.samples,

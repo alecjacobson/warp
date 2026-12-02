@@ -70,7 +70,8 @@ at `f39d8199f18d5117f9dd8073c1eb71c9a196f020`. The Newton helper is unchanged at
 gaps. Record cgroup CPU quota and throttling before and after each run. Use
 exclusive GPU admission and inspect activity inside the lock before measurement.
 Timings exclude compilation, transfers, and BVH traversal; all implementations write the same outputs. Native feature
-IDs are inferred from its returned weights, since it does not provide one.
+IDs are inferred from its returned weights, since it does not provide one, and
+are reported as `inferred_feature_mismatches`.
 This inference can expose rounding in the reconstructed third weight and must
 not be described as a native feature-ID API failure.
 
