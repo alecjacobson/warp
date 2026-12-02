@@ -262,6 +262,18 @@ def test_closest_mixed_segment_lengths(test, device):
             np.testing.assert_allclose(d2.numpy(), 1.0, atol=1e-6)
 
 
+def test_closest_subnormal_face_denominator(test, device):
+    """Keep a float32 face hit whose normal denominator is subnormal."""
+    # The rescaled squared normal is 2^-128, below the float32 normal range.
+    # Its reciprocal overflows, which used to reject the face and return an edge.
+    height = 2.0**-64
+    point = [0.25, height / 4, 0]
+    points = [[[0, 0, 0], [1, 0, 0], [0, height, 0], point, point]]
+    _, coordinates, d2 = evaluate(points, True, device, np.float32)
+    np.testing.assert_array_equal(coordinates.numpy()[0, :3], [0.5, 0.25, 0.25])
+    np.testing.assert_array_equal(d2.numpy(), [0.0])
+
+
 def test_closest_thin_triangles(test, device):
     cases = []
     for width in (1e-3, 1e-6, 1e-9):
@@ -399,6 +411,7 @@ for fn in (
     test_closest_extreme_scales,
     test_closest_mixed_segment_lengths,
     test_closest_thin_triangles,
+    test_closest_subnormal_face_denominator,
     test_closest_capsule_witnesses,
 ):
     add_function_test(TestClosest, fn.__name__, fn, devices=get_test_devices())

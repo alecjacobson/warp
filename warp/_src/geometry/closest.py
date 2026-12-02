@@ -118,9 +118,11 @@ def _segment_triangle(p: Any, q: Any, a: Any, b: Any, c: Any, scale_free: bool):
         v = zero
         w = zero
         if scale_free:
-            inv_nn = one / (nn * scale)
-            v = wp.dot(wp.cross(offset, ac), n) * inv_nn
-            w = wp.dot(wp.cross(ab, offset), n) * inv_nn
+            # Divide directly: nn * scale can be subnormal for very thin
+            # triangles, and its reciprocal would then overflow.
+            denominator = nn * scale
+            v = wp.dot(wp.cross(offset, ac), n) / denominator
+            w = wp.dot(wp.cross(ab, offset), n) / denominator
         else:
             v = wp.dot(wp.cross(offset, ac), n) / nn
             w = wp.dot(wp.cross(ab, offset), n) / nn
