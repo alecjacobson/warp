@@ -6,7 +6,8 @@
 Differentiate with respect to either the nine entries of the deformation
 gradient or the twelve coordinates of a tetrahedron with identity rest shape.
 Each kernel has its own module. Its first launch on one element measures code
-generation, compilation, and loading with a fresh cache. Warm launches write
+generation, compilation, and loading with a fresh cache after initializing the
+compiler with a separate kernel. Warm launches write
 the value, gradient, and Hessian for every element.
 
     uv run -m warp.examples.benchmarks.benchmark_jet_hessian --device cuda:0
@@ -21,6 +22,11 @@ from typing import Any
 import numpy as np
 
 import warp as wp
+
+
+@wp.kernel(module="unique", enable_backward=False)
+def init_compiler(out: wp.array[int]):
+    out[0] = 0
 
 
 @wp.func
@@ -125,6 +131,8 @@ def main():
     with tempfile.TemporaryDirectory() as cache:
         wp.config.kernel_cache_dir = cache
         device = wp.get_device(args.device)
+        wp.launch(init_compiler, 1, inputs=[wp.empty(1, dtype=int, device=device)], device=device)
+        wp.synchronize_device(device)
         print("   input    form    cold(s)   warm(ms)", flush=True)
         for layout in ("F", "vertices") if args.input is None else (args.input,):
             compare(layout == "vertices", args.elements, args.reps, device)

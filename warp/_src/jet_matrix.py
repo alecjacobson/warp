@@ -47,12 +47,60 @@ def make_matrix_types(width, dtype, Scalar, Vec2, Vec3, constant_vec2, constant_
         r1: Vec3
         r2: Vec3
 
+    @wp.func(inline=True)
+    def make_mat22(c0: Vec2, c1: Vec2):
+        return Jet2Mat22(Vec2(c0.x, c1.x), Vec2(c0.y, c1.y))
+
+    @wp.func(inline=True)
+    def make_mat23(c0: Vec2, c1: Vec2, c2: Vec2):
+        return Jet2Mat23(Vec3(c0.x, c1.x, c2.x), Vec3(c0.y, c1.y, c2.y))
+
+    @wp.func(inline=True)
+    def make_mat32(c0: Vec3, c1: Vec3):
+        return Jet2Mat32(Vec2(c0.x, c1.x), Vec2(c0.y, c1.y), Vec2(c0.z, c1.z))
+
+    @wp.func(inline=True)
+    def make_mat33(c0: Vec3, c1: Vec3, c2: Vec3):
+        return Jet2Mat33(Vec3(c0.x, c1.x, c2.x), Vec3(c0.y, c1.y, c2.y), Vec3(c0.z, c1.z, c2.z))
+
+    from_cols = {(2, 2): make_mat22, (2, 3): make_mat23, (3, 2): make_mat32, (3, 3): make_mat33}
     matrices = {(2, 2): Jet2Mat22, (2, 3): Jet2Mat23, (3, 2): Jet2Mat32, (3, 3): Jet2Mat33}
     vectors = {2: Vec2, 3: Vec3}
 
+    @wp.func
+    def cofactor_term(entry: Scalar, b: Scalar, c: Scalar, d: Scalar, e: Scalar):
+        # The derivative of the determinant with respect to an entry is its
+        # cofactor. Only the cofactor's first derivatives enter the Hessian.
+        cof = b.value * c.value - d.value * e.value
+        dcof = b.grad * c.value + b.value * c.grad - d.grad * e.value - d.value * e.grad
+        return Scalar(entry.value * cof, entry.grad * cof, entry.hess * cof + wp.outer(entry.grad, dcof))
+
+    @wp.func
+    def cofactor_row(a: Vec3, b: Vec3, c: Vec3):
+        return (
+            cofactor_term(a.x, b.y, c.z, b.z, c.y)
+            + cofactor_term(a.y, b.z, c.x, b.x, c.z)
+            + cofactor_term(a.z, b.x, c.y, b.y, c.x)
+        )
+
+    @wp.func
+    def determinant(a: Jet2Mat22):
+        return a.r0.x * a.r1.y - a.r0.y * a.r1.x
+
+    @wp.func
+    def determinant(a: Jet2Mat33):
+        # Expanding along any one row gives the value. All three rows
+        # contribute derivatives when the input varies.
+        x = cofactor_row(a.r0, a.r1, a.r2)
+        y = cofactor_row(a.r1, a.r2, a.r0)
+        z = cofactor_row(a.r2, a.r0, a.r1)
+        return Scalar(x.value, x.grad + y.grad + z.grad, x.hess + y.hess + z.hess)
+
+    _register("determinant", determinant)
+
     def register_shape(rows, cols):
         Mat = matrices[rows, cols]
-        Transposed = matrices[cols, rows]
+        transpose_rows = from_cols[cols, rows]
         Row, Col = vectors[cols], vectors[rows]
         Native = matrix((rows, cols), dtype)
         NativeRow, NativeCol = vector(cols, dtype), vector(rows, dtype)
@@ -116,19 +164,9 @@ def make_matrix_types(width, dtype, Scalar, Vec2, Vec3, constant_vec2, constant_
         @wp.func
         def transpose(a: Mat):
             if wp.static(rows == 2):
-                c0 = Col(a.r0.x, a.r1.x)
-                c1 = Col(a.r0.y, a.r1.y)
-                if wp.static(cols == 2):
-                    return Transposed(c0, c1)
-                else:
-                    return Transposed(c0, c1, Col(a.r0.z, a.r1.z))
+                return transpose_rows(a.r0, a.r1)
             else:
-                c0 = Col(a.r0.x, a.r1.x, a.r2.x)
-                c1 = Col(a.r0.y, a.r1.y, a.r2.y)
-                if wp.static(cols == 2):
-                    return Transposed(c0, c1)
-                else:
-                    return Transposed(c0, c1, Col(a.r0.z, a.r1.z, a.r2.z))
+                return transpose_rows(a.r0, a.r1, a.r2)
 
         @wp.func
         def neg(x: Mat):
@@ -257,34 +295,6 @@ def make_matrix_types(width, dtype, Scalar, Vec2, Vec3, constant_vec2, constant_
                     s += a.r2.z
                 return s
 
-            Grad = vector(width, dtype)
-            Hess = matrix((width, width), dtype)
-
-            @wp.func
-            def determinant(a: Mat):
-                if wp.static(rows == 2):
-                    return a.r0.x * a.r1.y - a.r0.y * a.r1.x
-                else:
-                    # d(det A) = cof(A) : dA. The Hessian needs only the
-                    # first derivatives of the cofactors.
-                    val = dtype(0.0)
-                    grad = Grad()
-                    hess = Hess()
-                    for r in range(3):
-                        for c in range(3):
-                            x = a[r, c]
-                            b = a[(r + 1) % 3, (c + 1) % 3]
-                            e = a[(r + 2) % 3, (c + 2) % 3]
-                            f = a[(r + 1) % 3, (c + 2) % 3]
-                            g = a[(r + 2) % 3, (c + 1) % 3]
-                            cof = b.value * e.value - f.value * g.value
-                            dc = b.grad * e.value + b.value * e.grad - f.grad * g.value - f.value * g.grad
-                            if r == 0:
-                                val += x.value * cof
-                            grad += x.grad * cof
-                            hess += x.hess * cof + wp.outer(x.grad, dc)
-                    return Scalar(val, grad, hess)
-
             @wp.func
             def inverse(a: Mat):
                 det = determinant(a)
@@ -300,7 +310,6 @@ def make_matrix_types(width, dtype, Scalar, Vec2, Vec3, constant_vec2, constant_
                 ("get_diag", get_diag),
                 ("diag", diag),
                 ("trace", trace),
-                ("determinant", determinant),
                 ("inverse", inverse),
             ):
                 _register(name, fn)
@@ -314,22 +323,6 @@ def make_matrix_types(width, dtype, Scalar, Vec2, Vec3, constant_vec2, constant_
         return Jet2Mat33(Vec3(z, -vec.z, vec.y), Vec3(vec.z, z, -vec.x), Vec3(-vec.y, vec.x, z))
 
     _register("skew", skew)
-
-    @wp.func
-    def make_mat22(c0: Vec2, c1: Vec2):
-        return wp.transpose(Jet2Mat22(c0, c1))
-
-    @wp.func
-    def make_mat23(c0: Vec2, c1: Vec2, c2: Vec2):
-        return wp.transpose(Jet2Mat32(c0, c1, c2))
-
-    @wp.func
-    def make_mat32(c0: Vec3, c1: Vec3):
-        return wp.transpose(Jet2Mat23(c0, c1))
-
-    @wp.func
-    def make_mat33(c0: Vec3, c1: Vec3, c2: Vec3):
-        return wp.transpose(Jet2Mat33(c0, c1, c2))
 
     for name, n in (("svd2", 2), ("svd3", 3), ("eig3", 3)):
         _register_decomposition(name, n, width, dtype, Scalar, vectors[n], matrices[n, n])
