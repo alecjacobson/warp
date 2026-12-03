@@ -98,14 +98,23 @@ against the rational oracle, including nonfinite results and feature mismatches.
 ## Performance status
 
 The strict goal of being at least as fast on every workload remains open.
-On this machine, the final three-run medians at 262,144 float32 queries are
-approximately at parity on ordinary workloads, but thin triangles take about
-4.2% longer than Newton and degenerate triangles about 2.9% longer. Thin-triangle
-feature classification and extreme-scale behavior improve substantially.
-At 1,048,576 queries all measured workloads are within 0.15% of both references.
-These are machine-specific observations, not performance guarantees.
+In the first measurement, on an RTX PRO 6000 Blackwell MIG 1g.24gb slice, the
+three-run medians at 262,144 float32 queries were approximately at parity on
+ordinary workloads, but thin triangles took about 4.2% longer than Newton and
+degenerate triangles about 2.9% longer. Thin-triangle feature classification and
+extreme-scale behavior improve substantially. At 1,048,576 queries all measured
+workloads were within 0.15% of both references. These are machine-specific
+observations, not performance guarantees.
 
 The [measurement report and raw results](https://github.com/alecjacobson/warp/blob/alecjacobson/closest-points-reports/reports/closest-points/point-triangle.md)
-live on the separate reports branch, keeping measurement artifacts out of this
-feature branch. The report also documents residual classification errors for
-inputs within rounding distance of a boundary; this API is not an exact predicate.
+of that first measurement live on the separate reports branch, keeping
+measurement artifacts out of this feature branch. The report also documents
+residual classification errors for inputs within rounding distance of a
+boundary; this API is not an exact predicate.
+
+A later run measured the query after the gradient and short-edge fixes, the
+move of the feature into `tri_feature`, and the weight floor, on a MIG 2g.48gb
+slice of the same GPU model. Ordinary workloads stayed within about 2% of
+Newton in either direction. Thin triangles took about 5.5% longer than Newton
+and degenerate triangles about 4.5% longer. Accuracy and feature counts against
+the rational oracle were unchanged from the first measurement.
