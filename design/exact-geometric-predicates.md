@@ -214,6 +214,11 @@ The [CUDA probe](../tools/experiments/predicate_workspace.py) implements the sam
 | `wp.set_module_options({...})` in a Python module | Kernels compiled in that Warp module and the device functions they call, including unrelated expressions in those kernels. Other modules keep their own settings. |
 | `@wp.kernel(module="unique", module_options={"fuse_fp": False, "fast_math": False})` | That kernel and its callees. Sibling kernels in the same Python file keep their own settings. The entire decorated kernel uses these options. |
 
+**Downstream practice.** At the surveyed revisions the two projects make different choices.
+
+- **Warpower** declares both flags false at module scope in 42 of the 88 Python files under `warpower/`. That count includes helper-only files. The Delaunay certificate, which owns calling kernels, sets both flags for the whole module. The ODT kernel module sets only `fast_math=False` and calls a physical-volume determinant designed to accept the caller's FMA policy and retry with integer arithmetic. The diagram constructor explicitly enables `fast_math=True` on a unique kernel. [Delaunay certificate][certificate] · [ODT caller][wp-odt] · [volume determinant][volume] · [diagram constructor][wp-construct]
+- **warp-ffHull** sets neither option in its shipped Python code. Its growth and flip kernels use the default compilation policy for their raw FP64 determinant. The separate orient3d plan proposes a strict kernel wrapper for future exact expansions, and the optimization notes discuss strict flags in connection with a reverted FP32 filter experiment. [Growth kernels][grow] · [predicate implementation][ffpred] · [implementation plan][ffplan] · [optimization notes][ffopts]
+
 A CUDA check on this checkout used FP64 inputs `a = 1 + 2^-27` and `b = 1 - 2^-27`. Both an imported helper declared in a strict module and a separate expression in its caller evaluated `a*b - 1`. Both returned `-2^-54` in the default kernel and zero in the strict unique kernel. Here the fused result is the exact mathematical value. The cooperative probe also passed its 483 sign checks with contraction enabled. The remaining question is whether the filter bounds and fallback are valid across the full input domain. [CUDA compiler flags][cuda-flags]
 
 A library-owned second kernel can isolate the strict expansion in the unfused batch. Its first-stage filter must still be sound in the module where it executes. For an embedded scalar or cooperative call, prototype a filter whose bound covers both contraction modes and a fallback that is correct under both (for example, exact dyadic integer arithmetic from the original input bits). Validate accepted filter signs and forced fallback results against the oracle on CPU and CUDA under each mode before advertising this contract. Finite FP32 sites promoted **before** subtraction and arbitrary finite FP64 sites require separate range arguments. [Binary64 proofs][cpp-ledger]
@@ -300,6 +305,9 @@ All 483 returned signs matched an independent Python rational determinant using 
 [queries]: https://github.com/alecjacobson/warpower/blob/4bfc0129b6bc6f5563b734e6628ff2d31f1c7796/warpower/_query_predicates.py
 [regular]: https://github.com/alecjacobson/warpower/blob/4bfc0129b6bc6f5563b734e6628ff2d31f1c7796/warpower/_tetrahedra.py
 [halfspaces]: https://github.com/alecjacobson/warpower/blob/4bfc0129b6bc6f5563b734e6628ff2d31f1c7796/warpower/_halfspace_predicates.py
+[wp-odt]: https://github.com/alecjacobson/warpower/blob/4bfc0129b6bc6f5563b734e6628ff2d31f1c7796/warpower/_odt.py
+[wp-construct]: https://github.com/alecjacobson/warpower/blob/4bfc0129b6bc6f5563b734e6628ff2d31f1c7796/warpower/_construct.py
+[ffopts]: https://github.com/alecjacobson/warp-ffHull/blob/a4a56c88b516a2e407fb599c0d5324980445c919/docs/optimization_notes.md
 [wp-contract]: https://github.com/alecjacobson/warpower/blob/4bfc0129b6bc6f5563b734e6628ff2d31f1c7796/docs/exact-predicates.md
 [wp-tests]: https://github.com/alecjacobson/warpower/blob/4bfc0129b6bc6f5563b734e6628ff2d31f1c7796/tests/test_predicates.py
 [split]: https://github.com/alecjacobson/warpower/blob/4bfc0129b6bc6f5563b734e6628ff2d31f1c7796/docs/prepared-split-probe.md
