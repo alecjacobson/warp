@@ -31,6 +31,116 @@ A fixture pins both 3D signs. For `(a,b,c,d) = (0,ex,ey,ez)` the proposed orient
 
 ffHull's implemented `o3d_sign` applies a Shewchuk-style permanent bound, then goes directly to index-ordered simulation of simplicity (SoS) on uncertainty. The cofactors themselves use ordinary FP64 `_o2d`. The growth and flip kernels call the raw determinant and cone tests. Hull validation and joggle/retry form another layer. The repository's expansion cascade is a plan. A concrete CUDA check used IDs `0,1,2,3`, `a=(1,1,1)`, `b=(2,2,3)`, `c=(3,3,4)` and `d=(±2^-136,0,0)`. The exact determinant is `d.x`. The raw function returned zero twice and `o3d_sign` returned −1 twice. An exact predicate can resolve both nonzero cases before any perturbation. On exact zero, individual callers can still include a boundary, skip a flip or apply their own symbolic rule. [Implemented arithmetic][ffpred] · [hull retries][hull] · [ffHull proposal][ffplan]
 
+## Proposed API
+
+These examples sketch device functions in `warp.geometry`. The first prototype would accept finite `wp.vec2` or `wp.vec3` sites and `wp.float32` weights. Matching `wp.vec2d` / `wp.vec3d` and `wp.float64` overloads would need their own range guarantees. The exact scalar calls return a nondifferentiable `wp.int32` sign (−1, 0 or +1) and can run in divergent control flow. Zero means the determinant of the stored inputs is exactly zero.
+
+| Scalar call | Meaning of a positive result |
+| --- | --- |
+| `orient2d(a, b, c)` | The three points are counterclockwise. |
+| `incircle(a, b, c, q)` | For CCW `abc`, `q` is inside the circumcircle. |
+| `orient3d(a, b, c, d)` | `d` is on the side opposite the right-hand normal of `abc`. |
+| `insphere(a, b, c, d, q)` | For positive `orient3d(a, b, c, d)`, `q` is inside the circumsphere. |
+| `insphere_weighted(a, b, c, d, q, wa, wb, wc, wd, wq)` | Under the same winding, `q` is inside the power sphere. Weights are additive, in squared-distance units. Five zero weights give the ordinary `insphere` sign. |
+
+### Scalar calls in a caller's kernel
+
+The flipper can use this decision for a CCW triangle `(c, a, b)` when the minimum-area threshold is zero. An exact tie leaves the edge in place. The examples use the strict compilation settings of the current probe in the module containing the **calling kernels**.
+
+```python
+import warp as wp
+import warp.geometry as geo
+
+wp.set_module_options({"fast_math": False, "fuse_fp": False})
+
+
+@wp.func
+def should_flip(c: wp.vec2, a: wp.vec2, b: wp.vec2, d: wp.vec2):
+    if geo.orient2d(c, a, d) <= 0 or geo.orient2d(c, d, b) <= 0:
+        return False
+    return geo.incircle(c, a, b, d) > 0
+```
+
+For a concrete weighted example, take `(a,b,c,d) = (0,ex,ey,ez)` and `q = (1,1,1)`. All five points lie on the same sphere. Giving only the query a positive weight makes its power distance strictly smaller than the defining sites' power distance. The orientation product handles either winding of the tetrahedron.
+
+```python
+# Inside a kernel, with the five wp.vec3 values above
+orientation = geo.orient3d(a, b, c, d)  # -1
+ordinary = geo.insphere(a, b, c, d, q)  #  0
+weighted = geo.insphere_weighted(a, b, c, d, q, 0.0, 0.0, 0.0, 0.0, 0.5)  # -1
+inside = orientation * weighted > 0  # True
+```
+
+For ffHull's pivot ranking, the proposed `orient3d_inexact(a, b, c, d)` returns the approximate signed determinant in the input precision (six times signed volume with this convention). Both the maximum-score pass and its matching pass would use that same expression. Visibility and reflex-edge decisions can use the exact scalar sign.
+
+### Unfused batch with a caller-owned retry queue
+
+For each predicate, `*_fast_filter` would return a small Warp struct with two `wp.int32` fields, `status` and `sign`. The proposed `PredicateStatus` enum has three values. `CERTIFIED` makes `sign` meaningful, including a proved zero. `UNCERTAIN` requests exact evaluation on the original finite operands. `INVALID` identifies a nonfinite input. The scalar `*_exact_slow` takes the same operands and returns the exact sign directly. Its implementation can use expansions or integers.
+
+Here `tets` is an `(N, 4)` array of points. Each row owns one output. The filter appends only uncertain row IDs, so the retry can scatter answers back in any queue order.
+
+```python
+@wp.kernel
+def filter_tets(
+    tets: wp.array2d[wp.vec3], signs: wp.array[int], status: wp.array[int], pending: wp.array[int], count: wp.array[int]
+):
+    i = wp.tid()
+    result = geo.orient3d_fast_filter(tets[i, 0], tets[i, 1], tets[i, 2], tets[i, 3])
+    status[i] = result.status
+    if result.status == geo.PredicateStatus.CERTIFIED:
+        signs[i] = result.sign
+    elif result.status == geo.PredicateStatus.UNCERTAIN:
+        slot = wp.atomic_add(count, 0, 1)
+        pending[slot] = i
+
+
+@wp.kernel
+def resolve_tets(
+    tets: wp.array2d[wp.vec3], signs: wp.array[int], status: wp.array[int], pending: wp.array[int], count: wp.array[int]
+):
+    slot = wp.tid()
+    if slot < count[0]:
+        i = pending[slot]
+        signs[i] = geo.orient3d_exact_slow(tets[i, 0], tets[i, 1], tets[i, 2], tets[i, 3])
+        status[i] = geo.PredicateStatus.CERTIFIED
+
+
+# Allocate once on tets.device, then submit both passes on the same stream.
+n = tets.shape[0]
+signs = wp.empty(n, dtype=int, device=tets.device)
+status = wp.empty_like(signs)
+pending = wp.empty_like(signs)
+count = wp.empty(1, dtype=int, device=tets.device)
+count.zero_()  # Repeat before each batch, including on graph replay.
+wp.launch(filter_tets, dim=n, inputs=[tets, signs, status, pending, count], device=tets.device)
+wp.launch(resolve_tets, dim=n, inputs=[tets, signs, status, pending, count], device=tets.device)
+```
+
+The second launch uses the capacity `n` so the count stays on device. Only the first `count[0]` lanes run exact arithmetic. Downstream kernels read `signs[i]` only for certified rows. Invalid rows retain their status.
+
+### Cooperative call inside a tiled kernel
+
+The proposed `orient3d_cooperative(a, b, c, d, active)` returns the same exact sign to each active lane before the caller continues. The function owns the block-local queue and shared workspace. The prototype launch shape is one 32-lane CUDA block per group. Every lane reaches the call in the same order, including padding lanes, which supply initialized operands and ignore their return value. The [CUDA probe](../tools/experiments/predicate_workspace.py) exercises this calling pattern.
+
+```python
+@wp.kernel
+def mark_visible(tets: wp.array2d[wp.vec3], visible: wp.array[bool]):
+    block, lane = wp.tid()
+    i = 32 * block + lane
+    active = i < tets.shape[0]
+    a, b, c, d = wp.vec3(), wp.vec3(), wp.vec3(), wp.vec3()
+    if active:
+        a, b, c, d = tets[i, 0], tets[i, 1], tets[i, 2], tets[i, 3]
+    side = geo.orient3d_cooperative(a, b, c, d, active)
+    if active:
+        visible[i] = side > 0
+
+
+n = tets.shape[0]
+visible = wp.empty(n, dtype=bool, device=tets.device)
+wp.launch_tiled(mark_visible, dim=(n + 31) // 32, block_dim=32, inputs=[tets, visible], device=tets.device)
+```
+
 ## Design
 
 ### Arithmetic worth prototyping
@@ -46,7 +156,7 @@ A filter proof depends on operation order, rounding, contraction and subnormal h
 
 ### Caller interfaces and scheduling
 
-The five unsuffixed names are candidates for scalar, divergence-safe functions returning an exact sign. An `*_inexact` determinant supplies a magnitude for existing rankings or thresholds. A `*_fast_filter` supplies a certified sign or an explicit *uncertain* state. A proved zero, an uncertain result and invalid input require distinct representations. A callable `*_exact_slow` can take the original operands directly so that a batch can retry without executing the filter twice. Keep `*_expansion` experimental while integer and expansion backends are being compared. Public result representation, supported input domains and compilation policy remain open.
+The proposed names describe what the caller requests. An experimental `*_expansion` entry point could force that backend for comparison with integer arithmetic. The public result representation, supported input domains and compilation policy remain open.
 
 | Execution | What the caller does | Where to compare it |
 | --- | --- | --- |
