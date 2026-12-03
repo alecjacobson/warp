@@ -260,6 +260,8 @@ class SegmentPairs:
     def setup(self, name, implementation, precision):
         if implementation == "native" and precision == "float64":
             raise NotImplementedError("The native edge-edge builtin only supports float32.")
+        if implementation == "warp" and not hasattr(wp.geometry, "closest_point_seg_seg"):
+            raise NotImplementedError("wp.geometry.closest_point_seg_seg() is not available in this Warp version")
         vector = wp.vec3 if precision == "float32" else wp.vec3d
         self.points = wp.array(segment_workload(262144, name, precision), dtype=vector, device="cuda:0")
         self.out = wp.empty(262144, dtype=vector, device="cuda:0")
@@ -333,6 +335,9 @@ class ClosestPairs:
     repeat = 5
 
     def setup(self, primitive, name, implementation, initial_cull):
+        query = "closest_point_seg_tri" if primitive == "tri" else "closest_point_seg_seg"
+        if implementation == "warp" and not hasattr(wp.geometry, query):
+            raise NotImplementedError(f"wp.geometry.{query}() is not available in this Warp version")
         self.points = wp.array(workload(262144, name), dtype=wp.vec3, device="cuda:0")
         self.out = wp.empty(262144, dtype=wp.types.vector(8, wp.float32), device="cuda:0")
         kernel = make_kernel(implementation, primitive == "tri", initial_cull)
@@ -382,8 +387,9 @@ def main():
         "warp_version": wp.__version__,
         "newton_commit": newton_commit,
         "benchmark_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+        # Hash the Warp that is imported, which need not be this checkout.
         "implementation_sha256": hashlib.sha256(
-            (Path(__file__).resolve().parents[2] / "warp/_src/geometry/closest.py").read_bytes()
+            (Path(wp.__file__).resolve().parent / "_src/geometry/closest.py").read_bytes()
         ).hexdigest(),
         "samples": args.samples,
         "launches": args.launches,

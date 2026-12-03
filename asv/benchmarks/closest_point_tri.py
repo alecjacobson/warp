@@ -203,7 +203,7 @@ def capture(kernel, inputs, count, launches, timed=False):
     return (cap.graph, start, end) if timed else cap.graph
 
 
-def time_graphs(graphs, launches, samples):
+def graph_times(graphs, launches, samples):
     # Both timestamps are in the graph so host throttling cannot insert an
     # idle gap between the kernels and the end event.
     times = {key: [] for key in graphs}
@@ -228,6 +228,9 @@ class PointTriangle:
     repeat = 5
 
     def setup(self, name, method):
+        for query in ("closest_point_point_tri", "tri_feature"):
+            if method == "warp" and not hasattr(wp.geometry, query):
+                raise NotImplementedError(f"wp.geometry.{query}() is not available in this Warp version")
         n = 262144
         self.inputs = [
             wp.array(workload(n, name), dtype=wp.vec3, device="cuda:0"),
@@ -372,7 +375,7 @@ def main():
             key: capture(kernel, [data, bary, distances, ids], args.count, args.launches, timed=True)
             for key, kernel in kernels.items()
         }
-        times = time_graphs(graphs, args.launches, args.samples)
+        times = graph_times(graphs, args.launches, args.samples)
         print(name, times, flush=True)
         errors = accuracy(raw, accuracy_kernels, args.accuracy_samples) if args.accuracy_samples else {}
         print("accuracy", errors, flush=True)
