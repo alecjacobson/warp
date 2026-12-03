@@ -18,10 +18,10 @@ from warp.tests.unittest_utils import add_function_test, get_test_devices
 @wp.kernel
 def query(points: wp.array2d[Any], barycentrics: wp.array[Any], distances: wp.array[Any], features: wp.array[int]):
     i = wp.tid()
-    bary, d2, feature = wp.geometry.closest_point_point_tri(points[i, 0], points[i, 1], points[i, 2], points[i, 3])
+    bary, d2 = wp.geometry.closest_point_point_tri(points[i, 0], points[i, 1], points[i, 2], points[i, 3])
     barycentrics[i] = bary
     distances[i] = d2
-    features[i] = feature
+    features[i] = wp.geometry.tri_feature(bary)
 
 
 @wp.kernel
@@ -29,9 +29,26 @@ def objective(bary: wp.array[Any], d2: wp.array[Any], loss: wp.array[Any]):
     loss[0] = d2[0] + type(d2[0])(0.3) * bary[0][1] + type(d2[0])(0.7) * bary[0][2]
 
 
+@wp.kernel
+def features_kernel(barycentrics: wp.array[Any], features: wp.array[int]):
+    i = wp.tid()
+    features[i] = wp.geometry.tri_feature(barycentrics[i])
+
+
+@wp.kernel
+def segment_features_kernel(points: wp.array2d[Any], features: wp.array[int]):
+    i = wp.tid()
+    _t, bary, _d2 = wp.geometry.closest_point_seg_tri(
+        points[i, 0], points[i, 1], points[i, 2], points[i, 3], points[i, 4]
+    )
+    features[i] = wp.geometry.tri_feature(bary)
+
+
 for vector, scalar in ((wp.vec3, wp.float32), (wp.vec3d, wp.float64)):
     wp.overload(query, [wp.array2d[vector], wp.array[vector], wp.array[scalar], wp.array[int]])
     wp.overload(objective, [wp.array[vector], wp.array[scalar], wp.array[scalar]])
+    wp.overload(features_kernel, [wp.array[vector], wp.array[int]])
+    wp.overload(segment_features_kernel, [wp.array2d[vector], wp.array[int]])
 
 
 def feature_of(bary):
@@ -238,6 +255,62 @@ def test_point_triangle_short_edge_projection(test, device):
         check_cases(test, [[p, *order] for order in permutations((a, b, c))], device, precision)
 
 
+def test_tri_feature_supports(test, device):
+    """Read each triangle feature from the positive weights of barycentric coordinates."""
+    feature = wp.geometry.TriangleFeature
+    for precision, vector in ((np.float32, wp.vec3), (np.float64, wp.vec3d)):
+        tiny = float(np.finfo(precision).smallest_subnormal)
+        cases = [
+            ([1, 0, 0], feature.VERTEX_0),
+            ([0, 1, 0], feature.VERTEX_1),
+            ([0, 0, 1], feature.VERTEX_2),
+            ([0.25, 0.75, 0], feature.EDGE_01),
+            ([0.5, 0, 0.5], feature.EDGE_02),
+            ([0, 0.125, 0.875], feature.EDGE_12),
+            ([0.25, 0.25, 0.5], feature.FACE),
+            # Any positive weight counts, however small. Negative zero, negative
+            # and NaN weights do not.
+            ([tiny, 1, 0], feature.EDGE_01),
+            ([-0.0, 1, 0], feature.VERTEX_1),
+            ([-1, 0.5, 0.5], feature.EDGE_12),
+            ([np.nan, 1, 0], feature.VERTEX_1),
+            ([0, 0, 0], feature.INVALID),
+            ([-1, 0, -0.5], feature.INVALID),
+            ([np.nan, np.nan, np.nan], feature.INVALID),
+        ]
+        barycentrics = wp.array(np.array([case[0] for case in cases], dtype=precision), dtype=vector, device=device)
+        ids = wp.empty(len(cases), dtype=int, device=device)
+        wp.launch(features_kernel, len(cases), inputs=[barycentrics, ids], device=device)
+        np.testing.assert_array_equal(ids.numpy(), [int(case[1]) for case in cases])
+        # The function is also callable from Python.
+        test.assertEqual(wp.geometry.tri_feature(vector(0.5, 0.0, 0.5)), feature.EDGE_02)
+        test.assertEqual(wp.geometry.tri_feature(vector(0.0, 0.0, 0.0)), feature.INVALID)
+
+
+def test_tri_feature_segment_triangle(test, device):
+    """Read the triangle feature of a segment's closest point from its barycentric coordinates."""
+    feature = wp.geometry.TriangleFeature
+    tri = [[0, 0, 0], [2, 0, 0], [0, 2, 0]]
+    cases = [
+        ([[0.5, 0.5, 1], [0.5, 0.5, 3]], feature.FACE),  # endpoint over the interior
+        ([[0.5, 0.5, -1], [0.5, 0.5, 1]], feature.FACE),  # piercing the interior
+        ([[1, -1, 1], [1, -3, 2]], feature.EDGE_01),
+        ([[-1, 1, 1], [-3, 1, 2]], feature.EDGE_02),
+        ([[2, 2, 1], [3, 3, 2]], feature.EDGE_12),
+        ([[-1, -1, 1], [-2, -2, 2]], feature.VERTEX_0),
+        ([[3, -1, 1], [4, -2, 2]], feature.VERTEX_1),
+        ([[-1, 3, 1], [-2, 4, 2]], feature.VERTEX_2),
+        # A point exactly on the boundary has the lower-dimensional feature.
+        ([[1, 0, -1], [1, 0, 1]], feature.EDGE_01),
+        ([[0, 0, -1], [0, 0, 1]], feature.VERTEX_0),
+    ]
+    for precision, vector in ((np.float32, wp.vec3), (np.float64, wp.vec3d)):
+        points = wp.array(np.array([[*case[0], *tri] for case in cases], dtype=precision), dtype=vector, device=device)
+        ids = wp.empty(len(cases), dtype=int, device=device)
+        wp.launch(segment_features_kernel, len(cases), inputs=[points, ids], device=device)
+        np.testing.assert_array_equal(ids.numpy(), [int(case[1]) for case in cases])
+
+
 def test_point_triangle_translation(test, device):
     tri = [[0, 0, 0], [2, 0, 0], [0, 2, 0]]
     cases = []
@@ -353,6 +426,8 @@ for test in (
     test_point_triangle_exact_boundaries,
     test_point_triangle_rotated_slivers,
     test_point_triangle_short_edge_projection,
+    test_tri_feature_supports,
+    test_tri_feature_segment_triangle,
     test_point_triangle_translation,
     test_point_triangle_gradients,
     test_point_triangle_distance_gradients,

@@ -15,12 +15,22 @@ collapsed, very small, and very large triangles.
 
 ## Design
 
-`closest_point_point_tri(p, v0, v1, v2)` returns `(bary, distance_squared, feature)`.
+`closest_point_point_tri(p, v0, v1, v2)` returns `(bary, distance_squared)`.
 The name, argument order, and parameter names follow `closest_point_seg_tri` and
-`intersect_seg_tri`. `TriangleFeature` is an `IntEnum` with vertices `VERTEX_0`,
-`VERTEX_1`, and `VERTEX_2` numbered 0–2, edges `EDGE_01`, `EDGE_02`, and `EDGE_12`
-numbered 3–5, and `FACE` numbered 6. These values match Newton's feature
-constants, which name the vertices A, B, and C.
+`intersect_seg_tri`. `tri_feature(bary)` returns the `TriangleFeature` of the
+point that barycentric coordinates name. `TriangleFeature` is an `IntEnum` with
+vertices `VERTEX_0`, `VERTEX_1`, and `VERTEX_2` numbered 0–2, edges `EDGE_01`,
+`EDGE_02`, and `EDGE_12` numbered 3–5, and `FACE` numbered 6. These values match
+Newton's feature constants, which name the vertices A, B, and C. `INVALID`,
+numbered -1, is the result for coordinates with no positive weight.
+
+The feature is not a third return value because the coordinates already carry
+it. Every region writes an exact zero for each vertex it does not involve, and
+`tri_feature` only reads that pattern. One function therefore serves both
+`closest_point_point_tri` and `closest_point_seg_tri`. In exchange, the
+coordinates must reach `tri_feature` unchanged: rebuilding a weight from the
+other two, or narrowing the scalar type, can change the pattern. Inferring a
+feature from the native helper's two weights goes wrong in exactly this way.
 
 The feature names the relative interior of the returned barycentric support.
 Exactly zero weights identify the lower-dimensional features; there is no
@@ -62,6 +72,8 @@ oblique edge projections, degenerate triangles, scales from 1e-15 to 1e15,
 rotated slivers, translation, finite-difference gradients in all seven regions
 (with each weight in turn recomputed by partition of unity, and on a sliver),
 and the squared-distance envelope gradient at multiple scales on CPU and CUDA.
+Further tests cover `tri_feature` on every support and on coordinates with no positive weight, and
+`tri_feature` applied to `closest_point_seg_tri` results.
 
 `asv/benchmarks/closest_point_tri.py` compares against the actual native
 `wp::closest_point_to_triangle` header and a verbatim copy of Newton's helper

@@ -49,3 +49,4 @@ Kernel API
    intersect_tri_tri_self
    super_fibonacci
    swept_volume_sdf
+   tri_feature

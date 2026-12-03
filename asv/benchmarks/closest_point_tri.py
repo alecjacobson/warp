@@ -128,7 +128,8 @@ def make_kernel(method, features=True, newton_function=triangle_closest_point):
         i = wp.tid()
         p, a, b, c = points[0, i], points[1, i], points[2, i], points[3, i]
         if wp.static(method == "warp"):
-            bary, distance, feature = wp.geometry.closest_point_point_tri(p, a, b, c)
+            bary, distance = wp.geometry.closest_point_point_tri(p, a, b, c)
+            feature = wp.geometry.tri_feature(bary)
         elif wp.static(method == "newton"):
             closest, bary, feature = newton_function(a, b, c, p)
             distance = wp.length_sq(closest - p)

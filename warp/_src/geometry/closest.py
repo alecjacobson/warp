@@ -188,6 +188,13 @@ def closest_point_seg_tri(p0: wp.vec3, p1: wp.vec3, v0: wp.vec3, v1: wp.vec3, v2
         ``p0 + t * (p1 - p0)`` and ``bary[0] * v0 + bary[1] * v1 + bary[2] * v2``.
         ``t`` lies in [0, 1]; barycentric coordinates are nonnegative and sum to
         one. Degenerate triangles are treated as the union of their edges.
+        A weight is exactly zero where the closest point does not involve that
+        vertex, so :func:`tri_feature` reads the vertex, open edge, or open face
+        containing the closest triangle point from ``bary``.
+
+    Next to a triangle vertex, a closest point on an open edge is resolved down
+    to about one unit in the last place of the edge length. Closer to the vertex
+    than that, the query can return the vertex itself.
 
     This finite feature query includes piercing, coplanar, and boundary cases.
     Nonunique minima use deterministic input-order tie breaking. Derivatives
@@ -211,8 +218,13 @@ register_api_function(closest_point_seg_tri, module="warp.geometry", python_call
 
 
 class TriangleFeature(enum.IntEnum):
-    """Triangle feature containing a closest point in its relative interior."""
+    """Triangle feature containing a point in its relative interior.
 
+    :func:`tri_feature` returns these values for barycentric coordinates.
+    """
+
+    INVALID = -1
+    """The barycentric coordinates have no positive weight, so they name no feature."""
     VERTEX_0 = 0
     """Vertex ``v0``."""
     VERTEX_1 = 1
@@ -233,8 +245,45 @@ class TriangleFeature(enum.IntEnum):
 def _triangle_feature(bary: Any):
     zero = type(bary[0])(0.0)
     # Support masks 1, 2, 4 name vertices; 3, 5, 6 name edges; 7 names the face.
+    # An empty support gives -1, which is TriangleFeature.INVALID.
     mask = int(bary[0] > zero) + 2 * int(bary[1] > zero) + 4 * int(bary[2] > zero)
     return mask - 1 + int(mask == 3) - int(mask == 4)
+
+
+@wp.func(inline=True)
+def tri_feature(bary: wp.vec3):
+    """Return the triangle feature that contains a point given by barycentric coordinates.
+
+    Args:
+        bary: Barycentric coordinates of a point on a closed triangle, as
+            returned by :func:`closest_point_point_tri` or
+            :func:`closest_point_seg_tri`.
+
+    Returns:
+        Integer :class:`TriangleFeature` of the vertex, open edge, or open face
+        whose relative interior contains the point: the feature spanned by the
+        vertices with a positive weight. :attr:`TriangleFeature.INVALID` if no
+        weight is positive, which includes NaN weights.
+
+    Weights are compared with zero exactly; no tolerance is applied. Pass the
+    coordinates exactly as the query returned them. Rebuilding one weight from
+    the other two, or converting the coordinates to a narrower scalar type, can
+    turn an exact zero into a small nonzero value or the reverse, and so change
+    the feature.
+
+    The result names the feature of the returned closest point. If the closest
+    point is not unique, it names the feature of the point the query selected.
+    The result is not differentiable.
+    """
+    return _triangle_feature(bary)
+
+
+@wp.func(inline=True)
+def tri_feature(bary: wp.vec3d):
+    return _triangle_feature(bary)
+
+
+register_api_function(tri_feature, module="warp.geometry", python_callable=True, differentiable=False)
 
 
 @wp.func(inline=True)
@@ -344,7 +393,7 @@ def _point_triangle(p: Any, a: Any, b: Any, c: Any):
         b2 = one - (b0 + b1)
     bary = type(a)(b0, b1, b2)
     delta = b1 * ab0 + b2 * ac0 - ap0
-    return bary, wp.dot(delta, delta), _triangle_feature(bary)
+    return bary, wp.dot(delta, delta)
 
 
 @wp.func(inline=True)
@@ -358,11 +407,12 @@ def closest_point_point_tri(p: wp.vec3, v0: wp.vec3, v1: wp.vec3, v2: wp.vec3):
         v2: Third triangle vertex.
 
     Returns:
-        Tuple ``(bary, distance_squared, feature)``. The closest point is
+        Tuple ``(bary, distance_squared)``. The closest point is
         ``bary[0] * v0 + bary[1] * v1 + bary[2] * v2``. The nonnegative weights
-        sum to one up to rounding. ``feature`` is an integer :class:`TriangleFeature`
-        identifying the relative interior of the returned barycentric support:
-        a vertex, an open edge, or the open face.
+        sum to one up to rounding. A weight is exactly zero where the closest
+        point does not involve that vertex, so :func:`tri_feature` reads the
+        vertex, open edge, or open face containing the closest point from
+        ``bary``.
 
     For reconstruction at large world coordinates, prefer
     ``v0 + bary[1] * (v1 - v0) + bary[2] * (v2 - v0)`` to the weighted sum.
@@ -374,10 +424,9 @@ def closest_point_point_tri(p: wp.vec3, v0: wp.vec3, v1: wp.vec3, v2: wp.vec3):
     feature. Floating-point rounding can change classifications near a boundary.
 
     The coordinates and squared distance are differentiable away from feature
-    changes and ties; the integer feature is not differentiable. Inputs and
-    intermediate differences and products must be representable in the chosen
-    precision. Finite forward values do not guarantee finite reverse-mode
-    intermediate values at extreme scales.
+    changes and ties. Inputs and intermediate differences and products must be
+    representable in the chosen precision. Finite forward values do not
+    guarantee finite reverse-mode intermediate values at extreme scales.
     """
     return _point_triangle(p, v0, v1, v2)
 

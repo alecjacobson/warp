@@ -32,6 +32,9 @@ Names, argument order, and parameter names follow `intersect_seg_tri` and the
 singular `wp.closest_point_edge_edge`.
 
 The parameters reconstruct witnesses without adding redundant coordinate outputs.
+The triangle feature that holds the closest point is not a separate output
+either: `tri_feature(bary)` reads it from the exact zeros of the returned
+coordinates, as described in the point–triangle design note.
 They remain differentiable for consumers that need more than distance. No
 intersection plane tolerance or absolute segment-length cutoff is used. Exactly
 collapsed segments are points; zero-area triangles reduce to their edges.
