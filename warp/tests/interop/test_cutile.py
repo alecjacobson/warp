@@ -569,6 +569,26 @@ add_function_test(TestCutileHelpers, "test_array_pointer_args", test_array_point
 class TestCutileDeclaration(unittest.TestCase):
     """Operand planning and toolchain-free error paths (needs cuda.tile for dtypes only)."""
 
+    def test_function_compile_options_rejected(self):
+        """Reject root and nested policies that the foreign linker cannot preserve."""
+
+        @wp.func(fuse_fp=False)
+        def strict_product(a: float, b: float):
+            return a * b
+
+        @wp.func
+        def nested_product(a: float, b: float):
+            return strict_product(a, b)
+
+        @wp.func(fast_math=True)
+        def fast_product(a: float, b: float):
+            return a * b
+
+        for function in (strict_product, nested_product, fast_product):
+            with self.subTest(function=function.key):
+                with self.assertRaisesRegex(ValueError, "cuTile export does not support function-local"):
+                    wpct.export_func(function)
+
     def test_export_func_validation_errors(self):
         """Reject bad declarations before any toolchain or GPU work happens."""
         # not a @wp.func

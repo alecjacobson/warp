@@ -498,6 +498,11 @@ def _codegen_warp_source(func, num_threads: int) -> str:
     # reached through wp.grad() are queued during the build and built after it
     for deferred in builder.deferred_functions:
         builder.build_function(deferred)
+    if any(callee.compile_options for callee in builder.functions):
+        raise ValueError(
+            "cuTile export does not support function-local fuse_fp or fast_math options: "
+            "the foreign linker cannot preserve floating-point policy boundaries"
+        )
     # The flags that make codegen emit a function's adjoint live on the shared
     # Function objects and are left behind by whatever module built them last.
     # Recompute them for this build exactly as a module build does: no backward
@@ -1794,6 +1799,10 @@ def export_func(
     Requires the CUDA Toolkit 13.5 ``tileiras``, found in the
     ``nvidia-cuda-tileiras`` wheel that ``warp-lang[cutile]`` installs, else
     on ``PATH``.
+
+    The function and its callees must not declare function-local ``fuse_fp`` or
+    ``fast_math`` options. Export raises ``ValueError`` because the foreign linker
+    cannot preserve those floating-point policy boundaries.
 
     Args:
         func: A concrete (non-generic) ``@wp.func`` with scalar, vector, matrix,

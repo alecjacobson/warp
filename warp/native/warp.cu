@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2022 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2022-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 #include "warp.h"
@@ -5139,6 +5139,16 @@ size_t wp_cuda_compile_program(
         fprintf(stderr, "Warp error: linking floating-point policy PTX objects requires CUBIN output\n");
         return size_t(-1);
     }
+#if !WP_ENABLE_MATHDX
+    if (has_ptx_inputs) {
+        fprintf(
+            stderr,
+            "Warp error: function-local floating-point policies require nvJitLink support (build Warp with MathDx "
+            "enabled)\n"
+        );
+        return size_t(-1);
+    }
+#endif
 
     if (use_ltoir && num_ltoirs > 0) {
         fprintf(stderr, "Warp error: raw LTOIR output cannot be combined with external link inputs\n");
@@ -5210,7 +5220,7 @@ size_t wp_cuda_compile_program(
     }
 
     append_common_nvrtc_compile_options(
-        opts, use_ptx || has_ptx_inputs, arch, debug, optimization_level, verify_fp, fast_math, fuse_fp, lineinfo
+        opts, use_ptx && !use_ptx_object, arch, debug, optimization_level, verify_fp, fast_math, fuse_fp, lineinfo
     );
 
     for (int i = 0; i < num_cuda_include_dirs; i++) {

@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2022 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2022-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 from __future__ import annotations
@@ -1570,11 +1570,17 @@ def func(
     Example:
         Preserve intermediate roundings inside a helper:
 
-        .. code-block:: python
-
-            @wp.func(fuse_fp=False, fast_math=False)
-            def rounded_product_error(a: wp.float64, b: wp.float64):
-                return a * b - wp.float64(1.0)
+        >>> @wp.func(fuse_fp=False, fast_math=False)
+        ... def rounded_product_error(a: wp.float64, b: wp.float64):
+        ...     return a * b - wp.float64(1.0)
+        >>> @wp.kernel(module="unique", module_options={"fuse_fp": True})
+        ... def compare_rounding(values: wp.array[wp.float64], output: wp.array[wp.float64]):
+        ...     output[0] = rounded_product_error(values[0], values[1])
+        >>> values = wp.array([1.0 + 2.0**-27, 1.0 - 2.0**-27], dtype=wp.float64, device="cpu")
+        >>> output = wp.empty(1, dtype=wp.float64, device="cpu")
+        >>> wp.launch(compare_rounding, dim=1, inputs=[values, output], device="cpu")
+        >>> output.numpy().tolist()
+        [0.0]
 
     See also:
         :func:`warp.kernel` for defining kernels that can be launched on devices.
@@ -3216,7 +3222,7 @@ def _verify_library_version(lib, library_name: str, version_symbol: str, expecte
 # using get_hash().  In addition, the ModuleHasher takes care of filtering out
 # duplicate kernels for codegen (see get_unique_kernels()).
 class ModuleHasher:
-    def __init__(self, kernels, options):
+    def __init__(self, kernels, options, fp_specializations=None):
         # Hashing another block-size variant can change the shared Kernel.hash
         # (e.g. when deferred statics depend on tile lengths). Preserve this
         # variant's hashes so executables can resolve their own compiled symbols.
@@ -3226,6 +3232,13 @@ class ModuleHasher:
         # cache function hashes to avoid hashing multiple times
         self.function_hashes = {}  # (function: hash)
         self.has_function_compile_options = False
+        self.requires_fp_scopes = bool(fp_specializations)
+        self.fp_specializations = {}
+        for (base_func, fuse_fp, fast_math), specialized in (fp_specializations or {}).items():
+            func = base_func
+            while getattr(func, "_callable_original", None) is not None or func.generic_parent is not None:
+                func = getattr(func, "_callable_original", None) or func.generic_parent
+            self.fp_specializations.setdefault(func.adj, []).append(((fuse_fp, fast_math), specialized.adj))
 
         # avoid recursive spiral of doom (e.g., function calling an overload of itself)
         self.functions_in_progress = set()
@@ -3374,7 +3387,7 @@ class ModuleHasher:
                 ch.update(f"{option}:{value}".encode())
             if ovl.compile_options:
                 self.has_function_compile_options = True
-                ch.update(b"function-fp-scopes-v2")
+                ch.update(b"function-fp-scopes-v5")
 
         h = ch.digest()
 
@@ -3485,6 +3498,12 @@ class ModuleHasher:
                 else:
                     ch.update(self.hash_function(f))
 
+        # Include deferred statics from every policy instance, including custom
+        # gradient and replay adjoints hashed directly by their forward function.
+        for policy, specialized_adj in sorted(self.fp_specializations.get(adj, ()), key=lambda item: item[0]):
+            ch.update(bytes(policy))
+            ch.update(self.hash_adjoint(specialized_adj))
+
         return ch.digest()
 
     def get_constant_bytes(self, value) -> bytes:
@@ -3537,8 +3556,6 @@ class ModuleBuilder:
 
         if hasher is None:
             hasher = ModuleHasher(module._get_live_kernels(), options)
-        if target == "cuda" and options.get("llvm_cuda") and hasher.has_function_compile_options:
-            raise ValueError("Function-local floating-point options are not supported by llvm_cuda")
 
         # A different block-size variant may have changed the shared
         # Kernel.hash since this hasher was cached. Emit this variant's symbols.
@@ -3734,13 +3751,21 @@ class ModuleBuilder:
             return func
         effective = {name: caller_options[name] for name in ("fuse_fp", "fast_math")}
         effective.update(func.compile_options)
-        if func.inline_hint == "forceinline" and any(effective[name] != caller_options[name] for name in effective):
+        if self.target == "cpu":
+            effective["fast_math"] = self.options["fast_math"]
+        if (
+            self.target is not None
+            and func.inline_hint == "forceinline"
+            and any(effective[name] != caller_options[name] for name in effective)
+        ):
             raise WarpCodegenError(
                 f"Function '{func.key}' cannot require inlining across floating-point compilation policies"
             )
         if all(effective[name] == self.options[name] for name in effective):
             return func
-        if func.native_snippet is not None:
+        if self.target == "cuda" and self.options.get("llvm_cuda"):
+            raise ValueError("Function-local floating-point policy boundaries are not supported by llvm_cuda")
+        if self.target is not None and func.native_snippet is not None:
             raise WarpCodegenError("Function-local floating-point options do not support native snippets")
         key = (func, effective["fuse_fp"], effective["fast_math"])
         if key not in self.fp_specializations:
@@ -3756,7 +3781,7 @@ class ModuleBuilder:
                 custom_reverse_mode=func.adj.custom_reverse_mode,
                 custom_reverse_num_input_args=func.adj.custom_reverse_num_input_args,
                 transformers=func.adj.transformers,
-                source=func.adj.source,
+                source_metadata=func.adj,
             )
             specialized.adj.callable_arg_values = getattr(func.adj, "callable_arg_values", None)
             specialized.adj.fp_options = effective
@@ -4152,6 +4177,7 @@ class ModuleBuilder:
             scopes = sorted({int(fuse_fp) + 2 * int(fast_math) for _, fuse_fp, fast_math in self.fp_specializations})
             source = (
                 f"// wp_function_fp_scopes: {','.join(map(str, scopes))}\n"
+                f"#define WP_FP_ROOT_SCOPE {root_scope}\n"
                 f"#ifndef WP_FP_SCOPE\n#define WP_FP_SCOPE {root_scope}\n#endif\n"
                 f"#define {_APIC_LINK_INPUTS_MARKER} 1\n" + source
             )
@@ -4781,7 +4807,7 @@ class Module:
                     if isinstance(func, warp._src.context.Function) and func.module is not None:
                         add_ref(func.module)
 
-                    if isinstance(func, warp._src.context.Function) and not func.is_builtin():
+                    if isinstance(func, warp._src.context.Function):
                         # Function targets can come from arguments or defaults;
                         # either way their modules must invalidate this module.
                         for callable_func in warp._src.codegen.iter_call_callable_arg_targets(
@@ -4825,10 +4851,8 @@ class Module:
         This function always creates a new ``ModuleHasher`` and computes the hash.
         """
         block_dim = self.options["block_dim"]
-        options = self.resolve_options(warp.config)
-        self.hashers[block_dim] = ModuleHasher(self._get_live_kernels(), options)
-        self.resolved_options[block_dim] = options
-        return self.hashers[block_dim].get_hash()
+        self.hashers.pop(block_dim, None)
+        return self.get_module_hash(block_dim)
 
     @synchronized(_codegen_lock)
     def get_module_hash(self, block_dim: int | None = None) -> bytes:
@@ -4851,16 +4875,14 @@ class Module:
         # and clobber the state this thread is about to hash.
         if self.has_unresolved_static_expressions or block_dim not in self.hashers:
             with _codegen_lock:
-                if self.has_unresolved_static_expressions:
-                    options = self.resolve_options(warp.config, block_dim=block_dim)
-                    builder_options = options | {"output_arch": None, "block_dim": block_dim}
-                    _ = ModuleBuilder(self, builder_options)
+                options = self.resolve_options(warp.config, block_dim=block_dim)
+                hasher = ModuleHasher(self._get_live_kernels(), options)
+                if self.has_unresolved_static_expressions or hasher.has_function_compile_options:
+                    builder = ModuleBuilder(self, options | {"output_arch": None}, hasher=hasher)
+                    hasher = ModuleHasher(self._get_live_kernels(), options, builder.fp_specializations)
                     self.has_unresolved_static_expressions = False
-
-                if block_dim not in self.hashers:
-                    options = self.resolve_options(warp.config, block_dim=block_dim)
-                    self.hashers[block_dim] = ModuleHasher(self._get_live_kernels(), options)
-                    self.resolved_options[block_dim] = options
+                self.hashers[block_dim] = hasher
+                self.resolved_options[block_dim] = options
 
         return self.hashers[block_dim].get_hash()
 
@@ -4915,9 +4937,11 @@ class Module:
                 snapshot[kernel.get_mangled_name(kernel_hash=kernel_hash)] = kernel.adj.det_meta
         return snapshot
 
-    def _use_ptx(self, device) -> bool:
+    def _use_ptx(self, device, block_dim=None) -> bool:
         if self.options.get("cuda_output") is None and warp.config.cuda_output is None:
-            if any(hasher.has_function_compile_options for hasher in self.hashers.values()):
+            self.get_module_hash(block_dim)
+            active_block_dim = block_dim if block_dim is not None else self.options["block_dim"]
+            if self.hashers[active_block_dim].requires_fp_scopes:
                 if not device.is_cubin_supported:
                     raise ValueError("Function-local floating-point options require CUBIN support for the CUDA device")
                 return False
@@ -4937,12 +4961,12 @@ class Module:
 
         return module_name_short
 
-    def _get_compile_arch(self, device: Device | None = None) -> int | None:
+    def _get_compile_arch(self, device: Device | None = None, block_dim=None) -> int | None:
         if device is None:
             device = runtime.get_device()
 
         output_arch = device.get_cuda_compile_arch()
-        if device.is_cuda and not self._use_ptx(device):
+        if device.is_cuda and not self._use_ptx(device, block_dim):
             return device.arch
         return output_arch
 
@@ -4983,7 +5007,7 @@ class Module:
         if final_arch is None:
             if device:
                 # Infer the architecture from the device
-                final_arch = self._get_compile_arch(device)
+                final_arch = self._get_compile_arch(device, block_dim)
             else:
                 raise ValueError(
                     "Either 'device' or 'output_arch' must be provided to determine compilation architecture"
@@ -4992,7 +5016,7 @@ class Module:
         # Determine if we should compile to PTX or CUBIN
         if use_ptx is None:
             if device:
-                use_ptx = self._use_ptx(device)
+                use_ptx = self._use_ptx(device, block_dim)
             else:
                 init()
                 use_ptx = final_arch not in runtime.nvrtc_supported_archs
@@ -5139,7 +5163,7 @@ class Module:
                     self.mark_modified()
 
         if output_arch is None:
-            output_arch = self._get_compile_arch(device)  # Will remain at None if device is CPU
+            output_arch = self._get_compile_arch(device, options["block_dim"])  # None for CPU targets
 
         # output_arch is None for CPU targets, set to a SM architecture for CUDA
         is_cpu = output_arch is None
@@ -5467,7 +5491,7 @@ class Module:
                     module_load_timer.extra_msg = " (cached)"
             else:
                 output_name = self._get_compile_output_name(device, block_dim=active_block_dim)
-                output_arch = self._get_compile_arch(device)
+                output_arch = self._get_compile_arch(device, active_block_dim)
 
                 module_dir = os.path.join(warp.config.kernel_cache_dir, module_name_short)
                 meta_path = os.path.join(module_dir, self._get_meta_name(block_dim=active_block_dim))

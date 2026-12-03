@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import inspect
+import json
 import subprocess
 import sys
 import tempfile
@@ -11,6 +13,7 @@ from typing import Any
 import numpy as np
 
 import warp as wp
+import warp._src.build
 from warp.tests.unittest_utils import add_function_test, get_cuda_test_devices, get_test_devices
 
 
@@ -316,29 +319,340 @@ def test_compile_time_traces(test, device):
         test.assertGreaterEqual(len(traces), 2)
 
 
+@wp.func(fuse_fp=False)
+def strict_tile_body(values: wp.array[float]):
+    tile = wp.tile_load(values, shape=4)
+    return wp.tile_sum(tile)[0]
+
+
+@wp.kernel(module="unique")
+def tile_body_kernel(values: wp.array[float], output: wp.array[float]):
+    output[0] = strict_tile_body(values)
+
+
+@wp.func(fuse_fp=False)
+def strict_texture_sample(texture: wp.Texture2D, uv: wp.vec2f):
+    return (
+        wp.texture_sample(texture, uv, dtype=float)
+        + 2.0 * wp.texture_sample(texture, uv + wp.vec2f(0.01, 0.0), dtype=float)
+        + 3.0 * wp.texture_sample(texture, uv - wp.vec2f(0.01, 0.0), dtype=float)
+    )
+
+
+@wp.kernel(module="unique", enable_backward=False)
+def texture_scopes_kernel(textures: wp.array[wp.Texture2D], uv: wp.vec2f, output: wp.array2d[float]):
+    tid = wp.tid()
+    texture = textures[tid]
+    output[tid, 0] = (
+        wp.texture_sample(texture, uv, dtype=float)
+        + 2.0 * wp.texture_sample(texture, uv + wp.vec2f(0.01, 0.0), dtype=float)
+        + 3.0 * wp.texture_sample(texture, uv - wp.vec2f(0.01, 0.0), dtype=float)
+    )
+    output[tid, 1] = strict_texture_sample(texture, uv)
+
+
+def test_texture_scopes(test, device):
+    """Preserve lane-varying texture samples in both policy units."""
+    textures = [
+        wp.Texture2D(
+            np.full((4, 4), value, dtype=np.float32),
+            filter_mode=wp.TextureFilterMode.CLOSEST,
+            address_mode=wp.TextureAddressMode.CLAMP,
+            num_mip_levels=2,
+            device=device,
+        )
+        for value in (1.5, 3.0, 4.5, 6.0)
+    ]
+    texture_array = wp.array(textures, dtype=wp.Texture2D, device=device)
+    output = wp.empty((4, 2), dtype=float, device=device)
+    wp.launch(texture_scopes_kernel, dim=4, inputs=[texture_array, wp.vec2f(0.5), output], device=device)
+    np.testing.assert_array_equal(output.numpy(), [[9.0, 9.0], [18.0, 18.0], [27.0, 27.0], [36.0, 36.0]])
+
+
+def test_specialized_static_hash(test, device):
+    """Invalidate specialized code when a loop-dependent static value changes."""
+    hashes = []
+    for table in ([1.0, 2.0, 3.0], [1.0, 2.0, 4.0]):
+        static_sum_kernel = make_static_sum_kernel(table)
+
+        output = wp.empty(1, dtype=float, device=device)
+        wp.launch(static_sum_kernel, dim=1, inputs=[output], device=device)
+        np.testing.assert_array_equal(output.numpy(), [sum(table)])
+        hashes.append(static_sum_kernel.module.get_module_hash())
+    test.assertNotEqual(*hashes)
+
+
+def make_static_sum_kernel(table):
+    @wp.func(fuse_fp=False, module="unique")
+    def strict_table_sum():
+        total = 0.0
+        for index in range(3):
+            total += wp.static(table[index])
+        return total
+
+    @wp.kernel(module="unique", enable_backward=False)
+    def static_sum_kernel(output: wp.array[float]):
+        output[0] = strict_table_sum()
+
+    return static_sum_kernel
+
+
+def make_static_gradient_kernel(table):
+    @wp.func(fuse_fp=False, module="unique")
+    def identity_with_custom_gradient(value: float):
+        return value
+
+    @wp.func_grad(identity_with_custom_gradient)
+    def custom_gradient(value: float, adj_ret: float):
+        scale = 0.0
+        for index in range(3):
+            scale += wp.static(table[index])
+        wp.adjoint[value] += scale * adj_ret
+
+    @wp.kernel(module="unique")
+    def static_gradient_kernel(values: wp.array[float], output: wp.array[float]):
+        output[0] = identity_with_custom_gradient(values[0])
+
+    return static_gradient_kernel
+
+
+def test_specialized_gradient_static_hash(test, device):
+    """Invalidate specialized custom gradients when their deferred static values change."""
+    hashes = []
+    for table in ([1.0, 2.0, 3.0], [1.0, 2.0, 4.0]):
+        gradient_kernel = make_static_gradient_kernel(table)
+        values = wp.ones(1, dtype=float, device=device, requires_grad=True)
+        output = wp.empty(1, dtype=float, device=device, requires_grad=True)
+        with wp.Tape() as tape:
+            wp.launch(gradient_kernel, dim=1, inputs=[values, output], device=device)
+        tape.backward(output)
+        np.testing.assert_array_equal(values.grad.numpy(), [sum(table)])
+        hashes.append(gradient_kernel.module.get_module_hash())
+    test.assertNotEqual(*hashes)
+
+
+def test_crlf_policy_source(test, device):
+    """Compile policy units from source files with Windows line endings."""
+    evaluate_kernel = make_compare_kernel(True, False)
+    wp.set_module_options({"block_dim": 1}, module=evaluate_kernel.module)
+    with tempfile.TemporaryDirectory() as module_dir:
+        paths = wp.compile_aot_module(evaluate_kernel.module, device=device, module_dir=module_dir, use_ptx=False)
+        binary_path = paths[0]
+        source_path = next(Path(module_dir).glob("*.cpp" if device.is_cpu else "*.cu"))
+        source_path.write_bytes(source_path.read_bytes().replace(b"\r\n", b"\n").replace(b"\n", b"\r\n"))
+        if device.is_cpu:
+            warp._src.build.build_cpu(str(binary_path), str(source_path), block_dim=1, use_precompiled_headers=False)
+        else:
+            warp._src.build.build_cuda(
+                str(source_path), device.arch, str(binary_path), pch_dir=None, use_precompiled_headers=False
+            )
+        evaluate_kernel.module.load(
+            device,
+            binary_path=str(binary_path),
+            meta_path=str(next(Path(module_dir).glob("*.meta"))),
+            output_arch=None if device.is_cpu else device.arch,
+        )
+        values = wp.array([1.0 + 2.0**-27, 1.0 - 2.0**-27], dtype=wp.float64, device=device)
+        output = wp.empty(6, dtype=wp.float64, device=device)
+        wp.launch(evaluate_kernel, dim=1, inputs=[values, output], device=device, block_dim=1)
+        test.assertEqual(output.numpy()[0], 0.0)
+
+
+def test_tile_map_function_hash(test, device):
+    """Hash function implementations and policies passed only to tile_map."""
+    for fuse_fp in (None, False):
+        hashes = []
+        for offset in (1.0, 2.0):
+            map_values_kernel = make_tile_map_kernel(fuse_fp, offset)
+
+            values = wp.array([1.0, 2.0, 3.0, 4.0], dtype=float, device=device)
+            output = wp.empty(4, dtype=float, device=device)
+            wp.launch_tiled(map_values_kernel, dim=1, inputs=[values, output], block_dim=1, device=device)
+            np.testing.assert_array_equal(output.numpy(), np.arange(1, 5) + offset)
+            hashes.append(map_values_kernel.module.get_module_hash(1))
+        test.assertNotEqual(*hashes)
+
+
+def make_tile_map_kernel(fuse_fp, offset):
+    @wp.func(module="unique", fuse_fp=fuse_fp)
+    def mapped_offset(value: float):
+        return value + offset
+
+    @wp.kernel(module="unique", enable_backward=False)
+    def map_values_kernel(values: wp.array[float], output: wp.array[float]):
+        tile = wp.tile_load(values, shape=4)
+        wp.tile_store(output, wp.tile_map(mapped_offset, tile))
+
+    return map_values_kernel
+
+
+def test_aot_policy_artifact(test, device):
+    """Return the actual CUBIN artifact when the configured PTX target differs."""
+    previous_arch = wp.config.ptx_target_arch
+    try:
+        wp.config.ptx_target_arch = 75
+        for strip_hash in (False, True):
+
+            @wp.kernel(module="unique", enable_backward=False)
+            def aot_policy_kernel(values: wp.array[wp.float64], output: wp.array[wp.float64]):
+                output[0] = strict_mul_sub_one(values[0], values[1])
+
+            with tempfile.TemporaryDirectory() as module_dir:
+                paths = wp.compile_aot_module(
+                    aot_policy_kernel.module, device=device, module_dir=module_dir, strip_hash=strip_hash
+                )
+                test.assertEqual(len(paths), 1)
+                test.assertTrue(paths[0].is_file(), str(paths[0]))
+                test.assertIn(f".sm{device.arch}", paths[0].name)
+                test.assertEqual(paths[0].suffix, ".cubin")
+    finally:
+        wp.config.ptx_target_arch = previous_arch
+
+
+def test_matching_policy_ptx(test, device):
+    """Keep the default CUDA output format when a declared policy matches its caller."""
+
+    @wp.func(fuse_fp=True, fast_math=False)
+    def matching_product(a: float, b: float):
+        return a * b
+
+    @wp.kernel(module="unique", module_options={"fuse_fp": True, "fast_math": False}, enable_backward=False)
+    def matching_policy_kernel(values: wp.array[float]):
+        values[0] = matching_product(values[0], values[1])
+
+    with tempfile.TemporaryDirectory() as module_dir:
+        paths = wp.compile_aot_module(matching_policy_kernel.module, device=device, module_dir=module_dir)
+        test.assertEqual(paths[0].suffix, "." + device.get_cuda_output_format(None))
+        paths = wp.compile_aot_module(matching_policy_kernel.module, device=device, module_dir=module_dir, use_ptx=True)
+        test.assertTrue(paths[0].is_file())
+        test.assertEqual(paths[0].suffix, ".ptx")
+
+
+def test_cached_process_reload(test, device):
+    """Reuse one policy module in fresh interpreters without rewriting its binary."""
+    command = [
+        sys.executable,
+        "-c",
+        "\n".join(
+            [
+                "import json, sys",
+                "import numpy as np",
+                "import warp as wp",
+                "wp.config.log_level = wp.LOG_WARNING",
+                "from warp.tests.test_func_compile_options import product_roundoff_kernel",
+                "device = wp.get_device(sys.argv[1])",
+                "if device.is_cpu:",
+                "    wp.set_module_options({'block_dim': 1}, module=product_roundoff_kernel.module)",
+                "values = wp.array([[1.0 + 2.0**-13, 1.0 - 2.0**-13]], dtype=float, device=device)",
+                "output = wp.empty(1, dtype=float, device=device)",
+                "wp.launch(product_roundoff_kernel, dim=1, inputs=[values, output], device=device)",
+                "np.testing.assert_array_equal(output.numpy(), [-(2.0**-26)])",
+                "path = wp.compile_aot_module(product_roundoff_kernel.module, device=device)[0]",
+                "print(json.dumps({'path': str(path), 'mtime': path.stat().st_mtime_ns}))",
+            ]
+        ),
+        device.alias,
+    ]
+    records = []
+    for _ in range(2):
+        result = subprocess.run(command, capture_output=True, text=True, timeout=90, check=False)
+        test.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        records.append(json.loads(result.stdout))
+    test.assertEqual(records[0], records[1])
+
+
 class TestFuncCompileOptions(unittest.TestCase):
+    def test_cpu_fast_math_only(self):
+        """Keep a single CPU policy when only the CUDA fast-math setting differs."""
+
+        @wp.func(fast_math=True, inline=True)
+        def fast_product(a: float, b: float):
+            return a * b
+
+        @wp.kernel(module="unique", module_options={"fast_math": False})
+        def fast_product_kernel(values: wp.array[float]):
+            values[0] = fast_product(values[0], values[1])
+
+        with tempfile.TemporaryDirectory() as module_dir:
+            wp.compile_aot_module(fast_product_kernel.module, device="cpu", module_dir=module_dir)
+            source = next(Path(module_dir).glob("*.cpp")).read_text()
+            self.assertNotIn("wp_function_fp_scopes", source)
+
+    def test_specialized_source_lines(self):
+        """Preserve source locations for separately compiled forward and adjoint functions."""
+        evaluate_kernel = make_compare_kernel(True, False)
+        wp.set_module_options({"lineinfo": True}, module=evaluate_kernel.module)
+        with tempfile.TemporaryDirectory() as module_dir:
+            wp.compile_aot_module(evaluate_kernel.module, device="cpu", module_dir=module_dir)
+            source = next(Path(module_dir).glob("*.cpp")).read_text()
+            lines, first_line = inspect.getsourcelines(strict_mul_sub_one.func)
+            body_line = first_line + next(index for index, line in enumerate(lines) if "return " in line)
+            self.assertIn(f'#line {body_line} "{Path(__file__).as_posix()}"', source)
+
+    def test_cpu_tile_body(self):
+        """Share CPU tile storage with a separately compiled helper without crashing."""
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "\n".join(
+                    [
+                        "import numpy as np",
+                        "import warp as wp",
+                        "from warp.tests.test_func_compile_options import tile_body_kernel",
+                        "values = wp.array([1., 2., 3., 4.], dtype=float, device='cpu', requires_grad=True)",
+                        "output = wp.empty(1, device='cpu', requires_grad=True)",
+                        "with wp.Tape() as tape:",
+                        "    wp.launch_tiled(tile_body_kernel, dim=1, inputs=[values, output], device='cpu', block_dim=1)",
+                        "tape.backward(output)",
+                        "np.testing.assert_array_equal(output.numpy(), [10.])",
+                        "np.testing.assert_array_equal(values.grad.numpy(), np.ones(4))",
+                    ]
+                ),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=90,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_cpu_duplicate_preamble(self):
+        """Report a duplicate preamble definition as a catchable compilation error."""
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "\n".join(
+                    [
+                        "import warp as wp",
+                        "from warp.tests.test_func_compile_options import make_compare_kernel",
+                        "evaluate_kernel = make_compare_kernel(True, False)",
+                        "wp.set_module_options({'extra_build_options': wp.ModuleBuildOptions(extra_cpu_preamble='int duplicate_symbol = 1;')}, module=evaluate_kernel.module)",
+                        "try:",
+                        "    wp.load_module(module=evaluate_kernel.module, device='cpu')",
+                        "except RuntimeError as error:",
+                        "    print('CAUGHT:', error)",
+                        "else:",
+                        "    raise AssertionError('Expected a duplicate definition error')",
+                    ]
+                ),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=90,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("CAUGHT:", result.stdout)
+        self.assertIn("duplicate_symbol", result.stderr)
+
     def test_invalid_options(self):
         """Reject floating-point options that are neither booleans nor None."""
         for option in ("fuse_fp", "fast_math"):
             for value in (1, "false", 0.0):
                 with self.subTest(option=option, value=value), self.assertRaisesRegex(TypeError, option):
                     wp.func(**{option: value})
-
-    def test_cached_process_reload(self):
-        """Reuse compiled policies from a fresh Python interpreter."""
-        command = [
-            sys.executable,
-            "-m",
-            "unittest",
-            "warp.tests.test_func_compile_options.TestFuncCompileOptions.test_fp64_scopes_cpu",
-        ]
-        if get_cuda_test_devices():
-            command.append("warp.tests.test_func_compile_options.TestFuncCompileOptions.test_fp64_scopes_cuda_0")
-        for _ in range(2):
-            result = subprocess.run(command, capture_output=True, text=True, timeout=120, check=False)
-            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertNotIn("(compiled)", result.stdout)
-        self.assertIn("(cached)", result.stdout)
 
     def test_forceinline_boundary(self):
         """Reject an inline requirement across incompatible floating-point policies."""
@@ -347,11 +661,12 @@ class TestFuncCompileOptions(unittest.TestCase):
         def forced(a: float, b: float):
             return a * b
 
-        @wp.kernel(module="unique")
-        def forced_kernel(values: wp.array[float]):
-            values[0] = forced(values[0], values[1])
-
         with self.assertRaisesRegex(RuntimeError, "cannot require inlining across"):
+
+            @wp.kernel(module="unique")
+            def forced_kernel(values: wp.array[float]):
+                values[0] = forced(values[0], values[1])
+
             wp.load_module(module=forced_kernel.module, device="cpu")
 
     def test_ptx_export_rejected(self):
@@ -375,11 +690,12 @@ class TestFuncCompileOptions(unittest.TestCase):
         def strict_native_product(a: float, b: float):
             return native_product(a, b)
 
-        @wp.kernel(module="unique")
-        def native_kernel(values: wp.array[float]):
-            values[0] = strict_native_product(values[0], values[1])
-
         with self.assertRaisesRegex(RuntimeError, "do not support native snippets"):
+
+            @wp.kernel(module="unique")
+            def native_kernel(values: wp.array[float]):
+                values[0] = strict_native_product(values[0], values[1])
+
             wp.load_module(module=native_kernel.module, device="cpu")
 
     def test_tile_parameter_rejected(self):
@@ -400,7 +716,7 @@ class TestFuncCompileOptions(unittest.TestCase):
     def test_llvm_cuda_rejected(self):
         """Reject function policies on the experimental LLVM CUDA backend."""
 
-        @wp.kernel(module="unique", module_options={"fuse_fp": False})
+        @wp.kernel(module="unique", module_options={"fuse_fp": True})
         def llvm_kernel(values: wp.array[wp.float64], output: wp.array[wp.float64]):
             output[0] = strict_mul_sub_one(values[0], values[1])
 
@@ -413,8 +729,41 @@ class TestFuncCompileOptions(unittest.TestCase):
         finally:
             wp.config.llvm_cuda = previous_llvm_cuda
 
+    def test_matching_policy_llvm_cuda(self):
+        """Allow LLVM CUDA compilation when a function policy matches its caller."""
+
+        @wp.kernel(module="unique", module_options={"fuse_fp": False, "fast_math": False})
+        def matching_llvm_kernel(values: wp.array[wp.float64], output: wp.array[wp.float64]):
+            output[0] = strict_mul_sub_one(values[0], values[1])
+
+        previous_llvm_cuda = wp.config.llvm_cuda
+        try:
+            wp.config.llvm_cuda = True
+            with tempfile.TemporaryDirectory() as module_dir:
+                paths = wp.compile_aot_module(matching_llvm_kernel.module, arch=80, module_dir=module_dir, use_ptx=True)
+                self.assertTrue(paths[0].is_file())
+        finally:
+            wp.config.llvm_cuda = previous_llvm_cuda
+
 
 devices = get_test_devices()
+add_function_test(TestFuncCompileOptions, "test_tile_map_function_hash", test_tile_map_function_hash, devices=devices)
+add_function_test(
+    TestFuncCompileOptions, "test_aot_policy_artifact", test_aot_policy_artifact, devices=get_cuda_test_devices()
+)
+add_function_test(
+    TestFuncCompileOptions, "test_matching_policy_ptx", test_matching_policy_ptx, devices=get_cuda_test_devices()
+)
+add_function_test(TestFuncCompileOptions, "test_cached_process_reload", test_cached_process_reload, devices=devices)
+add_function_test(TestFuncCompileOptions, "test_texture_scopes", test_texture_scopes, devices=get_cuda_test_devices())
+add_function_test(TestFuncCompileOptions, "test_specialized_static_hash", test_specialized_static_hash, devices=devices)
+add_function_test(
+    TestFuncCompileOptions,
+    "test_specialized_gradient_static_hash",
+    test_specialized_gradient_static_hash,
+    devices=devices,
+)
+add_function_test(TestFuncCompileOptions, "test_crlf_policy_source", test_crlf_policy_source, devices=devices)
 add_function_test(TestFuncCompileOptions, "test_fp64_scopes", test_fp64_scopes, devices=devices)
 add_function_test(TestFuncCompileOptions, "test_product_roundoff", test_product_roundoff, devices=devices)
 add_function_test(TestFuncCompileOptions, "test_scoped_gradient", test_scoped_gradient, devices=devices)

@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2022 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2022-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 import builtins
@@ -90,7 +90,7 @@ def build_cuda(
             src = src_file.read()
     else:
         src = _source
-    scope_match = re.match(rb"// wp_function_fp_scopes: ([0-3,]+)\n", src)
+    scope_match = re.match(rb"// wp_function_fp_scopes: ([0-3,]+)\r?\n", src)
     if scope_match:
         if llvm_cuda or str(output_path).endswith((".ptx", ".ltoir")):
             raise ValueError("Function-local floating-point options require NVRTC compilation to CUBIN on CUDA")
@@ -122,7 +122,12 @@ def build_cuda(
                 if compile_time_trace and os.path.isfile(scope_trace):
                     shutil.move(scope_trace, f"{output_path}.fp{scope}_compile-time-trace.json")
                 # Keep library definitions private to their floating-point policy.
-                symbols = re.findall(rb"\.weak\s+\.func\s+(?:\([^)]*\)\s*)?([\w$]+)\s*\(", ptx)
+                symbols = re.findall(
+                    rb"(?:\.weak\s+\.func\s+(?:\([^)]*\)\s*)?([\w$]+)|"
+                    rb"\.visible\s+\.func\s+(?:\([^)]*\)\s*)?(_ZN2wp[\w$]+))\s*\(",
+                    ptx,
+                )
+                symbols = [weak or visible for weak, visible in symbols]
                 for symbol in symbols:
                     ptx = re.sub(
                         rb"(?<![\w$])" + re.escape(symbol) + rb"(?![\w$])", symbol + f"_fp{scope}".encode(), ptx
@@ -217,7 +222,7 @@ def build_cpu(
 ):
     with open(cpp_path, "rb") as cpp:
         src = cpp.read()
-    scope_match = re.match(rb"// wp_function_fp_scopes: ([0-3,]+)\n", src)
+    scope_match = re.match(rb"// wp_function_fp_scopes: ([0-3,]+)\r?\n", src)
     fp_scopes = list(map(int, scope_match[1].split(b","))) if scope_match else []
     cpp_path = cpp_path.encode("utf-8")
     inc_path = os.path.join(warp_home, "native").encode("utf-8")
@@ -251,7 +256,7 @@ def build_cpu(
         (ctypes.c_int * len(fp_scopes))(*fp_scopes),
     )
     if err != 0:
-        raise Exception(f"CPU kernel build failed with error code {err}")
+        raise RuntimeError(f"CPU kernel build failed with error code {err}")
 
 
 def _add_long_path_prefix(path):

@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2023 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2023-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 #include "../native/cpu_block_runtime.h"
@@ -45,6 +45,8 @@
 #include <llvm/ExecutionEngine/Orc/RTDyldObjectLinkingLayer.h>
 #include <llvm/ExecutionEngine/Orc/TargetProcess/TargetExecutionUtils.h>
 #include <llvm/ExecutionEngine/SectionMemoryManager.h>
+#include <llvm/IR/DiagnosticInfo.h>
+#include <llvm/IR/DiagnosticPrinter.h>
 #include <llvm/IR/LLVMContext.h>
 #include <llvm/IR/LegacyPassManager.h>
 #include <llvm/IR/Module.h>
@@ -759,8 +761,19 @@ WP_API int wp_compile_cpp(
             }
             if (!module)
                 module = std::move(scope_module);
-            else if (llvm::Linker::linkModules(*module, std::move(scope_module)))
-                return -1;
+            else {
+                // LLVM's default error handler exits the process on a link conflict.
+                // Override it only during linking, retaining normal compiler diagnostics.
+                llvm_context->setDiagnosticHandlerCallBack([](const llvm::DiagnosticInfo* diagnostic, void*) {
+                    llvm::DiagnosticPrinterRawOStream printer(llvm::errs());
+                    diagnostic->print(printer);
+                    llvm::errs() << '\n';
+                });
+                const bool link_failed = llvm::Linker::linkModules(*module, std::move(scope_module));
+                llvm_context->setDiagnosticHandlerCallBack(nullptr);
+                if (link_failed)
+                    return -1;
+            }
         }
     }
 

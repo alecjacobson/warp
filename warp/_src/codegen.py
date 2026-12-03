@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2022 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2022-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 from __future__ import annotations
@@ -1711,7 +1711,16 @@ def iter_call_callable_arg_targets(adj, func, call_node, callable_arg_values=Non
         arguments or defaults.
     """
 
-    if not isinstance(func, warp._src.context.Function) or func.is_builtin():
+    if not isinstance(func, warp._src.context.Function):
+        return
+
+    if func.is_builtin():
+        # Builtins such as tile_map accept function values without wp.Function
+        # annotations. Their targets affect both hashing and module invalidation.
+        for arg_node in (*call_node.args, *(keyword.value for keyword in call_node.keywords)):
+            callable_func = resolve_callable_arg_target(adj, arg_node, callable_arg_values)
+            if isinstance(callable_func, warp._src.context.Function):
+                yield callable_func
         return
 
     arg_types, kwarg_types, resolved = resolve_call_arg_types(adj, call_node, callable_arg_values)
@@ -1809,8 +1818,9 @@ def specialize_callable_func(func, callable_arg_values):
         custom_reverse_mode=func.adj.custom_reverse_mode,
         custom_reverse_num_input_args=func.adj.custom_reverse_num_input_args,
         transformers=func.adj.transformers,
-        source=func.adj.source,
+        source_metadata=func.adj,
     )
+    specialized_func._callable_original = func
     specialized_func.adj.callable_arg_values = dict(callable_arg_values)
     specialized_func.adj.used_by_backward_kernel = func.adj.used_by_backward_kernel
     specialized_func.adj.force_adjoint_codegen = func.adj.force_adjoint_codegen
@@ -2095,6 +2105,7 @@ class Adjoint:
         custom_reverse_num_input_args=-1,
         transformers: list[ast.NodeTransformer] | None = None,
         source: str | None = None,
+        source_metadata=None,
     ):
         adj.func = func
 
@@ -2118,7 +2129,13 @@ class Adjoint:
         # get source file line number where function starts
         adj.fun_lineno = 0
         adj._shared_source = None
-        if source is None:
+        if source_metadata is not None:
+            adj.source = source_metadata.source
+            adj.fun_lineno = source_metadata.fun_lineno
+            adj.filename = source_metadata.filename
+            adj.tree = source_metadata.tree
+            adj._shared_source = source_metadata._shared_source
+        elif source is None:
             code = getattr(inspect.unwrap(func), "__code__", None)
             shared = _shared_source_for_code(code) if code is not None and not transformers else None
             if shared is not None:
@@ -2146,8 +2163,9 @@ class Adjoint:
             transformers = []
 
         adj.transformers = transformers
-        for transformer in transformers:
-            adj.tree = transformer.visit(adj.tree)
+        if source_metadata is None:
+            for transformer in transformers:
+                adj.tree = transformer.visit(adj.tree)
 
         adj.fun_name = adj.tree.body[0].name
 
@@ -2217,7 +2235,10 @@ class Adjoint:
         # wp.static() expressions resolved at declaration time (replace_static_expressions),
         # keyed by source code string. Used for hashing. Immutable after __init__.
         adj.resolved_static_expressions: dict[str, Any] = {}
-        if "static" in adj.source:
+        if source_metadata is not None:
+            adj.resolved_static_expressions = source_metadata.resolved_static_expressions.copy()
+            adj.has_unresolved_static_expressions = source_metadata.has_unresolved_static_expressions
+        elif "static" in adj.source:
             adj.replace_static_expressions()
 
         # wp.static() expressions resolved during codegen (emit_Call) for expressions that
@@ -7624,16 +7645,13 @@ class Adjoint:
                         max_dim = max(max_dim, call_dim)
 
                 if isinstance(func, warp._src.context.Function):
+                    # Function values contribute their implementation hashes even
+                    # when the receiving call is a builtin such as tile_map.
+                    for callable_func in iter_call_callable_arg_targets(adj, func, node, callable_arg_values):
+                        functions[callable_func] = None
                     if not func.is_builtin():
                         # User-defined calls contribute their transitive implementation hash.
                         functions[func] = None
-
-                        # Function targets are passed as values, so they must be
-                        # added explicitly to the function reference set. Built-in
-                        # targets are hash inputs too, but they are filtered out by
-                        # module dependency discovery because they have no module.
-                        for callable_func in iter_call_callable_arg_targets(adj, func, node, callable_arg_values):
-                            functions[callable_func] = None
                     elif _builtin_affects_module_hash(func):
                         functions[func] = None
                 elif isinstance(func, Struct):

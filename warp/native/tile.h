@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright (c) 2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-FileCopyrightText: Copyright (c) 2024-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
 #pragma once
@@ -1219,6 +1219,13 @@ class tile_shared_storage_t;
 // compiled functions without worrying about clobbering the pointer.
 // We pass -target-feature +reserve-x28 to Clang to exclude it from register allocation.
 register tile_shared_storage_t* shared_tile_storage asm("x28");
+#elif defined(WP_FP_SCOPE)
+// Separately compiled policies share the storage initialized by the kernel.
+#if WP_FP_SCOPE == WP_FP_ROOT_SCOPE
+tile_shared_storage_t* shared_tile_storage;
+#else
+extern tile_shared_storage_t* shared_tile_storage;
+#endif
 #else
 // Ideally this would be thread_local, but LLVM's JIT doesn't support TLS yet
 // There is also no support for something like -ffixed-r15 either

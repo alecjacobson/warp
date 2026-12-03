@@ -451,8 +451,11 @@ across a policy boundary raises a compilation error. Let Warp choose inlining
 when a function overrides either option.
 
 CUDA compilation uses NVRTC and device linking and requires CUBIN support for
-the target GPU. Warp selects CUBIN automatically for modules that use these
-options. Explicit PTX or raw LTO-IR export and ``llvm_cuda=True`` cannot preserve
+the target GPU. Warp selects CUBIN automatically when a function needs a
+different policy from its caller. Matching options keep the normal compilation
+path. Explicit PTX or raw LTO-IR export and ``llvm_cuda=True`` cannot preserve
 policy boundaries and raise an error. Mixed policies currently reject tile
 parameters and native snippets; separately compiled builtins cannot be called
-from an overridden scope. These restrictions are diagnosed during compilation.
+from an overridden scope. cuTile export rejects function options because its
+external linker cannot preserve their policy boundaries. These restrictions are
+diagnosed during compilation.
