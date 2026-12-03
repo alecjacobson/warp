@@ -33,7 +33,7 @@ ffHull's implemented `o3d_sign` applies a Shewchuk-style permanent bound, then g
 
 ## Proposed API
 
-These examples sketch device functions in `warp.geometry`. The first prototype would accept finite `wp.vec2` or `wp.vec3` sites and `wp.float32` weights. Matching `wp.vec2d` / `wp.vec3d` and `wp.float64` overloads would need their own range guarantees. The exact scalar calls return a nondifferentiable `wp.int32` sign (−1, 0 or +1) and can run in divergent control flow. Zero means the determinant of the stored inputs is exactly zero.
+These examples sketch device functions in `warp.geometry`. The first prototype would accept finite `wp.vec2` or `wp.vec3` sites and `wp.float32` weights. Matching `wp.vec2d` / `wp.vec3d` and `wp.float64` overloads would need their own range guarantees. The five unsuffixed calls below return a nondifferentiable `wp.int32` sign (−1, 0 or +1) and can run in divergent control flow. Zero means the determinant of the stored inputs is exactly zero. Callers that use determinant magnitudes can request a signed estimate as described below.
 
 | Scalar call | Meaning of a positive result |
 | --- | --- |
@@ -71,7 +71,26 @@ weighted = geo.insphere_weighted(a, b, c, d, q, 0.0, 0.0, 0.0, 0.0, 0.5)  # -1
 inside = orientation * weighted > 0  # True
 ```
 
-For ffHull's pivot ranking, the proposed `orient3d_inexact(a, b, c, d)` returns the approximate signed determinant in the input precision (six times signed volume with this convention). Both the maximum-score pass and its matching pass would use that same expression. Visibility and reflex-edge decisions can use the exact scalar sign.
+### Callers that need the determinant magnitude
+
+Take the oriented face `(0, ex, ey)` and two query points at `(0, 0, -1)` and `(0, 0, -4)`. Both have orientation sign +1. Their determinants are +1 and +4. ffHull needs that difference to choose the furthest point. Warpower needs the determinant in physical units to compute tetrahedron volumes. [ffHull pivot selection][grow] · [Warpower stable volume][volume]
+
+| Proposed call | Result for finite FP32 sites | Caller |
+| --- | --- | --- |
+| `orient3d(a, b, c, d)` | Exact `wp.int32` sign | Classify visibility or winding. |
+| `orient3d_inexact(a, b, c, d)` | Rounded signed determinant in the input precision | Rank candidates when the existing floating-point score is sufficient. ffHull's FP64 maximum and matching passes must evaluate the same expression in the same precision. |
+| `orient3d_with_estimate(a, b, c, d)` | Warp struct with an exact `sign: wp.int32` and a signed `estimate: wp.float64` in determinant units | Obtain a physical volume and its orientation from one evaluation. The corresponding `orient2d_with_estimate` would supply twice the signed area. |
+
+For `*_with_estimate`, the filter can return its FP64 determinant once it certifies the sign. On an uncertain result, derive the estimate from the expansion or scaled integer that resolved the sign. This matters for the near-coplanar example above, where the raw determinant rounded to zero. For finite FP32 inputs to these orientation predicates, a nonzero determinant lies within the normal FP64 magnitude range. The proposed estimate therefore has the exact sign and is zero exactly on a tie. Its magnitude is approximate. Correct rounding, an exact ordering of nearly equal scores and an exact comparison with a nonzero threshold would each require stronger guarantees. For future FP64 inputs, the determinant can exceed the FP64 range or fall below its smallest subnormal even when its sign is well defined.
+
+```python
+# Warpower uses det(b-a, c-a, d-a), the opposite orientation convention.
+result = geo.orient3d_with_estimate(a, b, c, d)
+winding = -result.sign
+signed_volume = -result.estimate / wp.float64(6.0)
+```
+
+Warp's Delaunay flipper illustrates the threshold case. Its existing `signed_area > area_epsilon` check uses area units. Preserve that calculation when migrating the strict incircle decision. If the area cutoff itself must be exact, compare the determinant with `2 * area_epsilon` using a filter and an exact comparison on uncertainty. Knowing the exact sign at zero cannot decide that comparison. [Flip criteria][flips]
 
 ### Unfused batch with a caller-owned retry queue
 
@@ -184,7 +203,7 @@ All 483 returned signs matched an independent Python rational determinant using 
 
 1. **Warp edge flipping.** Replace only the strict incircle decision first. Compare on a cocircular square, one-ULP displacements on either side and the existing elastic-shape example. Record flip count, CCW faces, local Delaunay legality and the nonzero reference-area threshold. Exact ties can admit multiple legal triangulations. [Warp tests][flip-tests] · [application][elastic]
 2. **ffHull.** Compare scalar exact visibility and cone signs with the existing growth/flip kernels on scans, near planes, repeated sites and lifted circles. Check support faces and boundary policy, rank pivots using the existing magnitude and report retry/joggle counts. Record queries in their actual control-flow order for the cooperative and unfused variants. [Growth][grow] · [hull benchmarks][ffbench]
-3. **Warpower.** Compare the signed adapter with the current certified constructor, projected contact tests and all-site weighted clipping relation. Use random sites, structured grids, exact cospheres and the refined-hand fixture. Exercise nonzero weights, common weight shifts, sign-reversing swaps, zero weights versus unweighted, and invalid inputs. Compare against integer/rational determinants formed from original bits and check the caller's topology, symbolic ordering and physical volume where applicable. [Predicate tests][wp-tests] · [certificate][certificate]
+3. **Warpower.** Compare the signed adapter with the current certified constructor, projected contact tests and all-site weighted clipping relation. Use random sites, structured grids, exact cospheres and the refined-hand fixture. Exercise nonzero weights, common weight shifts, sign-reversing swaps, zero weights versus unweighted, and invalid inputs. Compare signs and signed magnitude estimates against integer/rational determinants formed from original bits. Exercise the physical-volume conversion on ordinary, nearly flat and exactly coplanar cells, and check the caller's topology and symbolic ordering. [Predicate tests][wp-tests] · [certificate][certificate]
 4. **Scheduling crossover.** Use the same operand stream and exact backend across scalar, unfused and cooperative runs. Vary N, the uncertain fraction and its clustering at fixed fraction, from no retries to every lane uncertain. Record fallback-stage counts, retries per block, kernel and whole-caller time, registers, local spills, shared bytes, occupancy and global queue traffic. Separate cold JIT from warm execution. Include CPU, a CUDA device and a graph replay. Treat a performance claim as specific to its device, geometry distribution and caller.
 
 [api]: https://github.com/alecjacobson/warp/blob/4dc03c37297885b7848139803892ed40a66bc6e9/warp/geometry.py
