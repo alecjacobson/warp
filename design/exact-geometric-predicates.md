@@ -218,6 +218,23 @@ A CUDA check on this checkout used FP64 inputs `a = 1 + 2^-27` and `b = 1 - 2^-2
 
 A library-owned second kernel can isolate the strict expansion in the unfused batch. Its first-stage filter must still be sound in the module where it executes. For an embedded scalar or cooperative call, prototype a filter whose bound covers both contraction modes and a fallback that is correct under both (for example, exact dyadic integer arithmetic from the original input bits). Validate accepted filter signs and forced fallback results against the oracle on CPU and CUDA under each mode before advertising this contract. Finite FP32 sites promoted **before** subtraction and arbitrary finite FP64 sites require separate range arguments. [Binary64 proofs][cpp-ledger]
 
+#### Proposed function-local floating-point options
+
+For a predicate embedded in a user's kernel, let the predicate author declare the rounding behavior its proof requires. The caller would continue to write `geo.orient3d(a, b, c, d)`. A possible decorator spelling is illustrated with the expression from the CUDA check above.
+
+```python
+# Proposed Warp syntax
+@wp.func(fuse_fp=False, fast_math=False)
+def mul_sub_one(a: wp.float64, b: wp.float64):
+    return a * b - wp.float64(1.0)
+```
+
+The original suggestion, `@wp.func(module="unique", inline=False, fuse_fp=False, fast_math=False)`, would suit a first implementation that compiles the function separately with its flags and calls it out of line. Existing Warp accepts the registration and inlining options only. With this extension, authors could still request `inline=False` for a large expansion fallback. A small filter should be eligible for inlining whenever the backend can preserve its rounding behavior. Compare both the call overhead and register use in a real caller before choosing a default.
+
+The proposed scope starts at the function's operands. Arithmetic used by the caller to produce those operands uses the caller's settings. Inside the function, an unannotated Warp helper such as `product_low` inherits the effective options at its call site. If the kernel also calls that helper directly, Warp may need two compiled versions. The effective options must participate in function specialization and cache identity. Code generation, backend optimization and linking must preserve the distinction through the final machine code. A backend that cannot enforce a requested setting should report that at compilation.
+
+For an acceptance test, call the decorated helper and evaluate the same expression directly in one default kernel with the runtime operands from the CUDA check. The helper must return zero, and the direct expression must agree with a control kernel on that backend (−2^-54 on the tested CUDA configuration). Repeat through a shared nested helper and a cache reload. Test subnormal inputs separately on CUDA with a fast-math caller to exercise the `fast_math=False` promise. Then compare filtered and fallback predicate signs with the rational oracle. These checks establish the compilation scope. Exactness still depends on the arithmetic and its input-domain proof.
+
 ### Caller interfaces and scheduling
 
 The proposed names describe what the caller requests. An experimental `*_expansion` entry point could force that backend for comparison with integer arithmetic. The public result representation, supported input domains and implementation of the default-mode arithmetic remain open.
