@@ -139,7 +139,7 @@ The second launch uses the capacity `n` so the count stays on device. Only the f
 
 ### Cooperative call inside a tiled kernel
 
-The proposed `orient3d_cooperative(a, b, c, d, active)` returns the same exact sign to each active lane before the caller continues. The function owns the block-local queue and shared workspace. The prototype launch shape is one 32-lane CUDA block per group. Every lane reaches the call in the same order, including padding lanes, which supply initialized operands and ignore their return value. The [CUDA probe](../tools/experiments/predicate_workspace.py) exercises this calling pattern.
+Each active lane calls `orient3d_cooperative(a, b, c, d, active)` with **its own** four points and gets the exact sign for **its own** tetrahedron. The block cooperates only on queries whose filter needs more precision. A padded lane has no query, but it can still help finish another lane's query. The caller therefore places the collective outside the `if active` branches.
 
 ```python
 @wp.kernel
@@ -159,6 +159,40 @@ n = tets.shape[0]
 visible = wp.empty(n, dtype=bool, device=tets.device)
 wp.launch_tiled(mark_visible, dim=(n + 31) // 32, block_dim=32, inputs=[tets, visible], device=tets.device)
 ```
+
+One way to implement the collective is to elect an owner each round. In this sketch, `lane` is the block-local lane index, and `a, b, c, d` are the per-lane inputs from the call above. A batch-oriented caller could use a global row ID to reload a selected tetrahedron. Here the points may have been computed in registers, so the helper makes them available by owner lane.
+
+```python
+# Inside the collective, assuming finite inputs
+res = int(0)
+task = int(-1)
+if active:
+    filtered = geo.orient3d_fast_filter(a, b, c, d)
+    if filtered.status == geo.PredicateStatus.UNCERTAIN:
+        task = lane
+    else:
+        res = filtered.sign
+
+aa = wp.tile(a, preserve_type=True)
+bb = wp.tile(b, preserve_type=True)
+cc = wp.tile(c, preserve_type=True)
+dd = wp.tile(d, preserve_type=True)
+while True:
+    owner = wp.tile_max(wp.tile(task))[0]
+    if owner < 0:
+        break
+    # All lanes work on this owner's tetrahedron using one block-local workspace.
+    # This internal helper makes the completed sign available in every lane.
+    completed = extra_cooperative(owner, lane, aa, bb, cc, dd)
+    if task == owner:
+        res = completed
+        task = -1
+# Each active lane now returns its own res.
+```
+
+For example, if lanes 3 and 19 need more precision, the first reduction chooses 19. All 32 lanes evaluate lane 19's tetrahedron. Lane 19 saves the sign and clears its task. The next round serves lane 3, then every lane sees −1 and exits. Lanes whose filter succeeded keep their original answers throughout. If only one lane produces the final sign inside `extra_cooperative`, all lanes can obtain it with `wp.tile_extract(wp.tile(local_sign), finishing_lane)` before the owner branch.
+
+The [CUDA probe](../tools/experiments/predicate_workspace.py) implements the same ownership and result delivery with a different selection order. It scans the pending flags once, then visits the compacted owner IDs in increasing lane order. A CUDA run substituting the election loop above for that scan and queue also matched the rational oracle on all 483 evaluations. The relative cost of those two scheduling choices remains to be measured.
 
 ## Design
 
@@ -181,7 +215,7 @@ The proposed names describe what the caller requests. An experimental `*_expansi
 | --- | --- | --- |
 | Scalar, fused per thread | The caller gets its answer immediately wherever control flow reaches the function. Each uncertain lane executes its own fallback. | ffHull's early returns, same-side expressions and variable-length traversals. Baseline for register use, spills and caller latency. |
 | Unfused batch | Filter all N, write final signs for certified items, compact indices of the remaining M, solve those from the original inputs and scatter by original index. A capacity-N index buffer bounds storage. For graph replay, reset the counter on device and use a guarded or device-sized second launch. | Warpower already has a split seed checker. One version flagged lanes and rescanned, slowing two complete solves by about 1.3%. Caching the first unresolved point per lane, with a complete rescan on overflow, cut a 16k fixed-schedule solve by 16%. Measure traversal, packing and launches as part of the operation. [Mask and rescan][split] · [cached retry][cache] |
-| Fused block-cooperative | All lanes reach each call in the same order. One lane supplies one query or marks itself inactive. Compact uncertain lane IDs locally, service them as a group using one reusable expansion workspace, and return each answer to its owner before caller control flow resumes. | An opt-in collective with explicit group scope. Warp tile operations synchronize the block. A 32-thread block can model one hardware warp. A divergent early return, a short-circuited second predicate call or a partially participating larger block requires caller restructuring. Pad tail groups with inactive lanes. Benchmark ordinary scalar code on CPU, whose default effective tile width is one. [Warp tile semantics][tiles] |
+| Fused block-cooperative | All lanes reach each call in the same order. One lane supplies one query or marks itself inactive. Elect or compact pending lane IDs within the block. All lanes service one owner at a time using a reusable expansion workspace. Each owner saves its answer before caller control flow resumes. | An opt-in collective with explicit group scope. Warp tile operations synchronize the block. A 32-thread block can model one hardware warp. A divergent early return, a short-circuited second predicate call or a partially participating larger block requires caller restructuring. Pad tail groups with inactive lanes. Benchmark ordinary scalar code on CPU, whose default effective tile width is one. [Warp tile semantics][tiles] |
 
 Nick Leaf's shared-workspace idea can be tested independently of parallel arithmetic. Compare private per-lane scratch, one block-owned scratch with serial evaluation, and the same block-owned scratch with distributed products or limbs. If the expansion exceeds the on-chip budget, a preallocated global slice per work group is another candidate. Size it for concurrent owners, specify lifetime across streams and graph replays, and handle exhaustion explicitly. A global queue with another kernel is suitable for independent queries. A synchronous in-kernel result needs a group that can complete its own work without waiting for unscheduled blocks.
 
