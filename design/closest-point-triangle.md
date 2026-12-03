@@ -53,7 +53,9 @@ coordinate along the longer edge to avoid inconsistent independently rounded
 area weights. Region selection produces unnormalized nonnegative weights;
 all regions share a single reciprocal. The largest final weight is recovered
 by partition of unity, preserving small weights and exact boundary zeros.
-Weights are rebuilt as whole vectors or scalars rather than assigned by
+A positive weight that the shared reciprocal would underflow to zero is kept at
+the smallest positive value, so normalization cannot erase part of the selected
+feature. Weights are rebuilt as whole vectors or scalars rather than assigned by
 component: with Warp's default in-place component assignment, the adjoint is
 wrong when the assigned value reads the same vector.
 
@@ -72,7 +74,8 @@ oblique edge projections, degenerate triangles, scales from 1e-15 to 1e15,
 rotated slivers, translation, finite-difference gradients in all seven regions
 (with each weight in turn recomputed by partition of unity, and on a sliver),
 and the squared-distance envelope gradient at multiple scales on CPU and CUDA.
-Further tests cover `tri_feature` on every support and on coordinates with no positive weight, and
+Further tests cover an edge weight that normalization would underflow,
+`tri_feature` on every support and on coordinates with no positive weight, and
 `tri_feature` applied to `closest_point_seg_tri` results.
 
 `asv/benchmarks/closest_point_tri.py` compares against the actual native

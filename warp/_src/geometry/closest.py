@@ -287,7 +287,8 @@ register_api_function(tri_feature, module="warp.geometry", python_callable=True,
 
 
 @wp.func(inline=True)
-def _point_triangle(p: Any, a: Any, b: Any, c: Any):
+def _point_triangle(p: Any, a: Any, b: Any, c: Any, tiny: Any):
+    # tiny is the smallest positive value of the scalar type.
     zero = type(a[0])(0.0)
     one = type(a[0])(1.0)
     ab0 = b - a
@@ -380,9 +381,12 @@ def _point_triangle(p: Any, a: Any, b: Any, c: Any):
     b2 = zero
     if total > zero:
         inv_total = one / total
-        b0 = weights[0] * inv_total
-        b1 = weights[1] * inv_total
-        b2 = weights[2] * inv_total
+        # A positive weight belongs to the selected feature. Where the shared
+        # reciprocal underflows it to zero, keep the smallest positive value,
+        # so that the zero pattern of the result still names that feature.
+        b0 = wp.max(weights[0] * inv_total, wp.min(weights[0], tiny))
+        b1 = wp.max(weights[1] * inv_total, wp.min(weights[1], tiny))
+        b2 = wp.max(weights[2] * inv_total, wp.min(weights[2], tiny))
     # Assign the largest weight by partition of unity. Unlike reconstructing
     # an arbitrarily chosen weight, this cannot erase a small positive weight.
     if b0 >= b1 and b0 >= b2:
@@ -428,12 +432,12 @@ def closest_point_point_tri(p: wp.vec3, v0: wp.vec3, v1: wp.vec3, v2: wp.vec3):
     representable in the chosen precision. Finite forward values do not
     guarantee finite reverse-mode intermediate values at extreme scales.
     """
-    return _point_triangle(p, v0, v1, v2)
+    return _point_triangle(p, v0, v1, v2, wp.float32(1.401298464324817e-45))
 
 
 @wp.func(inline=True)
 def closest_point_point_tri(p: wp.vec3d, v0: wp.vec3d, v1: wp.vec3d, v2: wp.vec3d):
-    return _point_triangle(p, v0, v1, v2)
+    return _point_triangle(p, v0, v1, v2, wp.float64(4.9406564584124654e-324))
 
 
 register_api_function(closest_point_point_tri, module="warp.geometry", python_callable=True, differentiable=True)

@@ -255,6 +255,20 @@ def test_point_triangle_short_edge_projection(test, device):
         check_cases(test, [[p, *order] for order in permutations((a, b, c))], device, precision)
 
 
+def test_point_triangle_underflowing_weight(test, device):
+    """Keep an edge weight positive when normalizing would underflow it to zero."""
+    # The query is in the region of the open edge v0-v1, so close to v1 that
+    # the weight of v0 is below the smallest positive value of the scalar type.
+    for precision in (np.float32, np.float64):
+        tiny = np.finfo(precision).smallest_subnormal
+        length = 2.0**13
+        offset = float(tiny) * 2.0**9
+        tri = [[-length, 0, 0], [0, 0, 0], [-length, length, 0]]
+        bary, _, ids = evaluate([[[-offset, -1, 0.5], *tri]], device, precision)
+        np.testing.assert_array_equal(bary[0], [tiny, 1, 0])
+        test.assertEqual(ids[0], wp.geometry.TriangleFeature.EDGE_01)
+
+
 def test_tri_feature_supports(test, device):
     """Read each triangle feature from the positive weights of barycentric coordinates."""
     feature = wp.geometry.TriangleFeature
@@ -426,6 +440,7 @@ for test in (
     test_point_triangle_exact_boundaries,
     test_point_triangle_rotated_slivers,
     test_point_triangle_short_edge_projection,
+    test_point_triangle_underflowing_weight,
     test_tri_feature_supports,
     test_tri_feature_segment_triangle,
     test_point_triangle_translation,
