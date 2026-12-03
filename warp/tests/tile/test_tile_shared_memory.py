@@ -584,6 +584,72 @@ def test_tile_function_returned_tile_reserves_shared_memory(test, device):
         test.assertEqual(hooks.backward_smem_bytes, expected_forward_bytes * 2)
 
 
+def test_tile_grad_call_reserves_shared_memory(test, device):
+    """Reserve shared memory for the adjoint that a ``wp.grad()`` call runs."""
+    DIM = 16
+    BLOCK_DIM = 64
+
+    @wp.func
+    def sum_squares(x: float):
+        t = wp.tile_ones(shape=(DIM, DIM), dtype=float, storage="shared") * x
+        return wp.tile_sum(t * t)[0]
+
+    @wp.func
+    def scaled(x: float):
+        return float(DIM * DIM) * x
+
+    @wp.func_grad(scaled)
+    def adj_scaled(x: float, adj_ret: float):
+        t = wp.tile_ones(shape=(DIM, DIM), dtype=float, storage="shared") * adj_ret
+        wp.adjoint[x] += wp.tile_sum(t)[0]
+
+    # The reverse pass of this kernel runs the adjoint of sum_squares(), so its
+    # backward size is the size of that adjoint's frame.
+    @wp.kernel(module="unique")
+    def call(x: wp.array[float], out: wp.array[float]):
+        out[0] = sum_squares(x[0])
+
+    @wp.kernel(module="unique", enable_backward=False)
+    def grad(x: wp.array[float], out: wp.array[float]):
+        out[0] = wp.grad(sum_squares)(x[0])
+
+    # With its backward pass enabled, a kernel replays the wp.grad() call.
+    @wp.kernel(module="unique")
+    def replayed_grad(x: wp.array[float], out: wp.array[float]):
+        out[0] = wp.grad(sum_squares)(x[0])
+
+    # Only the custom gradient of scaled() owns a tile.
+    @wp.kernel(module="unique", enable_backward=False)
+    def custom_grad(x: wp.array[float], out: wp.array[float]):
+        out[0] = wp.grad(scaled)(x[0])
+
+    x = wp.array([0.5], dtype=float, device=device)
+    out = wp.zeros(1, dtype=float, device=device)
+
+    def launch(kernel):
+        with warnings.catch_warnings():
+            # replayed_grad warns that gradients do not flow through wp.grad()
+            warnings.simplefilter("ignore")
+            wp.launch_tiled(kernel, dim=[1], inputs=[x], outputs=[out], block_dim=BLOCK_DIM, device=device)
+            return kernel.module.load(device, BLOCK_DIM).get_kernel_hooks(kernel)
+
+    adjoint_bytes = launch(call).backward_smem_bytes
+    test.assertGreater(adjoint_bytes, 0)
+
+    hooks = launch(grad)
+    assert_np_equal(out.numpy(), np.array([DIM * DIM], dtype=np.float32))
+    test.assertEqual(hooks.forward_smem_bytes, adjoint_bytes)
+
+    hooks = launch(replayed_grad)
+    assert_np_equal(out.numpy(), np.array([DIM * DIM], dtype=np.float32))
+    test.assertEqual(hooks.forward_smem_bytes, adjoint_bytes)
+    test.assertEqual(hooks.backward_smem_bytes, adjoint_bytes)
+
+    hooks = launch(custom_grad)
+    assert_np_equal(out.numpy(), np.array([DIM * DIM], dtype=np.float32))
+    test.assertGreaterEqual(hooks.forward_smem_bytes, DIM * DIM * 4)
+
+
 def round_up(a, b):
     return b * ((a + b - 1) // b)
 
@@ -1458,6 +1524,12 @@ add_function_test(
     TestTileSharedMemory,
     "test_tile_function_returned_tile_reserves_shared_memory",
     test_tile_function_returned_tile_reserves_shared_memory,
+    devices=devices,
+)
+add_function_test(
+    TestTileSharedMemory,
+    "test_tile_grad_call_reserves_shared_memory",
+    test_tile_grad_call_reserves_shared_memory,
     devices=devices,
 )
 add_function_test(TestTileSharedMemory, "test_tile_shared_non_aligned", test_tile_shared_non_aligned, devices=devices)

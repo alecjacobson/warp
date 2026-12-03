@@ -2284,8 +2284,20 @@ class Adjoint:
             extra = adj.max_required_extra_shared_memory
             for callee in adj.called_user_functions:
                 extra = max(extra, callee.adj.get_total_required_shared(memo))
+            for callee in adj.grad_called_user_functions:
+                extra = max(extra, adj.get_grad_call_required_shared(callee, memo))
             total = memo[adj] = adj.get_own_required_shared() + extra
         return total
+
+    # returns the number of bytes that a wp.grad() call of ``callee`` requires: the frame of the
+    # callee's adjoint, which is complete once ModuleBuilder._propagate_backward_shared_memory has
+    # reached the callee
+    @staticmethod
+    def get_grad_call_required_shared(callee, memo=None):
+        if callee.custom_grad_func is not None:
+            # a custom gradient body is forward-emitted, with no gradient buffers of its own
+            return callee.custom_grad_func.adj.get_total_required_shared(memo)
+        return callee.adj.get_total_required_shared_backward()
 
     # backward counterpart of get_total_required_shared();
     # callee frames come from ModuleBuilder._propagate_backward_shared_memory
@@ -2480,6 +2492,9 @@ class Adjoint:
 
         # recorded at call sites for ModuleBuilder's post-build propagation passes
         adj.called_user_functions = {}
+
+        # targets of wp.grad() calls, whose adjoints this function's forward statements run
+        adj.grad_called_user_functions = {}
 
         # Exact launch metadata derived from calls reached by this build.
         adj.uses_tid = False
@@ -3606,6 +3621,8 @@ class Adjoint:
             func.adj.force_adjoint_codegen = True
             if adj.builder is not None:
                 adj.builder.wp_grad_targets.add(func)
+            # record the call-graph edge for shared-memory sizing: the call site runs the adjoint
+            adj.grad_called_user_functions.setdefault(func, None)
 
             # Build the function if not already built
             if adj.builder is None:

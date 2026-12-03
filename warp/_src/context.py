@@ -3869,6 +3869,14 @@ class ModuleBuilder:
                     reverse = callee.adj.get_total_required_shared_backward()
                 # max: the replay frame pops before the reverse frame pushes, so the two never coexist
                 required = max(required, replay, reverse)
+            for callee in adj.grad_called_user_functions:
+                if callee.custom_grad_func is None and callee.adj not in folded:
+                    raise RuntimeError(
+                        f"Cannot size backward shared memory for '{adj.fun_name}': wp.grad() target '{callee.key}' "
+                        "was not sized first; the call graph should be acyclic and functions registered callees-first"
+                    )
+                # the replay of a wp.grad() call runs the callee's adjoint again
+                required = max(required, adj.get_grad_call_required_shared(callee, forward_totals))
             adj.max_required_extra_shared_memory_backward = required
             folded.add(adj)
 
