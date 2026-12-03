@@ -34,7 +34,7 @@ ffHull's implemented `o3d_sign` applies a Shewchuk-style permanent bound, then g
 
 ## Proposed API
 
-These are the 36 proposed public device functions in `warp.geometry`. Their arguments, return values and calling requirements are explained below.
+The proposed `warp.geometry` API is listed below using separate `*_with_estimate` functions as a provisional spelling. Whether to request the estimate by function name or by parameter is open. The examples below describe the result in either case.
 
 ```text
 orient2d                  incircle                  incircle_weighted
@@ -107,6 +107,8 @@ For all six predicates, `*_approx` returns the rounded determinant in the input 
 | `orient3d(a, b, c, d)` | Exact `wp.int32` sign | Classify visibility or winding. |
 | `orient3d_approx(a, b, c, d)` | Rounded signed determinant in the input precision | Rank candidates when the existing floating-point score is sufficient. ffHull's FP64 maximum and matching passes must evaluate the same expression in the same precision. |
 | `orient3d_with_estimate(a, b, c, d)` | Warp struct with an exact `sign: wp.int32` and a signed `estimate: wp.float64` in determinant units | Obtain a physical volume and its orientation from one evaluation. The corresponding `orient2d_with_estimate` would supply twice the signed area. |
+
+First benchmark the sign-only `*_cooperative` calls against scalar and unfused execution in a real caller. If those measurements justify a public cooperative API, explore how an active lane could request both the exact sign and the signed estimate for its own inputs. A separate `orient3d_cooperative_with_estimate(a, b, c, d, active)` is one option. A compile-time `with_estimate=True` parameter on both `orient3d` and `orient3d_cooperative` is another. For the parameter design, verify that Warp can specialize the return type and that sign-only callers incur no extra estimate work. [Benchmarking](#benchmarking)
 
 For `*_with_estimate`, the filter can return its FP64 determinant once it certifies the sign. On an uncertain result, derive the estimate from the expansion or scaled integer that resolved the sign. This matters for the near-coplanar example above, where the raw determinant rounded to zero. For all six predicates on finite FP32 sites and weights, a nonzero determinant lies within the normal FP64 magnitude range. The proposed estimate must have the exact sign and be zero exactly on a tie. Its magnitude is approximate. Correct rounding, an exact ordering of nearly equal scores and an exact comparison with a nonzero threshold would each require stronger guarantees. For future FP64 inputs, the determinant can exceed the FP64 range or fall below its smallest subnormal even when its sign is well defined.
 
