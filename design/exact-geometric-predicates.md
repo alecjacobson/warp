@@ -17,6 +17,7 @@ An edge flip, a hull visibility decision and a power-cell certificate each need 
 | --- | --- | --- |
 | `orient2d(a,b,c)` | Warp Delaunay's FP32 `signed_area` returns half the determinant. The projected segment–triangle test uses an FP32/FP64 determinant. Warpower obtains an exact projected 2D sign by passing three planar points and a unit-height fourth point to its exact 3D predicate. ffHull also uses rounded orientations for CCW output, planar monotone chains and symbolic cofactors. [Edge flips][flips] · [intersection][intersect] · [Warpower contact][contact] · [ffHull planar hull][planar] | Use a CCW-positive sign for projected sidedness, exact cofactors and zero-threshold area tests. Retain area units for `area_epsilon` and `ref_area_epsilon`. Preserve inclusive edge contact and the projection/winding order. The Warpower contact path treats invalid evaluation conservatively. |
 | `incircle(a,b,c,q)` | Warp's `_in_circle_det` translates by the query, forms squared lengths and evaluates an ordinary FP32 determinant. The boolean wrapper and the edge flipper use its strict positive sign for CCW input. ffHull's 2D Delaunay instead lifts to a rounded FP64 paraboloid and builds a 3D hull. [Edge flips][flips] · [lifted hull][lift] | The flip decision is the cleanest first integration. Use `incircle(c,a,b,d) > 0` after the convexity checks. Exact cocircularity leaves the diagonal in place. In ffHull, an exact orientation of stored lifted coordinates would still certify the rounded lift. A direct incircle specialization needs the original 2D sites and a separate treatment for constructed hull points. |
+| `incircle_weighted(a,b,c,q,wa,wb,wc,wq)` | The 2D power-circle test supplies the edge legality decision for planar regular triangulations. CGAL exposes an oriented test on four weighted sites. [CGAL power circle][cgal-circle] | A weighted edge flipper can pass the original sites and weights directly. Four zero weights recover Warp's ordinary incircle convention. |
 | `orient3d(a,b,c,d)` | Warp intersection uses cross/dot plane equations, snapping and interval or barycentric calculations. ffHull uses a raw FP64 determinant for winding, ownership, reflex edges, cone tests, furthest-point ranking, culling and convexity checks. Warpower uses exact signs for original-site certification and a determinant estimate for stable physical volumes. [Intersection][intersect] · [ffHull growth][grow] · [ffHull flips][fflip] · [physical volume][volume] | Winding, visibility and same-side branches can consume a sign after convention and zero handling are aligned. Keep magnitude for ffHull's atomic maximum and matching pivot pass, shell tolerances and physical volume. An exact zero-tolerance intersection path also needs correct coplanar handling and interval comparisons. Replacing the plane test alone cannot certify the final intersection. |
 | `insphere(a,b,c,d,q)` | Warpower's general predicate calls the weighted determinant with zero weights. Its Delaunay certificate tests unweighted emptiness, then resolves true cospherical ties with symbolic weights and orientation cofactors. Some VTM search paths have cheaper unweighted strict filters and prepare data for many queries against one tetrahedron. [Filtered predicates][balls] · [symbolic certificate][certificate] · [bounded filters][bounded] | Preserve a specialized unweighted fast path, the reusable per-tetrahedron work and exact zero. The caller owns the perturbation sequence. A strict nonzero answer can skip it. |
 | `insphere_weighted(a,b,c,d,q,wa,wb,wc,wd,wq)` | Warpower's `power_sphere` uses additive power weights. Its original-site clipping check combines the orientation and sphere signs. The ordinary regular-tetrahedra validator instead constructs an FP64 power center and checks residuals with a scaled tolerance, including when pruning BVH nodes. [Weighted determinant][integer-preds] · [clipping queries][queries] · [regular tetrahedra][regular] | The original-site leaf query can use an oriented weighted sign. Keep the singular-base policy, weights on all five sites and invalid status. A point predicate alone supplies neither a power center nor a conservative bound for an entire BVH node. Mixed box/site clipping uses exact halfspace rows and needs its own predicate. [Halfspace predicates][halfspaces] |
@@ -25,7 +26,7 @@ An edge flip, a hull visibility decision and a power-cell certificate each need 
 
 ### Sign conventions and ties
 
-For candidate API spelling, take the Shewchuk conventions. In 2D, a CCW triangle has positive orientation and an interior query has positive incircle sign for that winding. In 3D, take the determinant of rows `a-d, b-d, c-d`. For the sphere predicates use rows `(p-q, dot(p-q,p-q) - weight_p + weight_q)` for the four defining sites, with zero weights in the ordinary case. A common additive offset to all weights cancels. Swapping two defining sites reverses the oriented result. The product of orientation and oriented sphere signs is positive inside a nonsingular defining tetrahedron. Specify the determinant even for a singular base, for which a geometric inside/outside interpretation may be undefined. [Shewchuk interface][cpp-api] · [Warpower determinant][integer-preds]
+Use the Shewchuk conventions. In 2D, a CCW triangle has positive orientation. In 3D, take the determinant of rows `a-d, b-d, c-d`. For the circle and sphere tests use one row `(p-q, dot(p-q,p-q) - weight_p + weight_q)` for each defining site, with three rows in 2D and four in 3D. Use zero weights for the ordinary tests. A common additive offset to all weights cancels. Swapping two defining sites reverses the sign. Multiplying the circle or sphere sign by the orientation sign gives a positive result for an interior query with either winding. The determinant remains defined for a singular base, where the inside/outside interpretation may be undefined. [Shewchuk interface][cpp-api] · [Warpower determinant][integer-preds]
 
 A fixture pins both 3D signs. For `(a,b,c,d) = (0,ex,ey,ez)` the proposed orientation is −1, and the sphere sign at `q = (¼,¼,¼)` is −1. Warpower returns +1 for both. Its adapter must negate each oriented result, including any signed estimate it promises. ffHull already uses the proposed orientation. Warpower's predicate result also carries validity and an approximate FP64 magnitude. A single signed integer cannot replace that whole return type. [Warpower conventions][wp-contract] · [ffHull predicates][ffpred]
 
@@ -33,12 +34,31 @@ ffHull's implemented `o3d_sign` applies a Shewchuk-style permanent bound, then g
 
 ## Proposed API
 
-These examples sketch device functions in `warp.geometry`. The first prototype would accept finite `wp.vec2` or `wp.vec3` sites and `wp.float32` weights. Matching `wp.vec2d` / `wp.vec3d` and `wp.float64` overloads would need their own range guarantees. The five unsuffixed calls below return a nondifferentiable `wp.int32` sign (−1, 0 or +1) and can run in divergent control flow. Zero means the determinant of the stored inputs is exactly zero. Callers that use determinant magnitudes can request a signed estimate as described below.
+These are the 36 proposed public device functions in `warp.geometry`. Their arguments, return values and calling requirements are explained below.
+
+```text
+orient2d                incircle                incircle_weighted
+orient2d_inexact        incircle_inexact        incircle_weighted_inexact
+orient2d_with_estimate  incircle_with_estimate  incircle_weighted_with_estimate
+orient2d_cooperative    incircle_cooperative    incircle_weighted_cooperative
+orient2d_fast_filter    incircle_fast_filter    incircle_weighted_fast_filter
+orient2d_exact_slow     incircle_exact_slow     incircle_weighted_exact_slow
+
+orient3d                insphere                insphere_weighted
+orient3d_inexact        insphere_inexact        insphere_weighted_inexact
+orient3d_with_estimate  insphere_with_estimate  insphere_weighted_with_estimate
+orient3d_cooperative    insphere_cooperative    insphere_weighted_cooperative
+orient3d_fast_filter    insphere_fast_filter    insphere_weighted_fast_filter
+orient3d_exact_slow     insphere_exact_slow     insphere_weighted_exact_slow
+```
+
+The first prototype would accept finite `wp.vec2` or `wp.vec3` sites and `wp.float32` weights. Matching `wp.vec2d` / `wp.vec3d` and `wp.float64` overloads would need their own range guarantees. The six scalar calls below return a nondifferentiable `wp.int32` sign (−1, 0 or +1) and can run in divergent control flow. Zero means the determinant of the stored inputs is exactly zero. Each variant takes the same sites and weights in the same order. Only `*_cooperative` takes an additional trailing `active` flag.
 
 | Scalar call | Meaning of a positive result |
 | --- | --- |
 | `orient2d(a, b, c)` | The three points are counterclockwise. |
 | `incircle(a, b, c, q)` | For CCW `abc`, `q` is inside the circumcircle. |
+| `incircle_weighted(a, b, c, q, wa, wb, wc, wq)` | For CCW `abc`, the weighted query is inside the power circle. Weights are additive, in squared-distance units. Four zero weights give the ordinary `incircle` sign. |
 | `orient3d(a, b, c, d)` | `d` is on the side opposite the right-hand normal of `abc`. |
 | `insphere(a, b, c, d, q)` | For positive `orient3d(a, b, c, d)`, `q` is inside the circumsphere. |
 | `insphere_weighted(a, b, c, d, q, wa, wb, wc, wd, wq)` | Under the same winding, `q` is inside the power sphere. Weights are additive, in squared-distance units. Five zero weights give the ordinary `insphere` sign. |
@@ -59,7 +79,16 @@ def should_flip(c: wp.vec2, a: wp.vec2, b: wp.vec2, d: wp.vec2):
     return geo.incircle(c, a, b, d) > 0
 ```
 
-For a concrete weighted example, take `(a,b,c,d) = (0,ex,ey,ez)` and `q = (1,1,1)`. All five points lie on the same sphere. Giving only the query a positive weight makes its power distance strictly smaller than the defining sites' power distance. The orientation product handles either winding of the tetrahedron.
+For a 2D example, the fourth corner of a unit square lies exactly on the circumcircle of the other three. Giving only the query a positive weight moves it inside in the power test.
+
+```python
+# Inside a kernel
+a, b, c, q = wp.vec2(0.0, 0.0), wp.vec2(1.0, 0.0), wp.vec2(0.0, 1.0), wp.vec2(1.0, 1.0)
+ordinary = geo.incircle(a, b, c, q)  # 0
+weighted = geo.incircle_weighted(a, b, c, q, 0.0, 0.0, 0.0, 0.5)  # +1
+```
+
+In 3D, take `(a,b,c,d) = (0,ex,ey,ez)` and `q = (1,1,1)`. All five points lie on the same sphere. Giving only the query a positive weight makes its power distance strictly smaller than the defining sites' power distance. The orientation product handles either winding of the tetrahedron.
 
 ```python
 # Inside a kernel, with the five wp.vec3 values above
@@ -71,7 +100,7 @@ inside = orientation * weighted > 0  # True
 
 ### Callers that need the determinant magnitude
 
-Take the oriented face `(0, ex, ey)` and two query points at `(0, 0, -1)` and `(0, 0, -4)`. Both have orientation sign +1. Their determinants are +1 and +4. ffHull needs that difference to choose the furthest point. Warpower needs the determinant in physical units to compute tetrahedron volumes. [ffHull pivot selection][grow] · [Warpower stable volume][volume]
+For all six predicates, `*_inexact` returns the rounded determinant in the input precision. `*_with_estimate` returns both the exact sign and a signed FP64 estimate in determinant units. Take the oriented face `(0, ex, ey)` and two query points at `(0, 0, -1)` and `(0, 0, -4)`. Both have orientation sign +1. Their determinants are +1 and +4. ffHull needs that difference to choose the furthest point. Warpower needs the determinant in physical units to compute tetrahedron volumes. [ffHull pivot selection][grow] · [Warpower stable volume][volume]
 
 | Proposed call | Result for finite FP32 sites | Caller |
 | --- | --- | --- |
@@ -79,9 +108,9 @@ Take the oriented face `(0, ex, ey)` and two query points at `(0, 0, -1)` and `(
 | `orient3d_inexact(a, b, c, d)` | Rounded signed determinant in the input precision | Rank candidates when the existing floating-point score is sufficient. ffHull's FP64 maximum and matching passes must evaluate the same expression in the same precision. |
 | `orient3d_with_estimate(a, b, c, d)` | Warp struct with an exact `sign: wp.int32` and a signed `estimate: wp.float64` in determinant units | Obtain a physical volume and its orientation from one evaluation. The corresponding `orient2d_with_estimate` would supply twice the signed area. |
 
-For `*_with_estimate`, the filter can return its FP64 determinant once it certifies the sign. On an uncertain result, derive the estimate from the expansion or scaled integer that resolved the sign. This matters for the near-coplanar example above, where the raw determinant rounded to zero. For finite FP32 inputs to these orientation predicates, a nonzero determinant lies within the normal FP64 magnitude range. The proposed estimate therefore has the exact sign and is zero exactly on a tie. Its magnitude is approximate. Correct rounding, an exact ordering of nearly equal scores and an exact comparison with a nonzero threshold would each require stronger guarantees. For future FP64 inputs, the determinant can exceed the FP64 range or fall below its smallest subnormal even when its sign is well defined.
+For `*_with_estimate`, the filter can return its FP64 determinant once it certifies the sign. On an uncertain result, derive the estimate from the expansion or scaled integer that resolved the sign. This matters for the near-coplanar example above, where the raw determinant rounded to zero. For all six predicates on finite FP32 sites and weights, a nonzero determinant lies within the normal FP64 magnitude range. The proposed estimate must have the exact sign and be zero exactly on a tie. Its magnitude is approximate. Correct rounding, an exact ordering of nearly equal scores and an exact comparison with a nonzero threshold would each require stronger guarantees. For future FP64 inputs, the determinant can exceed the FP64 range or fall below its smallest subnormal even when its sign is well defined.
 
-Restore determinant units if the fallback rescales coordinates. For example, scaling all coordinates by `2^k` multiplies an `orient3d` determinant by `2^(3k)`. Track the exponent through the fallback and undo it when forming the estimate. For a weighted sphere, the corresponding weight scale is `2^(2k)` and the determinant scale is `2^(5k)`. A sign-only path can discard the scale.
+Restore determinant units if the fallback rescales coordinates. For example, scaling all coordinates by `2^k` multiplies an `orient3d` determinant by `2^(3k)`. Track the exponent through the fallback and undo it when forming the estimate. For the weighted predicates, scale weights by `2^(2k)`. The determinant then scales by `2^(4k)` for a power circle and `2^(5k)` for a power sphere. A sign-only path can discard the scale.
 
 ```python
 # Warpower uses det(b-a, c-a, d-a), the opposite orientation convention.
@@ -162,7 +191,7 @@ visible = wp.empty(n, dtype=bool, device=tets.device)
 wp.launch_tiled(mark_visible, dim=(n + 31) // 32, block_dim=32, inputs=[tets, visible], device=tets.device)
 ```
 
-One way to implement the collective is to elect an owner each round. In this sketch, `lane` is the block-local lane index, and `a, b, c, d` are the per-lane inputs from the call above. A batch-oriented caller could use a global row ID to reload a selected tetrahedron. Here the points may have been computed in registers, so the helper makes them available by owner lane.
+One way to implement the public `orient3d_cooperative` is to elect an owner each round. The name `_extra_cooperative` below denotes a private pseudocode helper inside that implementation. The public function selects the owner, shares its operands and returns each lane's result. In this sketch, `lane` is the block-local lane index, and `a, b, c, d` are the per-lane inputs from the call above. A batch-oriented caller could use a global row ID to reload a selected tetrahedron. Here the points may have been computed in registers, so the helper reads them from tiles by owner lane.
 
 ```python
 # Inside the collective, assuming finite inputs
@@ -185,14 +214,14 @@ while True:
         break
     # All lanes work on this owner's tetrahedron using one block-local workspace.
     # This internal helper makes the completed sign available in every lane.
-    completed = extra_cooperative(owner, lane, aa, bb, cc, dd)
+    completed = _extra_cooperative(owner, lane, aa, bb, cc, dd)
     if task == owner:
         res = completed
         task = -1
 # Each active lane now returns its own res.
 ```
 
-For example, if lanes 3 and 19 need more precision, the first reduction chooses 19. All 32 lanes evaluate lane 19's tetrahedron. Lane 19 saves the sign and clears its task. The next round serves lane 3, then every lane sees −1 and exits. Lanes whose filter succeeded keep their original answers throughout. If only one lane produces the final sign inside `extra_cooperative`, all lanes can obtain it with `wp.tile_extract(wp.tile(local_sign), finishing_lane)` before the owner branch.
+For example, if lanes 3 and 19 need more precision, the first reduction chooses 19. All 32 lanes evaluate lane 19's tetrahedron. Lane 19 saves the sign and clears its task. The next round serves lane 3, then every lane sees −1 and exits. Lanes whose filter succeeded keep their original answers throughout. If only one lane produces the final sign inside `_extra_cooperative`, all lanes can obtain it with `wp.tile_extract(wp.tile(local_sign), finishing_lane)` before the owner branch.
 
 The [CUDA probe](../tools/experiments/predicate_workspace.py) implements the same ownership and result delivery with a different selection order. It scans the pending flags once, then visits the compacted owner IDs in increasing lane order. A CUDA run substituting the election loop above for that scan and queue also matched the rational oracle on all 483 evaluations. The relative cost of those two scheduling choices remains to be measured.
 
@@ -256,7 +285,7 @@ Test all four combinations of the two caller flags with identical input bits. In
 
 ### Caller interfaces and scheduling
 
-The proposed names describe what the caller requests. An experimental `*_expansion` entry point could force that backend for comparison with integer arithmetic. The public result representation, supported input domains and backend implementation of function-local floating-point options remain open.
+The public `*_exact_slow` functions let callers request the exact fallback. A private benchmark hook could select expansions or integer arithmetic for comparison. The public result representation, supported input domains and backend implementation of function-local floating-point options remain open.
 
 | Execution | What the caller does | Where to compare it |
 | --- | --- | --- |
@@ -299,9 +328,9 @@ For each alternative, the goal is to **demonstrate a concrete robustness gap for
 | Existing Warp geometry and fork branches | Measure the FP32 signed-area and incircle decisions in Delaunay and the projected orientation and plane tests in intersection. Preserve the caller's tolerance, boundary and magnitude policies in the end-to-end runs. [Edge flips][flips] · [intersection benchmarks][branch-intersect] |
 | warp-ffHull | Compare raw FP64 orientations, filtered `o3d_sign` with symbolic tie-breaking, and the rounded lift used for 2D Delaunay. Check the geometric sign before perturbation. Time the full hull with its validation and retries. [Predicates][ffpred] · [lifted hull][lift] · [benchmarks][ffbench] |
 | Warpower | For finite FP32 sites, compare projected 2D orientation, 3D orientation, ordinary and weighted sphere tests. Run the current filtered dyadic-integer path, the earlier fixed-capacity expansion and the specialized unweighted filters with their exact continuation. Include repeated queries against one prepared tetrahedron. [Contact][contact] · [integer predicates][integer-preds] · [earlier expansion][expansion] · [prepared filters][bounded] |
-| Nick Leaf's `mesh-experiments` (native C++/CUDA) | Compare `orient2d`, `orient3d`, `incircle` and `insphere` through the scalar callable in `pc_shewchuk.cuh` and the split and fused drivers in `benchmarks/predicates/`. For an embedded cooperative call, include the work to gather each owner's operands and return its answer. Record group width, workspace bytes and any finite inputs the expansion refuses. Compare its floating-point return by sign. Use Warpower for the weighted GPU comparison. |
+| Nick Leaf's `mesh-experiments` (native C++/CUDA) | Compare `orient2d`, `orient3d`, `incircle` and `insphere` through the scalar callable in `pc_shewchuk.cuh` and the split and fused drivers in `benchmarks/predicates/`. For an embedded cooperative call, include the work to gather each owner's operands and return its answer. Record group width, workspace bytes and any finite inputs the expansion refuses. Compare its floating-point return by sign. Use Warpower for the `insphere_weighted` GPU comparison. |
 | Shewchuk's original C and Shewchuk Revisited (CPU) | Run the four unweighted predicates. Compare the original adaptive expansion, Revisited's guarded expansion/integer routing, and its experimental FP32 filters and alternative integer routing. Use the same host inputs, thread count and required arithmetic settings for each. [Original predicates][shewchuk-c] · [Revisited][cpp-ledger] · [FP32 filters][cpp-float] · [integer routing][retire] |
-| CGAL exact-predicates kernel (CPU) | Include its five-point oriented power-sphere predicate as an independent weighted baseline. Supply the original site coordinates and weights. Compare within its documented precondition of four noncoplanar defining sites. Use the rational determinant for singular bases. [Kernel][cgal-kernel] · [weighted predicate][cgal-power] |
+| CGAL exact-predicates kernel (CPU) | Compare its four-point oriented power-circle and five-point oriented power-sphere predicates using the original site coordinates and weights. Their respective preconditions require three noncollinear defining sites in 2D and four noncoplanar defining sites in 3D. Use the rational determinant for singular bases. [Kernel][cgal-kernel] · [power circle][cgal-circle] · [power sphere][cgal-power] |
 
 ### Robustness and timing
 
@@ -355,4 +384,5 @@ For each alternative, the goal is to **demonstrate a concrete robustness gap for
 [cpp-float]: https://github.com/alecjacobson/shewchuk-revisited/blob/35c2fa4ecc36c21d6c408d14d151671ad49528aa/docs/float-filter.md
 [shewchuk-c]: https://www.cs.cmu.edu/~quake/robust.html
 [cgal-kernel]: https://doc.cgal.org/latest/Kernel_23/classCGAL_1_1Exact__predicates__inexact__constructions__kernel.html
+[cgal-circle]: https://doc.cgal.org/latest/Kernel_23/classKernel_1_1PowerSideOfOrientedPowerCircle__2.html
 [cgal-power]: https://doc.cgal.org/latest/Kernel_23/classKernel_1_1PowerSideOfOrientedPowerSphere__3.html
