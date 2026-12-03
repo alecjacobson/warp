@@ -2207,9 +2207,11 @@ def _make_jet_space(width: int, dtype):
         # is well defined unless A = 0, and drop only the symmetric one at nearly repeated
         # singular values, so that derivatives of U V^T stay exact there.
         U, sigma, V = wp.svd2(A.value)
-        eps = dtype(svd_epsilon)
-        s_sum = sigma[0] + sigma[1]
-        s_diff = sigma[0] - sigma[1]
+        # Form the angles in float32 for float16: s0 + s1 and the doubled denominators
+        # overflow for singular values that are themselves representable.
+        eps = Compute(svd_epsilon)
+        s_sum = Compute(sigma[0]) + Compute(sigma[1])
+        s_diff = Compute(sigma[0]) - Compute(sigma[1])
         UT = wp.transpose(U)
         dU = GradMat4()
         dsigma = GradVec2()
@@ -2220,7 +2222,11 @@ def _make_jet_space(width: int, dtype):
                 for c in range(2):
                     dA[r, c] = A.grad[r * 2 + c, q]
             P = UT * dA * V
-            alpha, beta = _svd2_angles(P[0, 1], P[1, 0], s_sum, s_diff, eps, dtype(0.0), dtype(2.0))
+            wide_alpha, wide_beta = _svd2_angles(
+                Compute(P[0, 1]), Compute(P[1, 0]), s_sum, s_diff, eps, Compute(0.0), Compute(2.0)
+            )
+            alpha = dtype(wide_alpha)
+            beta = dtype(wide_beta)
             dUq = U * NativeMat22(dtype(0.0), alpha, -alpha, dtype(0.0))
             dVq = V * NativeMat22(dtype(0.0), beta, -beta, dtype(0.0))
             for r in range(2):

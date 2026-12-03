@@ -230,6 +230,36 @@ def test_half_svd3(test, device):
     np.testing.assert_allclose(out.numpy()["hess"][0, 0, 0], 600.0, rtol=2e-3)
 
 
+JH1 = wp.JetSpace(1, dtype=wp.float16)
+
+
+@wp.kernel(module="unique", enable_backward=False)
+def half_svd2_kernel(x: wp.float16, first: wp.array[JH1.scalar], second: wp.array[JH.scalar]):
+    scale = wp.mat22h(20000.0, 0.0, 0.0, 14000.0)
+    turn = wp.mat22h(0.0, -14000.0, 20000.0, 0.0)
+    u1, _s1, v1 = wp.svd2(scale + JH1.variable(x, 0) * turn)
+    first[0] = u1[0, 1]
+    first[1] = v1[0, 1]
+    u2, s2, v2 = wp.svd2(scale + JH.variable(x, 0) * turn)
+    second[0] = u2[0, 1]
+    second[1] = v2[0, 1]
+    second[2] = s2[0]
+
+
+def test_half_svd2(test, device):
+    """Turn singular values whose sum leaves the float16 range.
+
+    The matrix is (I + x K) diag(20000, 14000) for a quarter turn K. Its left factor is the rotation
+    by atan(x), its right factor is the identity, and its singular values scale by sqrt(1 + x²).
+    """
+    first = wp.empty(2, JH1.scalar, device=device)
+    second = wp.empty(3, JH.scalar, device=device)
+    wp.launch(half_svd2_kernel, 1, inputs=[0.0, first, second], device=device)
+    np.testing.assert_allclose(first.numpy()["grad"][:, 0], [-1.0, 0.0], atol=1e-3)
+    np.testing.assert_allclose(second.numpy()["grad"][:, 0], [-1.0, 0.0, 0.0], atol=1e-3)
+    np.testing.assert_allclose(second.numpy()["hess"][2, 0, 0], 20000.0, rtol=2e-3)
+
+
 class TestJetMatrix(unittest.TestCase):
     pass
 
@@ -237,6 +267,7 @@ class TestJetMatrix(unittest.TestCase):
 devices = get_test_devices()
 add_function_test(TestJetMatrix, "test_repeated_svd2", test_repeated_svd2, devices=devices)
 add_function_test(TestJetMatrix, "test_half_svd3", test_half_svd3, devices=devices)
+add_function_test(TestJetMatrix, "test_half_svd2", test_half_svd2, devices=devices)
 add_function_test(TestJetMatrix, "test_triangle", test_triangle, devices=devices)
 add_function_test(TestJetMatrix, "test_elasticity", test_elasticity, devices=devices)
 for native, rows, cols in ((Mat23, 2, 3), (Mat32, 3, 2)):
