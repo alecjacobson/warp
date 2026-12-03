@@ -5,7 +5,7 @@
 
 **Status**: Proposed. Caller survey and first CUDA experiment.
 
-**Related issue**: [GH-2150, intersection predicates and constructions](https://github.com/NVIDIA/warp/issues/2150)
+**Related issues**: [GH-2150, intersection predicates and constructions](https://github.com/NVIDIA/warp/issues/2150) and [GH-2497, function-local floating-point options][func-fp-issue]
 
 ## Motivation
 
@@ -225,7 +225,9 @@ A library-owned second kernel can isolate the strict expansion in the unfused ba
 
 #### Proposed function-local floating-point options
 
-For a predicate embedded in a user's kernel, let the predicate author declare the rounding behavior its proof requires. The caller would continue to write `geo.orient3d(a, b, c, d)`. A possible decorator spelling is illustrated with the expression from the CUDA check above.
+The upstream feature request proposes that a predicate author can declare the rounding behavior its proof requires, with each explicit option taking precedence over the caller's setting. [NVIDIA/warp#2497][func-fp-issue]
+
+The caller would continue to write `geo.orient3d(a, b, c, d)`. The example uses the expression from the CUDA check above.
 
 ```python
 # Proposed Warp syntax
@@ -276,6 +278,7 @@ All 483 returned signs matched an independent Python rational determinant using 
 [api]: https://github.com/alecjacobson/warp/blob/4dc03c37297885b7848139803892ed40a66bc6e9/warp/geometry.py
 [flips]: ../warp/_src/geometry/delaunay.py
 [intersect]: ../warp/_src/geometry/intersect.py
+[func-fp-issue]: https://github.com/NVIDIA/warp/issues/2497
 [options]: ../warp/_src/context.py
 [cuda-flags]: ../warp/native/warp.cu
 [tiles]: ../docs/user_guide/programming_model/tiles.rst
