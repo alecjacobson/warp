@@ -37,19 +37,19 @@ ffHull's implemented `o3d_sign` applies a Shewchuk-style permanent bound, then g
 These are the 36 proposed public device functions in `warp.geometry`. Their arguments, return values and calling requirements are explained below.
 
 ```text
-orient2d                incircle                incircle_weighted
-orient2d_inexact        incircle_inexact        incircle_weighted_inexact
-orient2d_with_estimate  incircle_with_estimate  incircle_weighted_with_estimate
-orient2d_cooperative    incircle_cooperative    incircle_weighted_cooperative
-orient2d_fast_filter    incircle_fast_filter    incircle_weighted_fast_filter
-orient2d_exact_slow     incircle_exact_slow     incircle_weighted_exact_slow
+orient2d                  incircle                  incircle_weighted
+orient2d_approx           incircle_approx           incircle_weighted_approx
+orient2d_with_estimate    incircle_with_estimate    incircle_weighted_with_estimate
+orient2d_cooperative      incircle_cooperative      incircle_weighted_cooperative
+orient2d_fast_filter      incircle_fast_filter      incircle_weighted_fast_filter
+orient2d_slow_expansion   incircle_slow_expansion   incircle_weighted_slow_expansion
 
-orient3d                insphere                insphere_weighted
-orient3d_inexact        insphere_inexact        insphere_weighted_inexact
-orient3d_with_estimate  insphere_with_estimate  insphere_weighted_with_estimate
-orient3d_cooperative    insphere_cooperative    insphere_weighted_cooperative
-orient3d_fast_filter    insphere_fast_filter    insphere_weighted_fast_filter
-orient3d_exact_slow     insphere_exact_slow     insphere_weighted_exact_slow
+orient3d                  insphere                  insphere_weighted
+orient3d_approx           insphere_approx           insphere_weighted_approx
+orient3d_with_estimate    insphere_with_estimate    insphere_weighted_with_estimate
+orient3d_cooperative      insphere_cooperative      insphere_weighted_cooperative
+orient3d_fast_filter      insphere_fast_filter      insphere_weighted_fast_filter
+orient3d_slow_expansion   insphere_slow_expansion   insphere_weighted_slow_expansion
 ```
 
 The first prototype would accept finite `wp.vec2` or `wp.vec3` sites and `wp.float32` weights. Matching `wp.vec2d` / `wp.vec3d` and `wp.float64` overloads would need their own range guarantees. The six scalar calls below return a nondifferentiable `wp.int32` sign (−1, 0 or +1) and can run in divergent control flow. Zero means the determinant of the stored inputs is exactly zero. Each variant takes the same sites and weights in the same order. Only `*_cooperative` takes an additional trailing `active` flag.
@@ -100,12 +100,12 @@ inside = orientation * weighted > 0  # True
 
 ### Callers that need the determinant magnitude
 
-For all six predicates, `*_inexact` returns the rounded determinant in the input precision. `*_with_estimate` returns both the exact sign and a signed FP64 estimate in determinant units. Take the oriented face `(0, ex, ey)` and two query points at `(0, 0, -1)` and `(0, 0, -4)`. Both have orientation sign +1. Their determinants are +1 and +4. ffHull needs that difference to choose the furthest point. Warpower needs the determinant in physical units to compute tetrahedron volumes. [ffHull pivot selection][grow] · [Warpower stable volume][volume]
+For all six predicates, `*_approx` returns the rounded determinant in the input precision. `*_with_estimate` returns both the exact sign and a signed FP64 estimate in determinant units. Take the oriented face `(0, ex, ey)` and two query points at `(0, 0, -1)` and `(0, 0, -4)`. Both have orientation sign +1. Their determinants are +1 and +4. ffHull needs that difference to choose the furthest point. Warpower needs the determinant in physical units to compute tetrahedron volumes. [ffHull pivot selection][grow] · [Warpower stable volume][volume]
 
 | Proposed call | Result for finite FP32 sites | Caller |
 | --- | --- | --- |
 | `orient3d(a, b, c, d)` | Exact `wp.int32` sign | Classify visibility or winding. |
-| `orient3d_inexact(a, b, c, d)` | Rounded signed determinant in the input precision | Rank candidates when the existing floating-point score is sufficient. ffHull's FP64 maximum and matching passes must evaluate the same expression in the same precision. |
+| `orient3d_approx(a, b, c, d)` | Rounded signed determinant in the input precision | Rank candidates when the existing floating-point score is sufficient. ffHull's FP64 maximum and matching passes must evaluate the same expression in the same precision. |
 | `orient3d_with_estimate(a, b, c, d)` | Warp struct with an exact `sign: wp.int32` and a signed `estimate: wp.float64` in determinant units | Obtain a physical volume and its orientation from one evaluation. The corresponding `orient2d_with_estimate` would supply twice the signed area. |
 
 For `*_with_estimate`, the filter can return its FP64 determinant once it certifies the sign. On an uncertain result, derive the estimate from the expansion or scaled integer that resolved the sign. This matters for the near-coplanar example above, where the raw determinant rounded to zero. For all six predicates on finite FP32 sites and weights, a nonzero determinant lies within the normal FP64 magnitude range. The proposed estimate must have the exact sign and be zero exactly on a tie. Its magnitude is approximate. Correct rounding, an exact ordering of nearly equal scores and an exact comparison with a nonzero threshold would each require stronger guarantees. For future FP64 inputs, the determinant can exceed the FP64 range or fall below its smallest subnormal even when its sign is well defined.
@@ -123,7 +123,7 @@ Warp's Delaunay flipper illustrates the threshold case. Its existing `signed_are
 
 ### Unfused batch with a caller-owned retry queue
 
-For each predicate, `*_fast_filter` would return a small Warp struct with two `wp.int32` fields, `status` and `sign`. The proposed `PredicateStatus` enum has three values. `CERTIFIED` makes `sign` meaningful, including a proved zero. `UNCERTAIN` requests exact evaluation on the original finite operands. `INVALID` identifies a nonfinite input. The scalar `*_exact_slow` takes the same operands and returns the exact sign directly. Its implementation can use expansions or integers.
+For each predicate, `*_fast_filter` would return a small Warp struct with two `wp.int32` fields, `status` and `sign`. The proposed `PredicateStatus` enum has three values. `CERTIFIED` makes `sign` meaningful, including a proved zero. `UNCERTAIN` requests exact evaluation on the original finite operands. `INVALID` identifies a nonfinite input. The scalar `*_slow_expansion` takes the original finite operands, skips the fast filter and returns the exact sign using expansion arithmetic.
 
 Here `tets` is an `(N, 4)` array of points. Each row owns one output. The filter appends only uncertain row IDs, so the retry can scatter answers back in any queue order.
 
@@ -149,7 +149,7 @@ def resolve_tets(
     slot = wp.tid()
     if slot < count[0]:
         i = pending[slot]
-        signs[i] = geo.orient3d_exact_slow(tets[i, 0], tets[i, 1], tets[i, 2], tets[i, 3])
+        signs[i] = geo.orient3d_slow_expansion(tets[i, 0], tets[i, 1], tets[i, 2], tets[i, 3])
         status[i] = geo.PredicateStatus.CERTIFIED
 
 
@@ -285,7 +285,7 @@ Test all four combinations of the two caller flags with identical input bits. In
 
 ### Caller interfaces and scheduling
 
-The public `*_exact_slow` functions let callers request the exact fallback. A private benchmark hook could select expansions or integer arithmetic for comparison. The public result representation, supported input domains and backend implementation of function-local floating-point options remain open.
+The public `*_slow_expansion` functions give callers direct access to the expansion path. The base predicates can choose between expansions and exact integer arithmetic. A private benchmark hook could force either path for comparison. The public result representation, supported input domains and backend implementation of function-local floating-point options remain open.
 
 | Execution | What the caller does | Where to compare it |
 | --- | --- | --- |
