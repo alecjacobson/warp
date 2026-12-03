@@ -45,13 +45,11 @@ These examples sketch device functions in `warp.geometry`. The first prototype w
 
 ### Scalar calls in a caller's kernel
 
-The flipper can use this decision for a CCW triangle `(c, a, b)` when the minimum-area threshold is zero. An exact tie leaves the edge in place. The examples use the strict compilation settings of the current probe in the module containing the **calling kernels**.
+The flipper can use this decision for a CCW triangle `(c, a, b)` when the minimum-area threshold is zero. An exact tie leaves the edge in place. The proposed public calls should work with Warp's default compiler settings. The [floating-point compilation section](#floating-point-compilation) describes the stricter requirement of the current probe.
 
 ```python
 import warp as wp
 import warp.geometry as geo
-
-wp.set_module_options({"fast_math": False, "fuse_fp": False})
 
 
 @wp.func
@@ -205,11 +203,24 @@ The [CUDA probe](../tools/experiments/predicate_workspace.py) implements the sam
 | Shewchuk Revisited, C++ main | All four unweighted predicates have an all-finite-binary64 sign contract under their documented floating-point environment. A guarded first filter protects against exponent overflow and underflow. A width-tiered exact dyadic integer stage and adaptive expansions handle the rest. Integer evaluation is tried after stage A for the three larger predicates and after the cheaper B/C stages for `orient2d`. [Routing and proofs][cpp-ledger] | Transfer the domain guards, tier selection and oracle cases. The sign of a C++ numeric return is exact but integer stages can return just ±1 or 0. Porting a single error coefficient or reusing the FP32 limb count would lose the binary64 guarantee. The experimental retirement branch is a separate comparison for sending all three larger predicates' post-filter cases to integers. [Alternative routing][retire] |
 | Shewchuk Revisited, binary32-filter experiment | Variant D subtracts in binary64 and narrows differences. Variant C narrows coordinates once around an origin. Each accounts for conversion error against the original binary64 inputs. Both retain original data for retry. On one M4 uniform Delaunay stream, variant D helped insphere end to end, while orient2d was slightly slower. It referred 96.4% of one near-cospherical insphere stream onward. [Experiment, derivations and data][cpp-float] | Test D on ffHull's FP64 input and C on reused point sets. Compare against FP64-only with the actual fallback included. The bounds are experimental and cover the four unweighted expressions. Warp FP32 sites already have a directly relevant bounded filter in Warpower. |
 
-A filter proof depends on operation order, rounding, contraction and subnormal handling. Warp defaults to `fuse_fp=True`. A function called from another module compiles under the caller's options. A strict batch kernel can own those options. The scalar and collective forms need either arithmetic proved for the allowed settings, a safe dispatch to integer arithmetic, or an enforceable caller requirement. Validate the actual CPU and CUDA code for each advertised configuration. Finite FP32 sites promoted **before** subtraction and arbitrary finite FP64 sites require separate range arguments. [Warp options][options] · [Warpower arithmetic contract][wp-contract] · [binary64 proofs][cpp-ledger]
+### Floating-point compilation
+
+**Caller contract.** The design target is that ordinary kernels can call an exact predicate, including the cooperative form, with Warp's default `fast_math=False, fuse_fp=True`. The caller should also be able to use `fuse_fp=False`. A public API that claims exactness needs a verified arithmetic path for both settings. Support for the separate, opt-in `fast_math=True` setting is an open question.
+
+**Current probe.** Warp enables floating-point contraction by default. This lets the compiler evaluate `a*b + c` as a fused multiply-add, rounding the entire expression once. The expansion in the probe assumes specific intermediate roundings when it recovers the low part of a product. The probe sets `fast_math=False, fuse_fp=False` for its own calling kernel. Anyone embedding that prototype helper in a new kernel must apply those options to the kernel's compilation module. An imported `@wp.func` is compiled with its caller, even with `inline=False`. [Warp compilation options][options] · [Warpower arithmetic contract][wp-contract]
+
+| Where the options are set | Which arithmetic they affect |
+| --- | --- |
+| `wp.set_module_options({...})` in a Python module | Kernels compiled in that Warp module and the device functions they call, including unrelated expressions in those kernels. Other modules keep their own settings. |
+| `@wp.kernel(module="unique", module_options={"fuse_fp": False, "fast_math": False})` | That kernel and its callees. Sibling kernels in the same Python file keep their own settings. The entire decorated kernel uses these options. |
+
+A CUDA check on this checkout used FP64 inputs `a = 1 + 2^-27` and `b = 1 - 2^-27`. Both an imported helper declared in a strict module and a separate expression in its caller evaluated `a*b - 1`. Both returned `-2^-54` in the default kernel and zero in the strict unique kernel. Here the fused result is the exact mathematical value. The cooperative probe also passed its 483 sign checks with contraction enabled. The remaining question is whether the filter bounds and fallback are valid across the full input domain. [CUDA compiler flags][cuda-flags]
+
+A library-owned second kernel can isolate the strict expansion in the unfused batch. Its first-stage filter must still be sound in the module where it executes. For an embedded scalar or cooperative call, prototype a filter whose bound covers both contraction modes and a fallback that is correct under both (for example, exact dyadic integer arithmetic from the original input bits). Validate accepted filter signs and forced fallback results against the oracle on CPU and CUDA under each mode before advertising this contract. Finite FP32 sites promoted **before** subtraction and arbitrary finite FP64 sites require separate range arguments. [Binary64 proofs][cpp-ledger]
 
 ### Caller interfaces and scheduling
 
-The proposed names describe what the caller requests. An experimental `*_expansion` entry point could force that backend for comparison with integer arithmetic. The public result representation, supported input domains and compilation policy remain open.
+The proposed names describe what the caller requests. An experimental `*_expansion` entry point could force that backend for comparison with integer arithmetic. The public result representation, supported input domains and implementation of the default-mode arithmetic remain open.
 
 | Execution | What the caller does | Where to compare it |
 | --- | --- | --- |
@@ -244,6 +255,7 @@ All 483 returned signs matched an independent Python rational determinant using 
 [flips]: ../warp/_src/geometry/delaunay.py
 [intersect]: ../warp/_src/geometry/intersect.py
 [options]: ../warp/_src/context.py
+[cuda-flags]: ../warp/native/warp.cu
 [tiles]: ../docs/user_guide/programming_model/tiles.rst
 [flip-tests]: ../warp/tests/geometry/test_delaunay.py
 [elastic]: ../warp/examples/fem/example_elastic_shape_optimization.py
