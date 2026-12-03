@@ -714,10 +714,24 @@ class TestFunc(unittest.TestCase):
 
             return evaluate
 
+        def make_alias_kernel(op):
+            @wp.kernel(enable_backward=False, module="unique")
+            def evaluate(out: wp.array[float]):
+                target = scaled_piecewise
+                handle = wp.value_and_grad(target)
+                alias = handle
+                value, dx, _ = alias(op, 2.0, 3.0)
+                out[0] = value
+                out[1] = dx
+
+            return evaluate
+
         out = wp.empty(2, dtype=float, device="cpu")
-        for op, expected in ((square, [12.0, 12.0]), (cube, [24.0, 36.0])):
-            wp.launch(make_kernel(op), dim=1, inputs=[out], device="cpu")
-            np.testing.assert_array_equal(out.numpy(), expected)
+        for make in (make_kernel, make_alias_kernel):
+            for op, expected in ((square, [12.0, 12.0]), (cube, [24.0, 36.0])):
+                with self.subTest(kernel=make.__name__, op=op.key):
+                    wp.launch(make(op), dim=1, inputs=[out], device="cpu")
+                    np.testing.assert_array_equal(out.numpy(), expected)
 
     def test_value_and_grad_invalid_target(self):
         """Reject non-Warp targets, Python-scope calls, and functions with several return values."""

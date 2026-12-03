@@ -669,6 +669,26 @@ def test_tile_grad_call_reserves_shared_memory(test, device):
     assert_np_equal(out.numpy(), np.array([DIM * DIM], dtype=np.float32))
     test.assertGreaterEqual(hooks.forward_smem_bytes, DIM * DIM * 4)
 
+    # wp.value_and_grad() takes the value of sum_squares() from the replay inside its adjoint,
+    # and calls scaled() before its custom gradient.
+    @wp.kernel(module="unique", enable_backward=False)
+    def value_and_grad(x: wp.array[float], out: wp.array[float]):
+        value, dx = wp.value_and_grad(sum_squares)(x[0])
+        out[0] = value + dx
+
+    @wp.kernel(module="unique", enable_backward=False)
+    def custom_value_and_grad(x: wp.array[float], out: wp.array[float]):
+        value, dx = wp.value_and_grad(scaled)(x[0])
+        out[0] = value + dx
+
+    hooks = launch(value_and_grad)
+    assert_np_equal(out.numpy(), np.array([0.25 * DIM * DIM + DIM * DIM], dtype=np.float32))
+    test.assertEqual(hooks.forward_smem_bytes, adjoint_bytes)
+
+    hooks = launch(custom_value_and_grad)
+    assert_np_equal(out.numpy(), np.array([0.5 * DIM * DIM + DIM * DIM], dtype=np.float32))
+    test.assertGreaterEqual(hooks.forward_smem_bytes, DIM * DIM * 4)
+
 
 def test_tile_stack_adjoint_reserves_stack_once(test, device):
     """Run the adjoint of a function that owns a tile stack with the stack reserved once."""
