@@ -3,7 +3,7 @@
 
 # Exact geometric predicates in Warp
 
-**Status**: Proposed. Caller survey and first CUDA experiment.
+**Status**: Proposed. Caller survey, cooperative CUDA probe and expansion workspace design.
 
 **Related issues**: [GH-2150, intersection predicates and constructions](https://github.com/NVIDIA/warp/issues/2150) and [GH-2497, function-local floating-point options][func-fp-issue]
 
@@ -81,6 +81,8 @@ Take the oriented face `(0, ex, ey)` and two query points at `(0, 0, -1)` and `(
 
 For `*_with_estimate`, the filter can return its FP64 determinant once it certifies the sign. On an uncertain result, derive the estimate from the expansion or scaled integer that resolved the sign. This matters for the near-coplanar example above, where the raw determinant rounded to zero. For finite FP32 inputs to these orientation predicates, a nonzero determinant lies within the normal FP64 magnitude range. The proposed estimate therefore has the exact sign and is zero exactly on a tie. Its magnitude is approximate. Correct rounding, an exact ordering of nearly equal scores and an exact comparison with a nonzero threshold would each require stronger guarantees. For future FP64 inputs, the determinant can exceed the FP64 range or fall below its smallest subnormal even when its sign is well defined.
 
+Restore determinant units if the fallback rescales coordinates. For example, scaling all coordinates by `2^k` multiplies an `orient3d` determinant by `2^(3k)`. Track the exponent through the fallback and undo it when forming the estimate. For a weighted sphere, the corresponding weight scale is `2^(2k)` and the determinant scale is `2^(5k)`. A sign-only path can discard the scale.
+
 ```python
 # Warpower uses det(b-a, c-a, d-a), the opposite orientation convention.
 result = geo.orient3d_with_estimate(a, b, c, d)
@@ -134,6 +136,8 @@ wp.launch(resolve_tets, dim=n, inputs=[tets, signs, status, pending, count], dev
 ```
 
 The second launch uses the capacity `n` so the count stays on device. Only the first `count[0]` lanes run exact arithmetic. Downstream kernels read `signs[i]` only for certified rows. Invalid rows retain their status.
+
+For a large batch, compare the per-item atomic above with reserving a single contiguous queue range per block. A scan of the retry flags gives each pending lane its offset within that range. For traversal callers, the queue entry can instead identify a whole query. If a predicate is uncertain, stop before publishing a hit or changing topology, then replay that query from its original inputs. This preserves decisions that depend on earlier predicate results.
 
 ### Cooperative call inside a tiled kernel
 
@@ -192,6 +196,8 @@ For example, if lanes 3 and 19 need more precision, the first reduction chooses 
 
 The [CUDA probe](../tools/experiments/predicate_workspace.py) implements the same ownership and result delivery with a different selection order. It scans the pending flags once, then visits the compacted owner IDs in increasing lane order. A CUDA run substituting the election loop above for that scan and queue also matched the rational oracle on all 483 evaluations. The relative cost of those two scheduling choices remains to be measured.
 
+Keep the slow helper's contract narrower than the public collective's. The helper solves **one common case per group** and makes its sign available to every participant. The outer function filters **one case per active lane** and delivers each answer to its owner. A batch kernel can reload the original points and scatter to an output index. The embedded function must also work with points computed in registers and return a lane-local value. Test it with two pending owners whose signs are opposite, including a group with inactive tail lanes.
+
 ## Design
 
 ### Arithmetic worth prototyping
@@ -203,11 +209,17 @@ The [CUDA probe](../tools/experiments/predicate_workspace.py) implements the sam
 | Shewchuk Revisited, C++ main | All four unweighted predicates have an all-finite-binary64 sign contract under their documented floating-point environment. A guarded first filter protects against exponent overflow and underflow. A width-tiered exact dyadic integer stage and adaptive expansions handle the rest. Integer evaluation is tried after stage A for the three larger predicates and after the cheaper B/C stages for `orient2d`. [Routing and proofs][cpp-ledger] | Transfer the domain guards, tier selection and oracle cases. The sign of a C++ numeric return is exact but integer stages can return just ±1 or 0. Porting a single error coefficient or reusing the FP32 limb count would lose the binary64 guarantee. The experimental retirement branch is a separate comparison for sending all three larger predicates' post-filter cases to integers. [Alternative routing][retire] |
 | Shewchuk Revisited, binary32-filter experiment | Variant D subtracts in binary64 and narrows differences. Variant C narrows coordinates once around an origin. Each accounts for conversion error against the original binary64 inputs. Both retain original data for retry. On one M4 uniform Delaunay stream, variant D helped insphere end to end, while orient2d was slightly slower. It referred 96.4% of one near-cospherical insphere stream onward. [Experiment, derivations and data][cpp-float] | Test D on ffHull's FP64 input and C on reused point sets. Compare against FP64-only with the actual fallback included. The bounds are experimental and cover the four unweighted expressions. Warp FP32 sites already have a directly relevant bounded filter in Warpower. |
 
+For unweighted `insphere`, compare three routes on the same inputs. Start with a guarded FP32 determinant and a bound based on the sum of absolute terms. On uncertainty, try either propagating an error radius through each operation or proceeding directly to the FP64 continuation. Use the FP64-only path as the baseline. Every accepted interval must enclose the exact determinant of the original inputs. An FP32 filter can start with zero input radius for original FP32 coordinates. Narrowed FP64 coordinates need a conversion allowance. Both need to account for subtraction and subsequent arithmetic. Record how often the second filter avoids expansion and what it costs on the common path. The weighted polynomial needs its own bounds. In particular, a query coinciding with a defining site can still have a nonzero power determinant when their weights differ.
+
+For a finite-FP32 prototype, every coordinate widens exactly to binary64, lies on the `2^-149` grid, and has magnitude below `2^128`. Use these facts to bound every expansion operation and its workspace for each predicate. A future binary64 overload has to handle widely separated exponents in a single case. If no common scale fits the expansion's verified domain, a total sign API needs another exact backend, such as the dyadic integer path. A finite out-of-range case must reach that backend even when its FP32 projection has coincident points. [Binary64 routing][cpp-ledger]
+
 ### Floating-point compilation
 
 **Caller contract.** The proposed `@wp.func(fuse_fp=False, fast_math=False)` on `orient3d` takes precedence over the calling kernel for both options. For the same finite input coordinates, the scalar and cooperative predicates must return the same exact sign under all four combinations of the caller's flags. The kernel uses its own settings to compute arguments before the call and to continue its work after the call. The caller can use the ordinary predicate API without setting either flag.
 
 **Current probe.** Warp enables floating-point contraction by default. This lets the compiler evaluate `a*b + c` as a fused multiply-add, rounding the entire expression once. The expansion in the probe assumes specific intermediate roundings when it recovers the low part of a product. The probe sets `fast_math=False, fuse_fp=False` for its own calling kernel. Anyone embedding that prototype helper in a new kernel must apply those options to the kernel's compilation module. An imported `@wp.func` is compiled with its caller, even with `inline=False`. [Warp compilation options][options] · [Warpower arithmetic contract][wp-contract]
+
+An explicit FMA would also be useful inside a strict predicate. Given a separately rounded product `hi = a * b`, a correctly rounded `fma(a, b, -hi)` recovers its exact residual when that residual is representable and the product is finite. The probe uses split products today. A future Warp FMA primitive would let us compare the two transforms under the same range proof with automatic contraction disabled.
 
 | Where the options are set | Which arithmetic they affect |
 | --- | --- |
@@ -252,7 +264,9 @@ The proposed names describe what the caller requests. An experimental `*_expansi
 | Unfused batch | Filter all N, write final signs for certified items, compact indices of the remaining M, solve those from the original inputs and scatter by original index. A capacity-N index buffer bounds storage. For graph replay, reset the counter on device and use a guarded or device-sized second launch. | Warpower already has a split seed checker. One version flagged lanes and rescanned, slowing two complete solves by about 1.3%. Caching the first unresolved point per lane, with a complete rescan on overflow, cut a 16k fixed-schedule solve by 16%. Measure traversal, packing and launches as part of the operation. [Mask and rescan][split] · [cached retry][cache] |
 | Fused block-cooperative | All lanes reach each call in the same order. One lane supplies one query or marks itself inactive. Elect or compact pending lane IDs within the block. All lanes service one owner at a time using a reusable expansion workspace. Each owner saves its answer before caller control flow resumes. | An opt-in collective with explicit group scope. Warp tile operations synchronize the block. A 32-thread block can model one hardware warp. A divergent early return, a short-circuited second predicate call or a partially participating larger block requires caller restructuring. Pad tail groups with inactive lanes. Benchmark ordinary scalar code on CPU, whose default effective tile width is one. [Warp tile semantics][tiles] |
 
-Nick Leaf's shared-workspace idea can be tested independently of parallel arithmetic. Compare private per-lane scratch, one block-owned scratch with serial evaluation, and the same block-owned scratch with distributed products or limbs. If the expansion exceeds the on-chip budget, a preallocated global slice per work group is another candidate. Size it for concurrent owners, specify lifetime across streams and graph replays, and handle exhaustion explicitly. A global queue with another kernel is suitable for independent queries. A synchronous in-kernel result needs a group that can complete its own work without waiting for unscheduled blocks.
+Nick Leaf's shared-workspace idea raises two separate questions. The first is where the scratch fits. Measure bytes per predicate and per solver before selecting block shared memory. For a large sphere expansion, prototype a batch kernel with a fixed worker grid. Give each worker its own global scratch slice and let it process multiple queue entries in a grid-stride loop. Scratch then costs `workers * bytes_per_solver` even as the number of queries grows. Each worker must finish reading the result before reusing its slice. An embedded call in an arbitrary caller grid needs scratch with a known owner and lifetime across concurrent launches. It cannot assume the grid is bounded or wait for another block to release storage.
+
+The second question is which arithmetic to distribute. Compare private scalar scratch, group-owned scratch with a serial solver, and group-owned scratch with lanes assigned to independent minors, cofactors or products. Keep each short expansion merge ordered within a lane for this baseline. Measure a distributed merge separately on the expansion lengths that actually reach it. Benchmark `orient2d` with a scalar baseline. For `incircle` and `insphere`, vary the lanes per case independently in the compacted batch and the embedded collective. Smaller groups can serve multiple pending owners in one round when the backend provides independent group barriers. Warp's block-wide tile operations require every lane in the block to reach each collective. [Warp tile semantics][tiles]
 
 ### First shared-workspace experiment
 
