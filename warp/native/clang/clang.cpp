@@ -711,7 +711,9 @@ WP_API int wp_compile_cpp(
     bool verbose,
     bool use_precompiled_headers,
     const char* pch_dir,
-    int block_dim
+    int block_dim,
+    int num_fp_scopes,
+    const int* fp_scopes
 )
 {
     initialize_llvm();
@@ -726,12 +728,48 @@ WP_API int wp_compile_cpp(
     const char** clang_flags = compiler_flags.clang_flags.data();
     const int effective_optimization_level = get_effective_optimization_level(debug, optimization_level);
 
+    // Compile each policy before linking IR. Internalize inline library definitions
+    // so LLVM cannot coalesce helpers compiled with different rounding policies.
+    auto llvm_context = std::make_unique<llvm::LLVMContext>();
+    std::unique_ptr<llvm::Module> module;
+    if (num_fp_scopes) {
+        for (int scope_index = -1; scope_index < num_fp_scopes; ++scope_index) {
+            const bool scope_fuse_fp = scope_index < 0 ? fuse_fp : (fp_scopes[scope_index] & 1) != 0;
+            std::string scoped_source;
+            if (scope_index >= 0)
+                scoped_source = "#define WP_FP_SCOPE " + std::to_string(fp_scopes[scope_index]) + "\n";
+            scoped_source += cpp_src;
+            std::vector<const char*> scope_flags;
+            for (const char** flag = clang_flags; *flag; ++flag)
+                scope_flags.push_back(*flag);
+            if (!scope_fuse_fp)
+                scope_flags.push_back("-ffp-contract=off");
+            scope_flags.push_back(nullptr);
+            auto scope_module = source_to_llvm(
+                false, input_file, scoped_source.c_str(), include_dir, 0, nullptr, debug, verify_fp, *llvm_context,
+                tiles_in_stack_memory, scope_flags.data(), effective_optimization_level, nullptr
+            );
+            if (!scope_module)
+                return -1;
+            for (auto& function : *scope_module) {
+                if (!function.isDeclaration() && function.isDiscardableIfUnused()) {
+                    function.setLinkage(llvm::GlobalValue::InternalLinkage);
+                    function.setComdat(nullptr);
+                }
+            }
+            if (!module)
+                module = std::move(scope_module);
+            else if (llvm::Linker::linkModules(*module, std::move(scope_module)))
+                return -1;
+        }
+    }
+
     // Determine PCH path if requested.
     // Each block_dim value gets its own PCH file because tile.h templates
     // are instantiated with WP_TILE_BLOCK_DIM baked into the PCH.
     std::string pch_path_str;
     const char* pch_path = nullptr;
-    if (use_precompiled_headers && pch_dir) {
+    if (!num_fp_scopes && use_precompiled_headers && pch_dir) {
         // Keep fixed, bounded PCH inputs readable in the filename. Hash the
         // compiler flag sequence because it is ordered, variable-length, and may
         // contain characters unsuitable for filenames. Any new input that can
@@ -768,11 +806,11 @@ WP_API int wp_compile_cpp(
 
     // Use a unique_ptr so we can replace the context on fallback retry.
     // The LLVMContext must outlive the module through codegen.
-    auto llvm_context = std::make_unique<llvm::LLVMContext>();
-    std::unique_ptr<llvm::Module> module = source_to_llvm(
-        false, input_file, cpp_src, include_dir, 0, nullptr, debug, verify_fp, *llvm_context, tiles_in_stack_memory,
-        clang_flags, effective_optimization_level, pch_path
-    );
+    if (!num_fp_scopes)
+        module = source_to_llvm(
+            false, input_file, cpp_src, include_dir, 0, nullptr, debug, verify_fp, *llvm_context, tiles_in_stack_memory,
+            clang_flags, effective_optimization_level, pch_path
+        );
 
     // Fallback: if compilation failed with PCH, retry without it
     if (!module && pch_path) {
@@ -820,7 +858,7 @@ WP_API int wp_compile_cpp(
         features = cpu.features.c_str();
     }
     llvm::TargetOptions target_options;
-    if (fuse_fp)
+    if (fuse_fp || num_fp_scopes)
         target_options.AllowFPOpFusion = llvm::FPOpFusion::Standard;
     else
         target_options.AllowFPOpFusion = llvm::FPOpFusion::Strict;

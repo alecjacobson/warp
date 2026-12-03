@@ -2432,6 +2432,9 @@ class Adjoint:
         else:
             adj.builder_options = default_builder_options
 
+        if hasattr(adj, "fp_options"):
+            adj.builder_options = adj.builder_options | adj.fp_options
+
         global options
         options = adj.builder_options
 
@@ -3138,6 +3141,7 @@ class Adjoint:
         )
 
         func_is_builtin = func.is_builtin()
+        adj.validate_fp_call(func)
 
         def return_value(output):
             if return_resolved:
@@ -3193,6 +3197,8 @@ class Adjoint:
 
         # if it is a user-function then build it recursively
         if not func_is_builtin:
+            if adj.builder is not None:
+                func = adj.builder.specialize_function(func, adj.builder_options)
             # record the call-graph edge for the post-build propagation passes
             adj.called_user_functions.setdefault(func, None)
             # If the function called is a user function,
@@ -3330,6 +3336,10 @@ class Adjoint:
                 reverse_arg_var = strip_reference(func_arg)
 
             if isinstance(func_arg_var, warp._src.context.Function):
+                adj.validate_fp_call(func_arg_var)
+                if not func_arg_var.is_builtin() and adj.builder is not None:
+                    func_arg_var = adj.builder.specialize_function(func_arg_var, adj.builder_options)
+                    reverse_arg_var = func_arg_var
                 callable_args += (func_arg_var,)
                 adj.validate_external_adjoint(func_arg_var)
                 if getattr(func_arg_var, "_external_builtin_contract", None) is not None and any(
@@ -3559,6 +3569,15 @@ class Adjoint:
                 "to differentiate its Warp arguments."
             )
 
+    def validate_fp_call(adj, func):
+        """Reject separately compiled callees that cannot inherit a floating-point policy."""
+        if hasattr(adj, "fp_options") and (
+            func.lto_dispatch_func is not None or getattr(func, "_external_builtin_contract", None) is not None
+        ):
+            raise WarpCodegenError(
+                f"Function-local floating-point options cannot override separately compiled builtin '{func.key}'"
+            )
+
     def add_grad_call(adj, func, args, kwargs):
         """Generate code for calling the gradient of a function via warp.grad().
 
@@ -3573,6 +3592,7 @@ class Adjoint:
             differentiation.
         """
         func, bound_args, _ = adj.resolve_call(func, args, kwargs)
+        adj.validate_fp_call(func)
 
         if not func.is_differentiable:
             raise WarpCodegenError(f"Cannot compute gradient of non-differentiable function '{func.key}'")
@@ -3593,6 +3613,8 @@ class Adjoint:
 
         # Ensure the function is built so its adjoint code exists.
         if not func.is_builtin():
+            if adj.builder is not None:
+                func = adj.builder.specialize_function(func, adj.builder_options)
             # Force adjoint code generation for the function.
             func.adj.force_adjoint_codegen = True
             if adj.builder is not None:
@@ -8652,6 +8674,8 @@ def codegen_func(
     forward_only=False,
     reverse_only=False,
     inline_hint=None,
+    external=False,
+    declarations_only=False,
 ):
     if options is None:
         options = {}
@@ -8772,6 +8796,19 @@ def codegen_func(
         reverse_template = cuda_reverse_function_template
     else:
         raise ValueError(f"Device {device} is not supported")
+
+    if external:
+        if template_params:
+            raise WarpCodegenError("Function-local floating-point options do not support tile parameters")
+        forward_template = forward_template.replace("static ", "")
+        reverse_template = reverse_template.replace("static ", "")
+    if declarations_only:
+        declarations = ""
+        if not adj.skip_forward_codegen and not reverse_only:
+            declarations += f"CUDA_CALLABLE {return_type} {c_func_name}({', '.join(forward_args)});\n"
+        if not adj.skip_reverse_codegen and not forward_only:
+            declarations += f"CUDA_CALLABLE void adj_{c_func_name}({', '.join(reverse_args)});\n"
+        return declarations
 
     # codegen body
     forward_body = codegen_func_forward(adj, func_type="function", device=device)

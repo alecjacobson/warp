@@ -8,7 +8,9 @@ import hashlib
 import json
 import ntpath
 import os
+import re
 import shutil
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -80,9 +82,53 @@ def build_cuda(
     llvm_cuda=False,
     use_precompiled_headers=True,
     extra_include_dirs=(),
+    _source=None,
+    _scope_inputs=(),
 ) -> None:
-    with open(cu_path, "rb") as src_file:
-        src = src_file.read()
+    if _source is None:
+        with open(cu_path, "rb") as src_file:
+            src = src_file.read()
+    else:
+        src = _source
+    scope_match = re.match(rb"// wp_function_fp_scopes: ([0-3,]+)\n", src)
+    if scope_match:
+        if llvm_cuda or str(output_path).endswith((".ptx", ".ltoir")):
+            raise ValueError("Function-local floating-point options require NVRTC compilation to CUBIN on CUDA")
+        src = src[scope_match.end() :]
+        scope_inputs = []
+        with tempfile.TemporaryDirectory(prefix="wp_fp_", dir=os.path.dirname(output_path)) as scope_dir:
+            for scope in map(int, scope_match[1].split(b",")):
+                scope_path = os.path.join(scope_dir, f"scope_{scope}.ptxobj")
+                build_cuda(
+                    cu_path,
+                    arch,
+                    scope_path,
+                    pch_dir=pch_dir,
+                    config=config,
+                    optimization_level=optimization_level,
+                    verify_fp=verify_fp,
+                    fast_math=bool(scope & 2),
+                    fuse_fp=bool(scope & 1),
+                    lineinfo=lineinfo,
+                    compile_time_trace=compile_time_trace,
+                    arch_suffix=arch_suffix,
+                    use_precompiled_headers=use_precompiled_headers,
+                    extra_include_dirs=extra_include_dirs,
+                    _source=f"#define WP_FP_SCOPE {scope}\n".encode() + src,
+                )
+                with open(scope_path, "rb") as scope_file:
+                    ptx = scope_file.read()
+                scope_trace = scope_path + "_compile-time-trace.json"
+                if compile_time_trace and os.path.isfile(scope_trace):
+                    shutil.move(scope_trace, f"{output_path}.fp{scope}_compile-time-trace.json")
+                # Keep library definitions private to their floating-point policy.
+                symbols = re.findall(rb"\.weak\s+\.func\s+(?:\([^)]*\)\s*)?([\w$]+)\s*\(", ptx)
+                for symbol in symbols:
+                    ptx = re.sub(
+                        rb"(?<![\w$])" + re.escape(symbol) + rb"(?![\w$])", symbol + f"_fp{scope}".encode(), ptx
+                    )
+                scope_inputs.append(ptx + b"\0")
+        _scope_inputs = (*_scope_inputs, *scope_inputs)
     cu_path_bytes = cu_path.encode("utf-8")
     program_name_bytes = os.path.basename(cu_path).encode("utf-8")
     inc_path = os.path.join(warp_home, "native").encode("utf-8")
@@ -103,12 +149,14 @@ def build_cuda(
         if fatbins is None:
             fatbins = []
 
-        link_data = list(ltoirs) + list(fatbins)
+        link_data = list(ltoirs) + list(fatbins) + list(_scope_inputs)
         num_link = len(link_data)
         arr_link = (ctypes.c_char_p * num_link)(*link_data)
         arr_link_sizes = (ctypes.c_size_t * num_link)(*[len(l) for l in link_data])
-        link_input_types = [nvJitLink_input_type["ltoir"]] * len(ltoirs) + [nvJitLink_input_type["fatbin"]] * len(
-            fatbins
+        link_input_types = (
+            [nvJitLink_input_type["ltoir"]] * len(ltoirs)
+            + [nvJitLink_input_type["fatbin"]] * len(fatbins)
+            + [nvJitLink_input_type["ptx"]] * len(_scope_inputs)
         )
         arr_link_input_types = (ctypes.c_int * num_link)(*link_input_types)
         # Per-thread directory shared across module compilations for PCH reuse,
@@ -169,6 +217,8 @@ def build_cpu(
 ):
     with open(cpp_path, "rb") as cpp:
         src = cpp.read()
+    scope_match = re.match(rb"// wp_function_fp_scopes: ([0-3,]+)\n", src)
+    fp_scopes = list(map(int, scope_match[1].split(b","))) if scope_match else []
     cpp_path = cpp_path.encode("utf-8")
     inc_path = os.path.join(warp_home, "native").encode("utf-8")
     obj_path = obj_path.encode("utf-8")
@@ -197,6 +247,8 @@ def build_cpu(
         use_precompiled_headers,
         pch_dir_bytes,
         block_dim,
+        len(fp_scopes),
+        (ctypes.c_int * len(fp_scopes))(*fp_scopes),
     )
     if err != 0:
         raise Exception(f"CPU kernel build failed with error code {err}")

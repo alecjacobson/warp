@@ -263,6 +263,7 @@ class Function:
         scope_locals: dict[str, Any] | None = None,
         inline_hint: Literal["noinline", "forceinline"] | None = None,
         adjoint_uses_template_args: bool = False,
+        compile_options: dict[str, bool] | None = None,
     ):
         if code_transformers is None:
             code_transformers = []
@@ -292,6 +293,7 @@ class Function:
         self.custom_grad_func: Function | None = None
         self.require_original_output_arg = require_original_output_arg
         self.inline_hint = inline_hint
+        self.compile_options = compile_options or {}
         self.generic_parent = None  # generic function that was used to instantiate this overload
 
         if initializer_list_func is None:
@@ -1519,6 +1521,8 @@ def func(
     name: str | None = None,
     module: Module | Literal["unique"] | str | None = None,
     inline: bool | None = None,
+    fuse_fp: bool | None = None,
+    fast_math: bool | None = None,
 ) -> Callable[[Callable[_FuncParams, _FuncReturn]], Callable[_FuncParams, _FuncReturn]]:
     """Register a Warp function (decorator with arguments: ``@wp.func(...)``)."""
     ...
@@ -1530,8 +1534,10 @@ def func(
     name: str | None = None,
     module: Module | Literal["unique"] | str | None = None,
     inline: bool | None = None,
+    fuse_fp: bool | None = None,
+    fast_math: bool | None = None,
 ):
-    """Decorator to define a Warp function callable from kernels and other Warp functions.
+    """Define a Warp function callable from kernels and other Warp functions.
 
     Args:
         f: The Python callable to register as a Warp function.
@@ -1545,9 +1551,30 @@ def func(
             inlining (CUDA ``__forceinline__``), overriding the compiler's own
             heuristic. ``False`` keeps the function out of line (CUDA
             ``__noinline__``).
+        fuse_fp: Whether to allow floating-point contraction in this function.
+            ``None`` inherits the caller's effective setting.
+        fast_math: Whether to use fast CUDA math in this function, including
+            flushing FP32 subnormal values to zero. ``None`` inherits the
+            caller's effective setting. CPU compilation ignores this option.
 
     The inline hint covers the generated adjoint as well as the forward function, and is
     lowered per backend so the decorated function stays valid for CPU and CUDA.
+
+    Floating-point options apply independently to the function, its generated
+    adjoint, and nested functions that do not override them. Argument expressions
+    use the caller's settings. CUDA policy boundaries require CUBIN output, which
+    is selected automatically unless an output format was explicitly requested.
+    Requiring ``inline=True`` across a policy boundary raises a compilation error.
+    See :ref:`function-compile-options` for supported combinations.
+
+    Example:
+        Preserve intermediate roundings inside a helper:
+
+        .. code-block:: python
+
+            @wp.func(fuse_fp=False, fast_math=False)
+            def rounded_product_error(a: wp.float64, b: wp.float64):
+                return a * b - wp.float64(1.0)
 
     See also:
         :func:`warp.kernel` for defining kernels that can be launched on devices.
@@ -1555,6 +1582,13 @@ def func(
 
     if inline is not None and not isinstance(inline, bool):
         raise TypeError(f"inline must be a bool or None, got {type(inline).__name__}: {inline!r}")
+
+    compile_options = {}
+    for option, value in (("fuse_fp", fuse_fp), ("fast_math", fast_math)):
+        if value is not None:
+            if not isinstance(value, bool):
+                raise TypeError(f"{option} must be a bool or None, got {type(value).__name__}: {value!r}")
+            compile_options[option] = value
 
     inline_hint = None if inline is None else ("forceinline" if inline else "noinline")
 
@@ -1593,6 +1627,7 @@ def func(
             scope_locals=scope_locals,
             doc=doc.strip(),
             inline_hint=inline_hint,
+            compile_options=compile_options,
         )  # value_type not known yet, will be inferred during Adjoint.build()
 
         # use the top of the list of overloads for this key
@@ -3190,6 +3225,7 @@ class ModuleHasher:
 
         # cache function hashes to avoid hashing multiple times
         self.function_hashes = {}  # (function: hash)
+        self.has_function_compile_options = False
 
         # avoid recursive spiral of doom (e.g., function calling an overload of itself)
         self.functions_in_progress = set()
@@ -3334,6 +3370,11 @@ class ModuleHasher:
             # the inline hint changes the generated C++/CUDA, so it belongs in the cache key
             if ovl.inline_hint:
                 ch.update(bytes(ovl.inline_hint, "utf-8"))
+            for option, value in sorted(ovl.compile_options.items()):
+                ch.update(f"{option}:{value}".encode())
+            if ovl.compile_options:
+                self.has_function_compile_options = True
+                ch.update(b"function-fp-scopes-v2")
 
         h = ch.digest()
 
@@ -3496,6 +3537,8 @@ class ModuleBuilder:
 
         if hasher is None:
             hasher = ModuleHasher(module._get_live_kernels(), options)
+        if target == "cuda" and options.get("llvm_cuda") and hasher.has_function_compile_options:
+            raise ValueError("Function-local floating-point options are not supported by llvm_cuda")
 
         # A different block-size variant may have changed the shared
         # Kernel.hash since this hasher was cached. Emit this variant's symbols.
@@ -3520,6 +3563,7 @@ class ModuleBuilder:
     def _build(self):
         """Build the kernels and every function they reach, starting from an empty builder state."""
         self.functions: dict[Function, None] = {}  # functions built so far, callees before callers (ordered set)
+        self.fp_specializations = {}
         self.wp_grad_targets: set[Function] = set()  # Functions requested by wp.grad() in this build.
         self.structs: dict[warp._src.codegen.Struct, None] = {}  # structs to emit, in dependency order (ordered set)
         self.native_types: dict[type, None] = {}  # native types whose layout the generated code checks (ordered set)
@@ -3683,6 +3727,45 @@ class ModuleBuilder:
             for callback in (func.custom_grad_func, func.custom_replay_func):
                 if callback is not None:
                     self.deferred_functions.append(callback)
+
+    def specialize_function(self, func, caller_options):
+        """Resolve a function's floating-point policy at its call site."""
+        if caller_options is self.options and not func.compile_options:
+            return func
+        effective = {name: caller_options[name] for name in ("fuse_fp", "fast_math")}
+        effective.update(func.compile_options)
+        if func.inline_hint == "forceinline" and any(effective[name] != caller_options[name] for name in effective):
+            raise WarpCodegenError(
+                f"Function '{func.key}' cannot require inlining across floating-point compilation policies"
+            )
+        if all(effective[name] == self.options[name] for name in effective):
+            return func
+        if func.native_snippet is not None:
+            raise WarpCodegenError("Function-local floating-point options do not support native snippets")
+        key = (func, effective["fuse_fp"], effective["fast_math"])
+        if key not in self.fp_specializations:
+            specialized = shallowcopy(func)
+            specialized.native_func = f"{func.native_func}_fp{int(effective['fuse_fp'])}{int(effective['fast_math'])}"
+            specialized.value_func = None
+            specialized.adj = warp._src.codegen.Adjoint(
+                func.func,
+                overload_annotations=func.adj.arg_types,
+                is_user_function=func.adj.is_user_function,
+                skip_forward_codegen=func.adj.skip_forward_codegen,
+                skip_reverse_codegen=func.adj.skip_reverse_codegen,
+                custom_reverse_mode=func.adj.custom_reverse_mode,
+                custom_reverse_num_input_args=func.adj.custom_reverse_num_input_args,
+                transformers=func.adj.transformers,
+                source=func.adj.source,
+            )
+            specialized.adj.callable_arg_values = getattr(func.adj, "callable_arg_values", None)
+            specialized.adj.fp_options = effective
+            self.fp_specializations[key] = specialized
+            if func.custom_grad_func is not None:
+                specialized.custom_grad_func = self.specialize_function(func.custom_grad_func, effective)
+            if func.custom_replay_func is not None:
+                specialized.custom_replay_func = self.specialize_function(func.custom_replay_func, effective)
+        return self.fp_specializations[key]
 
     def lto_enable_backward(self, adj: warp._src.codegen.Adjoint) -> bool:
         """Return whether LTO-backed builtins called from ``adj`` need their adjoint LTOs.
@@ -3862,7 +3945,14 @@ class ModuleBuilder:
         """
         source = ""
         for func in functions:
+            scoped = bool(self.fp_specializations)
+            if scoped and func.native_snippet is not None:
+                raise WarpCodegenError("Function-local floating-point options do not support native snippets")
             if func.native_snippet is None:
+                if scoped:
+                    policy = getattr(func.adj, "fp_options", self.options)
+                    scope = int(policy["fuse_fp"]) + 2 * int(policy["fast_math"])
+                    source += f"#if WP_FP_SCOPE == {scope}\n"
                 source += warp._src.codegen.codegen_func(
                     func.adj,
                     c_func_name=func.native_func,
@@ -3871,7 +3961,21 @@ class ModuleBuilder:
                     forward_only=forward_only,
                     reverse_only=reverse_only,
                     inline_hint=func.inline_hint,
+                    external=scoped,
                 )
+                if scoped:
+                    source += "#else\n"
+                    source += warp._src.codegen.codegen_func(
+                        func.adj,
+                        c_func_name=func.native_func,
+                        device=device,
+                        options=self.options,
+                        forward_only=forward_only,
+                        reverse_only=reverse_only,
+                        external=True,
+                        declarations_only=True,
+                    )
+                    source += "#endif\n"
             else:
                 source += warp._src.codegen.codegen_snippet(
                     func.adj,
@@ -4014,9 +4118,14 @@ class ModuleBuilder:
         # These must come after pass 2 because they call adjoint functions
         source += self._codegen_functions(grad_functions, device, forward_only=True)
 
+        if self.fp_specializations:
+            root_scope = int(self.options["fuse_fp"]) + 2 * int(self.options["fast_math"])
+            source += f"#if WP_FP_SCOPE == {root_scope}\n"
         for kernel in self.kernels:
             source += warp._src.codegen.codegen_kernel(kernel, device=device, options=self.options)
             source += warp._src.codegen.codegen_module(kernel, device=device, options=self.options)
+        if self.fp_specializations:
+            source += "#endif\n"
 
         # Detect whether this module uses bfloat16; if not, define WP_NO_BFLOAT16
         # to skip compiling bfloat16 overloads in builtin.h (significant LLVM speedup).
@@ -4038,6 +4147,14 @@ class ModuleBuilder:
             module_header = warp._src.codegen.cuda_module_header.format(block_dim=self.options["block_dim"])
 
         source = type_defines + module_header + extra_preamble + warp._src.codegen.codegen_cast_macros + source
+
+        if self.fp_specializations:
+            scopes = sorted({int(fuse_fp) + 2 * int(fast_math) for _, fuse_fp, fast_math in self.fp_specializations})
+            source = (
+                f"// wp_function_fp_scopes: {','.join(map(str, scopes))}\n"
+                f"#ifndef WP_FP_SCOPE\n#define WP_FP_SCOPE {root_scope}\n#endif\n"
+                f"#define {_APIC_LINK_INPUTS_MARKER} 1\n" + source
+            )
 
         return source
 
@@ -4799,6 +4916,11 @@ class Module:
         return snapshot
 
     def _use_ptx(self, device) -> bool:
+        if self.options.get("cuda_output") is None and warp.config.cuda_output is None:
+            if any(hasher.has_function_compile_options for hasher in self.hashers.values()):
+                if not device.is_cubin_supported:
+                    raise ValueError("Function-local floating-point options require CUBIN support for the CUDA device")
+                return False
         return device.get_cuda_output_format(self.options.get("cuda_output")) == "ptx"
 
     def get_module_identifier(self, block_dim: int | None = None) -> str:
@@ -4819,7 +4941,10 @@ class Module:
         if device is None:
             device = runtime.get_device()
 
-        return device.get_cuda_compile_arch()
+        output_arch = device.get_cuda_compile_arch()
+        if device.is_cuda and not self._use_ptx(device):
+            return device.arch
+        return output_arch
 
     def _get_compile_output_name(
         self,
@@ -6958,6 +7083,8 @@ class Runtime:
                 ctypes.c_bool,  # use_precompiled_headers
                 ctypes.c_char_p,  # pch_dir
                 ctypes.c_int,  # block_dim
+                ctypes.c_int,  # num_fp_scopes
+                ctypes.POINTER(ctypes.c_int),  # fp_scopes
             ]
             self.llvm.wp_compile_cpp.restype = ctypes.c_int
 

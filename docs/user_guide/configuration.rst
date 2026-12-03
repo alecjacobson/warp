@@ -411,3 +411,48 @@ function-call overhead. The best choice depends on the workload, so measure both
 
 The hint covers the generated adjoint as well as the forward function, and is lowered per
 backend, so the same function remains valid for CPU and CUDA.
+
+.. _function-compile-options:
+
+Function Floating-Point Options
+-------------------------------
+
+Use :func:`@wp.func <warp.func>` with ``fuse_fp`` or ``fast_math`` to override
+floating-point compilation settings within a device function:
+
+.. code-block:: python
+
+    @wp.func(fuse_fp=False, fast_math=False)
+    def rounded_product_error(a: wp.float64, b: wp.float64):
+        return a * b - wp.float64(1.0)
+
+
+    @wp.kernel(module="unique", module_options={"fuse_fp": True, "fast_math": True})
+    def compare_kernel(values: wp.array[wp.float64], output: wp.array[wp.float64]):
+        a, b = values[0], values[1]
+        output[0] = rounded_product_error(a, b)
+        output[1] = a * b - wp.float64(1.0)
+
+With runtime inputs ``a = 1 + 2**-27`` and ``b = 1 - 2**-27``, the helper returns
+zero because multiplication rounds before subtraction. The surrounding kernel
+can still contract its own expression where the backend supports contraction.
+
+Each option is resolved independently. ``True`` and ``False`` override the
+caller; ``None`` and omitted options inherit the effective setting at the call
+site. The inherited setting also applies to nested helpers and to generated
+adjoints, custom gradients, and replay functions. A shared helper called with
+different settings receives separate compiled specializations. Argument
+expressions are evaluated with the caller's settings before entering the helper.
+As with module options, ``fast_math`` only affects CUDA compilation.
+
+Functions with different policies may incur an out-of-line call and additional
+compilation work. ``inline=True`` is supported within a policy, but requiring it
+across a policy boundary raises a compilation error. Let Warp choose inlining
+when a function overrides either option.
+
+CUDA compilation uses NVRTC and device linking and requires CUBIN support for
+the target GPU. Warp selects CUBIN automatically for modules that use these
+options. Explicit PTX or raw LTO-IR export and ``llvm_cuda=True`` cannot preserve
+policy boundaries and raise an error. Mixed policies currently reject tile
+parameters and native snippets; separately compiled builtins cannot be called
+from an overridden scope. These restrictions are diagnosed during compilation.

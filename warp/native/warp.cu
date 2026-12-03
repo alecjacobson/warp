@@ -4939,7 +4939,8 @@ static nvJitLinkResult link_ltoirs(
     char** ltoirs,
     size_t* ltoir_sizes,
     int* ltoir_input_types,
-    bool quiet_nvvm_error
+    bool quiet_nvvm_error,
+    nvJitLinkInputType primary_input_type = NVJITLINK_INPUT_LTOIR
 )
 {
     nvJitLinkHandle handle = nullptr;
@@ -4947,7 +4948,7 @@ static nvJitLinkResult link_ltoirs(
     if (!check_nvjitlink(handle, result))
         return result;
 
-    result = nvJitLinkAddData(handle, NVJITLINK_INPUT_LTOIR, output.data(), output.size(), "nvrtc_output");
+    result = nvJitLinkAddData(handle, primary_input_type, output.data(), output.size(), "nvrtc_output");
     check_nvjitlink(handle, result);
 
     for (size_t ltoidx = 0; ltoidx < num_ltoirs && result == NVJITLINK_SUCCESS; ltoidx++) {
@@ -5126,6 +5127,18 @@ size_t wp_cuda_compile_program(
     const char* output_ext = strrchr(output_path, '.');
     bool use_ptx = output_ext && strcmp(output_ext + 1, "ptx") == 0;
     bool use_ltoir = output_ext && strcmp(output_ext + 1, "ltoir") == 0;
+    const bool use_ptx_object = output_ext && strcmp(output_ext + 1, "ptxobj") == 0;
+    use_ptx = use_ptx || use_ptx_object;
+    bool has_ptx_inputs = false;
+    bool has_lto_inputs = false;
+    for (size_t i = 0; i < num_ltoirs && ltoir_input_types; ++i) {
+        has_ptx_inputs |= ltoir_input_types[i] == 2;  // NVJITLINK_INPUT_PTX
+        has_lto_inputs |= ltoir_input_types[i] == 3;  // NVJITLINK_INPUT_LTOIR
+    }
+    if (has_ptx_inputs && use_ptx) {
+        fprintf(stderr, "Warp error: linking floating-point policy PTX objects requires CUBIN output\n");
+        return size_t(-1);
+    }
 
     if (use_ltoir && num_ltoirs > 0) {
         fprintf(stderr, "Warp error: raw LTOIR output cannot be combined with external link inputs\n");
@@ -5163,13 +5176,12 @@ size_t wp_cuda_compile_program(
     // arch_suffix is "" (no suffix), "a" (arch-specific), or "f" (family-specific)
     const char* suffix = (arch_suffix != nullptr) ? arch_suffix : "";
 
-    if (use_ptx) {
+    if (use_ptx || has_ptx_inputs) {
         snprintf(arch_opt, max_arch, "--gpu-architecture=compute_%d%s", arch, suffix);
-        snprintf(arch_opt_lto, max_arch, "-arch=compute_%d%s", arch, suffix);
     } else {
         snprintf(arch_opt, max_arch, "--gpu-architecture=sm_%d%s", arch, suffix);
-        snprintf(arch_opt_lto, max_arch, "-arch=sm_%d%s", arch, suffix);
     }
+    snprintf(arch_opt_lto, max_arch, use_ptx ? "-arch=compute_%d%s" : "-arch=sm_%d%s", arch, suffix);
 
     std::vector<const char*> opts;
     opts.push_back(arch_opt);
@@ -5198,7 +5210,7 @@ size_t wp_cuda_compile_program(
     }
 
     append_common_nvrtc_compile_options(
-        opts, use_ptx, arch, debug, optimization_level, verify_fp, fast_math, fuse_fp, lineinfo
+        opts, use_ptx || has_ptx_inputs, arch, debug, optimization_level, verify_fp, fast_math, fuse_fp, lineinfo
     );
 
     for (int i = 0; i < num_cuda_include_dirs; i++) {
@@ -5206,8 +5218,10 @@ size_t wp_cuda_compile_program(
         opts.push_back(stored_options.back().c_str());
     }
 
-    if (num_ltoirs > 0 || use_ltoir) {
+    if ((num_ltoirs > 0 && !has_ptx_inputs) || use_ltoir) {
         opts.push_back("-dlto");
+        opts.push_back("--relocatable-device-code=true");
+    } else if (use_ptx_object || has_ptx_inputs) {
         opts.push_back("--relocatable-device-code=true");
     }
 
@@ -5268,7 +5282,11 @@ size_t wp_cuda_compile_program(
     nvrtcResult (*get_output_size)(nvrtcProgram, size_t*);
     nvrtcResult (*get_output_data)(nvrtcProgram, char*);
     const char* output_mode;
-    if (use_ltoir) {
+    if (has_ptx_inputs) {
+        get_output_size = nvrtcGetPTXSize;
+        get_output_data = nvrtcGetPTX;
+        output_mode = "wb";
+    } else if (use_ltoir) {
         // Raw LTOIR artifact (e.g. a link object for an external device linker
         // such as tileiras); plain NVRTC, no nvJitLink step.
         get_output_size = nvrtcGetLTOIRSize;
@@ -5310,7 +5328,9 @@ size_t wp_cuda_compile_program(
                     );
                     return size_t(-1);
                 }
-                std::vector<const char*> lopts = { "-dlto", arch_opt_lto };
+                std::vector<const char*> lopts = { arch_opt_lto };
+                if (!has_ptx_inputs || has_lto_inputs)
+                    lopts.push_back("-dlto");
                 if (use_ptx) {
                     lopts.push_back("-ptx");
                 }
@@ -5354,7 +5374,8 @@ size_t wp_cuda_compile_program(
                 const bool retry_without_optimization = nvrtc_device_debug(debug);
                 nvJitLinkResult link_result = link_ltoirs(
                     output, lopts, use_ptx, num_ltoirs, ltoirs, ltoir_sizes, ltoir_input_types,
-                    retry_without_optimization && !print_debug
+                    retry_without_optimization && !print_debug,
+                    has_ptx_inputs ? NVJITLINK_INPUT_PTX : NVJITLINK_INPUT_LTOIR
                 );
                 if (retry_without_optimization && link_result == NVJITLINK_ERROR_NVVM_COMPILE) {
                     fprintf(
@@ -5371,7 +5392,8 @@ size_t wp_cuda_compile_program(
                         }
                     }
                     link_result = link_ltoirs(
-                        output, lopts, use_ptx, num_ltoirs, ltoirs, ltoir_sizes, ltoir_input_types, false
+                        output, lopts, use_ptx, num_ltoirs, ltoirs, ltoir_sizes, ltoir_input_types, false,
+                        has_ptx_inputs ? NVJITLINK_INPUT_PTX : NVJITLINK_INPUT_LTOIR
                     );
                 }
                 if (link_result != NVJITLINK_SUCCESS) {

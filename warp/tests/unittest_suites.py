@@ -230,6 +230,7 @@ def default_suite(test_loader: unittest.TestLoader = unittest.defaultTestLoader)
     from warp.tests.test_fp16 import TestFp16
     from warp.tests.test_fsai import TestFSAI
     from warp.tests.test_func import TestFunc
+    from warp.tests.test_func_compile_options import TestFuncCompileOptions
     from warp.tests.test_func_inline import TestFuncInline
     from warp.tests.test_func_parameter_targets import TestFuncParameterTargets
     from warp.tests.test_function_dispatch import TestFunctionDispatch, TestFunctionDispatchDevices
@@ -428,6 +429,7 @@ def default_suite(test_loader: unittest.TestLoader = unittest.defaultTestLoader)
         TestFp16,
         TestFSAI,
         TestFunc,
+        TestFuncCompileOptions,
         TestFuncInline,
         TestFuncParameterTargets,
         TestFunctionDispatch,
