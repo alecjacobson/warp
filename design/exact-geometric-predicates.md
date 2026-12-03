@@ -45,7 +45,7 @@ These examples sketch device functions in `warp.geometry`. The first prototype w
 
 ### Scalar calls in a caller's kernel
 
-The flipper can use this decision for a CCW triangle `(c, a, b)` when the minimum-area threshold is zero. An exact tie leaves the edge in place. The proposed public calls should work with Warp's default compiler settings. The [floating-point compilation section](#floating-point-compilation) describes the stricter requirement of the current probe.
+The flipper can use this decision for a CCW triangle `(c, a, b)` when the minimum-area threshold is zero. An exact tie leaves the edge in place. The proposed public calls should work under any combination of the caller's `fuse_fp` and `fast_math` settings. The [floating-point compilation section](#floating-point-compilation) describes the stricter requirement of the current probe.
 
 ```python
 import warp as wp
@@ -205,7 +205,7 @@ The [CUDA probe](../tools/experiments/predicate_workspace.py) implements the sam
 
 ### Floating-point compilation
 
-**Caller contract.** The design target is that ordinary kernels can call an exact predicate, including the cooperative form, with Warp's default `fast_math=False, fuse_fp=True`. The caller should also be able to use `fuse_fp=False`. A public API that claims exactness needs a verified arithmetic path for both settings. Support for the separate, opt-in `fast_math=True` setting is an open question.
+**Caller contract.** The proposed `@wp.func(fuse_fp=False, fast_math=False)` on `orient3d` takes precedence over the calling kernel for both options. For the same finite input coordinates, the scalar and cooperative predicates must return the same exact sign under all four combinations of the caller's flags. The kernel uses its own settings to compute arguments before the call and to continue its work after the call. The caller can use the ordinary predicate API without setting either flag.
 
 **Current probe.** Warp enables floating-point contraction by default. This lets the compiler evaluate `a*b + c` as a fused multiply-add, rounding the entire expression once. The expansion in the probe assumes specific intermediate roundings when it recovers the low part of a product. The probe sets `fast_math=False, fuse_fp=False` for its own calling kernel. Anyone embedding that prototype helper in a new kernel must apply those options to the kernel's compilation module. An imported `@wp.func` is compiled with its caller, even with `inline=False`. [Warp compilation options][options] · [Warpower arithmetic contract][wp-contract]
 
@@ -238,11 +238,11 @@ The original suggestion, `@wp.func(module="unique", inline=False, fuse_fp=False,
 
 The proposed scope starts at the function's operands. Arithmetic used by the caller to produce those operands uses the caller's settings. Inside the function, an unannotated Warp helper such as `product_low` inherits the effective options at its call site. If the kernel also calls that helper directly, Warp may need two compiled versions. The effective options must participate in function specialization and cache identity. Code generation, backend optimization and linking must preserve the distinction through the final machine code. A backend that cannot enforce a requested setting should report that at compilation.
 
-For an acceptance test, call the decorated helper and evaluate the same expression directly in one default kernel with the runtime operands from the CUDA check. The helper must return zero, and the direct expression must agree with a control kernel on that backend (−2^-54 on the tested CUDA configuration). Repeat through a shared nested helper and a cache reload. Test subnormal inputs separately on CUDA with a fast-math caller to exercise the `fast_math=False` promise. Then compare filtered and fallback predicate signs with the rational oracle. These checks establish the compilation scope. Exactness still depends on the arithmetic and its input-domain proof.
+Test all four combinations of the two caller flags with identical input bits. In each kernel, call the decorated helper and evaluate the same expression directly using the runtime operands from the CUDA check. The helper must always return zero. The direct expression must match a control kernel compiled with that caller's options (−2^-54 for the default kernel on the tested CUDA configuration). Repeat through a shared nested helper and a cache reload. Test subnormal inputs separately on CUDA with a fast-math caller to exercise the `fast_math=False` promise. Then compare filtered and fallback predicate signs with the rational oracle. These checks establish the compilation scope. Exactness still depends on the arithmetic and its input-domain proof.
 
 ### Caller interfaces and scheduling
 
-The proposed names describe what the caller requests. An experimental `*_expansion` entry point could force that backend for comparison with integer arithmetic. The public result representation, supported input domains and implementation of the default-mode arithmetic remain open.
+The proposed names describe what the caller requests. An experimental `*_expansion` entry point could force that backend for comparison with integer arithmetic. The public result representation, supported input domains and backend implementation of function-local floating-point options remain open.
 
 | Execution | What the caller does | Where to compare it |
 | --- | --- | --- |
