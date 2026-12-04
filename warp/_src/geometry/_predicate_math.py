@@ -116,6 +116,28 @@ def _orientation_certificate(value: wp.float64, scale: wp.float64):
     return 0
 
 
+@wp.func
+def _magnitude_high_word(value: wp.float64):
+    return wp.int32(wp.cast(value, wp.uint64) >> wp.uint64(32)) & 0x7FFFFFFF
+
+
+@wp.func
+def _orient3d_exponent_certificate(a: wp.vec3d, b: wp.vec3d, c: wp.vec3d, d: wp.vec3d, det: wp.float64):
+    x, y, z = a - d, b - d, c - d
+    largest = int(0)
+    for k in range(3):
+        largest = wp.max(
+            largest, wp.max(_magnitude_high_word(x[k]), wp.max(_magnitude_high_word(y[k]), _magnitude_high_word(z[k])))
+        )
+    # For M = max |delta|, 2^e <= M < 2^(e+1). Inside this window M^3
+    # is normal and in [2^-256, 2^256]. The determinant exponent test
+    # implies |det| >= 2^(3e+3-40) > 2^-40 M^3, even at a binade edge.
+    e = (largest >> 20) - 1023
+    if -85 <= e and e <= 84 and (_magnitude_high_word(det) >> 20) - 1023 >= 3 * e - 37:
+        return wp.where(det > wp.float64(0.0), 1, -1)
+    return 0
+
+
 def _make_operations(name, dim, lifted, weighted=False, dtype=wp.float32):
     rows = dim + int(lifted) + 1
     cols = dim + int(weighted)

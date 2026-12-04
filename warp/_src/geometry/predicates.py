@@ -7,7 +7,12 @@ from functools import update_wrapper
 
 import warp as wp
 from warp._src.context import register_api_function
-from warp._src.geometry._predicate_math import PredicateEstimate, PredicateFilterResult, _make_operations
+from warp._src.geometry._predicate_math import (
+    PredicateEstimate,
+    PredicateFilterResult,
+    _make_operations,
+    _orient3d_exponent_certificate,
+)
 
 
 def _public_predicate(predicate):
@@ -287,7 +292,11 @@ def orient3d(a: wp.vec3d, b: wp.vec3d, c: wp.vec3d, d: wp.vec3d) -> wp.int32:
         d = wp.vec3d(0.0, 0.0, 1.0 + 2.0**-52)
         assert wp.map(geo.orient3d, a, b, c, d).numpy()[0] == -1
     """
-    return _orient3d_f64.sign(_pack_orient3d(a, b, c, d))
+    points = _pack_orient3d(a, b, c, d)
+    certified = _orient3d_exponent_certificate(a, b, c, d, _orient3d_f64.approx(points))
+    if certified != 0:
+        return certified
+    return _orient3d_f64.sign(points)
 
 
 @wp.func
