@@ -12,23 +12,21 @@ from warp.tests.geometry._predicate_reference import rational_determinant
 from warp.tests.unittest_utils import add_function_test, get_test_devices
 
 
-def _cases(dim, lifted, weighted):
+def _cases(dim, lifted, weighted, dtype=np.float32):
     n = dim + 1 + lifted
     rng = np.random.default_rng(981)
     # Mix well-conditioned calls, tails separated by less than one FP64 ulp
     # after translation, exact ties, subnormals, and the full exponent range.
-    sites = rng.normal(size=(67, n, dim)).astype(np.float32)
-    weights = np.zeros((len(sites), n), np.float32)
+    sites = rng.normal(size=(67, n, dim)).astype(dtype)
+    weights = np.zeros((len(sites), n), dtype)
     if weighted:
         weights[:] = rng.normal(size=weights.shape)
-    bits = rng.integers(0, 2**32, size=sites[32:].shape, dtype=np.uint32)
-    sites[32:] = bits.view(np.float32)
-    sites[~np.isfinite(sites)] = np.finfo(np.float32).max
-    if weighted:
-        weight_bits = rng.integers(0, 2**32, size=weights[32:].shape, dtype=np.uint32)
-        weights[32:] = weight_bits.view(np.float32)
-        weights[~np.isfinite(weights)] = np.finfo(np.float32).max
-    tiny = np.nextafter(np.float32(0), np.float32(1))
+    uint = np.uint32 if dtype == np.float32 else np.uint64
+    for array in (sites, weights) if weighted else (sites,):
+        bits = rng.integers(0, 1 << np.iinfo(uint).bits, size=array[32:].shape, dtype=uint)
+        array[32:] = bits.view(dtype)
+        array[~np.isfinite(array)] = np.finfo(dtype).max
+    tiny = np.nextafter(dtype(0), dtype(1))
     for i in range(0, 32, 4):
         sites[i, -1] = sites[i, 0]
         weights[i, -1] = weights[i, 0]
@@ -64,14 +62,47 @@ def _cases(dim, lifted, weighted):
             sites[21, -1] = sites[21, 0]
             weights[21] = 0
             weights[21, -1] = 1
+    if dtype == np.float64 and not lifted:
+        factors = (
+            (0.5, tiny),
+            (1.5, tiny),
+            (2.5, tiny),
+            (np.nextafter(0.5, 1.0), tiny),
+            (np.nextafter(1.0, 0.0), np.finfo(dtype).tiny),
+            (1.0, np.finfo(dtype).max),
+            (np.nextafter(1.0, 2.0), np.finfo(dtype).max),
+        )
+        for i, (x, y) in enumerate(factors, start=22):
+            sites[i] = np.vstack((np.eye(dim), np.zeros(dim)))
+            sites[i, 0, 0], sites[i, 1, 1] = x, y
+    if dtype == np.float64:
+        if lifted:
+            # The corner lies on a sphere whose squared radius overflows FP64.
+            # A tiny power weight or a one-ulp displacement resolves the tie.
+            radius = 2.0**900
+            sites[29:32] = np.vstack((np.zeros(dim), radius * np.eye(dim), np.full(dim, radius)))
+            weights[29:32] = 0
+            if weighted:
+                weights[29, -1], weights[30, -1] = tiny, -tiny
+            else:
+                sites[29, -1, 0] = np.nextafter(radius, np.inf)
+                sites[30, -1, 0] = np.nextafter(radius, 0.0)
+        else:
+            sites[29] = np.vstack((np.eye(dim), np.zeros(dim)))
+            sites[29, 0, 1] = tiny
+            sites[30] = sites[29]
+            for k in range(dim):
+                sites[30, k, k] = tiny if k == dim - 1 else np.finfo(dtype).max
+            sites[31] = sites[30]
+            sites[31, [0, 1]] = sites[30, [1, 0]]
     return sites, weights
 
 
-def _check_family(test, device, predicate, dim, lifted, weighted, fast_math, fuse_fp):
+def _check_family(test, device, predicate, dim, lifted, weighted, fast_math, fuse_fp, dtype):
     name = predicate
     count = dim + 1 + lifted
-    Points = wp.types.matrix((count, dim), wp.float32)
-    Weights = wp.types.vector(count, wp.float32)
+    Points = wp.types.matrix((count, dim), dtype)
+    Weights = wp.types.vector(count, dtype)
     sign = getattr(geo, name)
     estimate = getattr(geo, name + "_with_estimate")
     approx = getattr(geo, name + "_approx")
@@ -117,7 +148,7 @@ def _check_family(test, device, predicate, dim, lifted, weighted, fast_math, fus
             values[i, 1] = wp.float64(rounded)
         results[i, 2] = collective
 
-    sites, weights = _cases(dim, lifted, weighted)
+    sites, weights = _cases(dim, lifted, weighted, np.float32 if dtype == wp.float32 else np.float64)
 
     # Invalid inputs are outside the scalar contract. Test the filter alone.
     @wp.kernel(module="unique", enable_backward=False, module_options={"fast_math": fast_math, "fuse_fp": fuse_fp})
@@ -141,23 +172,38 @@ def _check_family(test, device, predicate, dim, lifted, weighted, fast_math, fus
         outputs=[results, values],
         device=device,
     )
-    exact = np.array([float(rational_determinant(p, w, lifted)) for p, w in zip(sites, weights, strict=True)])
-    signs = np.sign(exact).astype(np.int32)
+    determinants = [rational_determinant(p, w, lifted) for p, w in zip(sites, weights, strict=True)]
+    signs = np.array([(d > 0) - (d < 0) for d in determinants])
+
+    def rounded(value):
+        try:
+            return float(value)
+        except OverflowError:
+            return np.inf if value > 0 else -np.inf
+
+    exact = np.array([rounded(d) for d in determinants])
     data = results.numpy()
     np.testing.assert_array_equal(data[len(sites) :, 2], np.zeros(len(data) - len(sites), dtype=np.int32))
     data = data[: len(sites)]
     np.testing.assert_array_equal(data[:, :4], np.tile(signs[:, None], (1, 4)))
     test.assertTrue(np.all(data[:, 4] != geo.PredicateStatus.INVALID))
     certified = data[:, 4] == geo.PredicateStatus.CERTIFIED
+    if dtype == wp.float64 and not lifted:
+        test.assertTrue(certified[29])
+        test.assertFalse(certified[30])
     test.assertTrue(certified.any())
     test.assertTrue((~certified).any())
     np.testing.assert_array_equal(data[certified, 5], signs[certified])
     measured = values.numpy()
-    np.testing.assert_array_equal(np.sign(measured[:, 0]), signs)
+    np.testing.assert_array_equal(np.signbit(measured[:, 0]), np.signbit(exact))
+    np.testing.assert_array_equal(np.sign(measured[certified, 0]), signs[certified])
     # The estimate promises determinant units but only an approximate
     # magnitude after a certified filter with cancellation.
-    np.testing.assert_allclose(measured[~certified, 0], exact[~certified], rtol=1e-14, atol=0)
-    np.testing.assert_allclose(measured[9:12, 1], exact[9:12], rtol=1e-4, atol=0)
+    if dtype == wp.float64:
+        np.testing.assert_array_equal(measured[~certified, 0], exact[~certified])
+    else:
+        np.testing.assert_allclose(measured[~certified, 0], exact[~certified], rtol=1e-14, atol=0)
+    np.testing.assert_allclose(measured[9:12, 1], exact[9:12], rtol=1e-12 if dtype == wp.float64 else 1e-4, atol=0)
     for i, v in enumerate((np.nan, np.inf, -np.inf)):
         sites[i, 0, 1] = v
     if weighted:
@@ -178,11 +224,11 @@ class TestGeometryPredicates(unittest.TestCase):
     pass
 
 
-def _check_slow_cooperative(test, device, predicate, dim, lifted, weighted):
+def _check_slow_cooperative(test, device, predicate, dim, lifted, weighted, dtype):
     """Each block repeatedly reuses its workspace and broadcasts each exact sign to every lane."""
     count = dim + 1 + lifted
-    Points = wp.types.matrix((count, dim), wp.float32)
-    Weights = wp.types.vector(count, wp.float32)
+    Points = wp.types.matrix((count, dim), dtype)
+    Weights = wp.types.vector(count, dtype)
     expand = getattr(geo, predicate + "_slow_expansion_cooperative")
 
     @wp.kernel(module="unique", enable_backward=False)
@@ -194,7 +240,7 @@ def _check_slow_cooperative(test, device, predicate, dim, lifted, weighted):
             else:
                 signs[i, lane] = expand(*sites[i])
 
-    points, powers = _cases(dim, lifted, weighted)
+    points, powers = _cases(dim, lifted, weighted, np.float32 if dtype == wp.float32 else np.float64)
     determinants = [rational_determinant(p, w, lifted) for p, w in zip(points, powers, strict=True)]
     expected = [(d > 0) - (d < 0) for d in determinants]
     width = 64 if device.is_cuda else 8
@@ -204,25 +250,31 @@ def _check_slow_cooperative(test, device, predicate, dim, lifted, weighted):
     np.testing.assert_array_equal(signs.numpy(), np.repeat(np.asarray(expected)[:, None], width, axis=1))
 
 
-@wp.kernel
-def _area_objective(a: wp.array[wp.vec2], loss: wp.array[float]):
-    exact = geo.orient2d_with_estimate(a[0], a[1], a[2])
-    loss[0] = geo.orient2d_approx(a[0], a[1], a[2]) + wp.float32(exact.estimate)
+def test_predicate_gradients(test, device, dtype):
+    Vec = wp.vec2d if dtype == wp.float64 else wp.vec2
 
+    @wp.kernel(module="unique")
+    def area(a: wp.array[Vec], loss: wp.array[dtype]):
+        exact = geo.orient2d_with_estimate(a[0], a[1], a[2])
+        loss[0] = geo.orient2d_approx(a[0], a[1], a[2]) + dtype(exact.estimate)
 
-def test_predicate_gradients(test, device):
-    sites = wp.array([[0, 0], [1, 0], [0, 1]], dtype=wp.vec2, device=device, requires_grad=True)
-    loss = wp.zeros(1, device=device, requires_grad=True)
+    sites = wp.array([[0, 0], [1, 0], [0, 1]], dtype=Vec, device=device, requires_grad=True)
+    loss = wp.zeros(1, dtype=dtype, device=device, requires_grad=True)
     with wp.Tape() as tape:
-        wp.launch(_area_objective, dim=1, inputs=[sites], outputs=[loss], device=device)
+        wp.launch(area, dim=1, inputs=[sites], outputs=[loss], device=device)
     tape.backward(loss)
     test.assertEqual(loss.numpy()[0], 2.0)
     np.testing.assert_array_equal(sites.grad.numpy(), [[-1, -1], [1, 0], [0, 1]])
 
 
-add_function_test(
-    TestGeometryPredicates, "test_predicate_gradients", test_predicate_gradients, devices=get_test_devices()
-)
+for _dtype in (wp.float32, wp.float64):
+    add_function_test(
+        TestGeometryPredicates,
+        f"test_predicate_gradients_{_dtype.__name__}",
+        test_predicate_gradients,
+        devices=get_test_devices(),
+        dtype=_dtype,
+    )
 
 
 for _name, _dim, _lifted, _weighted in (
@@ -233,27 +285,31 @@ for _name, _dim, _lifted, _weighted in (
     ("insphere", 3, True, False),
     ("insphere_weighted", 3, True, True),
 ):
-    add_function_test(
-        TestGeometryPredicates,
-        f"test_{_name}_slow_expansion_cooperative",
-        _check_slow_cooperative,
-        devices=get_test_devices(),
-        enable_cpu_blocks=True,
-        predicate=_name,
-        dim=_dim,
-        lifted=_lifted,
-        weighted=_weighted,
-    )
-    for _fast, _fuse in ((False, True), (True, False), (True, True), (False, False)):
+    for _dtype in (wp.float32, wp.float64):
+        _suffix = "_fp64" if _dtype == wp.float64 else ""
         add_function_test(
             TestGeometryPredicates,
-            f"test_{_name}_fast{int(_fast)}_fuse{int(_fuse)}",
-            _check_family,
+            f"test_{_name}{_suffix}_slow_expansion_cooperative",
+            _check_slow_cooperative,
             devices=get_test_devices(),
+            enable_cpu_blocks=True,
+            dtype=_dtype,
             predicate=_name,
             dim=_dim,
             lifted=_lifted,
             weighted=_weighted,
-            fast_math=_fast,
-            fuse_fp=_fuse,
         )
+        for _fast, _fuse in ((False, True), (True, False), (True, True), (False, False)):
+            add_function_test(
+                TestGeometryPredicates,
+                f"test_{_name}{_suffix}_fast{int(_fast)}_fuse{int(_fuse)}",
+                _check_family,
+                devices=get_test_devices(),
+                predicate=_name,
+                dim=_dim,
+                lifted=_lifted,
+                weighted=_weighted,
+                dtype=_dtype,
+                fast_math=_fast,
+                fuse_fp=_fuse,
+            )

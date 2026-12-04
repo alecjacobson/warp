@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Device arithmetic for exact signs of determinants of finite binary32 inputs."""
+"""Device arithmetic for exact signs of determinants of finite binary32 and binary64 inputs."""
 
 import enum
 import itertools
@@ -35,7 +35,8 @@ class PredicateEstimate:
     """Result of a geometric predicate with a determinant estimate.
 
     ``sign`` is the exact sign of the stored inputs. ``estimate`` is a signed
-    binary64 approximation of the determinant in the original units.
+    binary64 approximation of the determinant in the original units. It can
+    overflow to signed infinity or underflow to signed zero for binary64 inputs.
     """
 
     sign: wp.int32
@@ -75,9 +76,16 @@ def _grid_unit(x: wp.float32):
     return wp.float64(significand & -significand) * _power_of_two(wp.max(exponent, 1) - 150)
 
 
-# A monomial has at most five 24-bit significands. Digits stay unsigned
-# until they are added to the signed, common-scale expansion.
-_Product = wp.types.vector(5, wp.int64)
+@wp.func
+def _grid_unit(x: wp.float64):
+    # Called only within the filter's normal exponent window.
+    bits = wp.cast(x, wp.int64) & wp.static(wp.int64(0x7FFFFFFFFFFFFFFF))
+    if bits == wp.int64(0):
+        return wp.float64(wp.inf)
+    significand = (bits & wp.static(wp.int64(0xFFFFFFFFFFFFF))) + wp.static(wp.int64(1 << 52))
+    return wp.float64(significand & -significand) * _power_of_two(int(bits >> wp.int64(52)) - 1075)
+
+
 _MASK = wp.constant(wp.int64(0xFFFFFF))
 _SHIFT = wp.constant(wp.int64(24))
 
@@ -97,17 +105,37 @@ def _block_lane():
     return wp.untile(wp.tile_scan_inclusive(wp.tile(int(1)))) - 1
 
 
-def _make_operations(name, dim, lifted, weighted=False):
+@wp.func
+def _orientation_certificate(value: wp.float64, scale: wp.float64):
+    # For orientations scale = M^dim. In this window every underflow
+    # error, normalized by the corresponding power of M, is below 2^-760.
+    bits = wp.cast(scale, wp.int64)
+    if bits >= wp.static(wp.int64((1023 - 256) << 52)) and bits <= wp.static(wp.int64((1023 + 256) << 52)):
+        if wp.abs(value) > wp.static(wp.float64(2.0**-40)) * scale:
+            return wp.where(value > wp.float64(0.0), 1, -1)
+    return 0
+
+
+def _make_operations(name, dim, lifted, weighted=False, dtype=wp.float32):
     rows = dim + int(lifted) + 1
     cols = dim + int(weighted)
     degree = dim + 2 * int(lifted)
-    # Coordinates in units of 2^-149 occupy <277 bits. There are at most
-    # 5! * 4 signed monomials. The extra digit absorbs the sign extension.
-    digits = (277 * degree + 10 + 23) // 24 + 1
+    double = dtype == wp.float64
+    unit_exponent = 1074 if double else 149
+    coordinate_bits = 2098 if double else 277
+    product_digits = (53 * degree + 23) // 24 if double else degree
+    # Normalization needs up to nine extra bits for the sum of 480 monomials.
+    digits = (coordinate_bits * degree + 10 + 23) // 24 + 1
+    Product = wp.types.vector(product_digits, wp.int64)
     Expansion = wp.types.vector(digits, wp.int64)
     WidePoints = wp.types.matrix((rows, cols), wp.float64)
-    Points = wp.types.matrix((rows, cols), wp.float32)
-    Flat = wp.types.vector(rows * cols, wp.float32)
+    Points = wp.types.matrix((rows, cols), dtype)
+    Flat = wp.types.vector(rows * cols, dtype)
+    Bits = wp.int64 if double else wp.int32
+    # Inside this window the smallest dyadic grid through degree k and
+    # its error threshold stay normal, and intermediate products cannot overflow.
+    min_exp = 52 - (1022 - 48) // degree
+    max_exp = (1022 - 16) // degree - 1
 
     # Column -> row of each factor in det[x, y, (z), (lift), 1].
     # Splitting the lift into squares and a negative weight gives exact
@@ -205,8 +233,8 @@ def _make_operations(name, dim, lifted, weighted=False):
 
         return evaluate
 
-    evaluate_approx = make_evaluate(wp.float32, Points)
     evaluate_wide = make_evaluate(wp.float64, WidePoints)
+    evaluate_approx = evaluate_wide if double else make_evaluate(wp.float32, Points)
     evaluate_anchored = make_evaluate(wp.float64, WidePoints, anchored=True) if lifted else evaluate_wide
 
     @wp.func(name=f"_{name}_approx")
@@ -216,7 +244,7 @@ def _make_operations(name, dim, lifted, weighted=False):
 
     @wp.func(name=f"_{name}_grid")
     def determinant_unit(points: Points):
-        unit = wp.static(wp.float64(2.0**128))
+        unit = wp.static(wp.float64(2.0 ** (max_exp + 1) if double else 2.0**128))
         for i in range(wp.static(rows)):
             for k in range(wp.static(dim)):
                 unit = wp.min(unit, _grid_unit(points[i, k]))
@@ -229,8 +257,8 @@ def _make_operations(name, dim, lifted, weighted=False):
                 for i in range(wp.static(rows - 1)):
                     # Only differences enter the lifted rows. A common weight
                     # cancels even if it lies on a much finer grid.
-                    if wp.cast(points[i, wp.static(dim)], wp.int32) != wp.cast(
-                        points[wp.static(rows - 1), wp.static(dim)], wp.int32
+                    if wp.cast(points[i, wp.static(dim)], Bits) != wp.cast(
+                        points[wp.static(rows - 1), wp.static(dim)], Bits
                     ):
                         height = wp.min(height, _grid_unit(points[i, wp.static(dim)]))
                         height = wp.min(height, _grid_unit(points[wp.static(rows - 1), wp.static(dim)]))
@@ -240,15 +268,31 @@ def _make_operations(name, dim, lifted, weighted=False):
     @wp.func(name=f"_{name}_filter_estimate")
     def filter_estimate(points: Points):
         wide = WidePoints()
-        largest_bits = int(0)
+        largest_bits = Bits(0)
+        small = bool(False)
         for i in range(wp.static(rows)):
             for k in range(wp.static(cols)):
-                largest_bits = wp.max(largest_bits, wp.cast(points[i, k], wp.int32) & 0x7FFFFFFF)
-                wide[i, k] = _widen(points[i, k])
+                if wp.static(double):
+                    mag = wp.cast(points[i, k], wp.int64) & wp.static(wp.int64(0x7FFFFFFFFFFFFFFF))
+                    small = small or (mag != wp.int64(0) and mag < wp.static(wp.int64((min_exp + 1023) << 52)))
+                    largest_bits = wp.max(largest_bits, mag)
+                    wide[i, k] = points[i, k]
+                else:
+                    largest_bits = wp.max(largest_bits, wp.cast(points[i, k], wp.int32) & 0x7FFFFFFF)
+                    wide[i, k] = _widen(points[i, k])
         result = PredicateFilterResult()
-        if largest_bits >= 0x7F800000:
+        if largest_bits >= wp.static(Bits(0x7FF0000000000000 if double else 0x7F800000)):
             result.status = int(PredicateStatus.INVALID)
             return result, wp.float64(wp.nan)
+        if wp.static(double):
+            if small or largest_bits >= wp.static(wp.int64((max_exp + 1024) << 52)):
+                if wp.static(not lifted):
+                    value, scale = evaluate_wide(wide)
+                    result.sign = _orientation_certificate(value, scale)
+                    if result.sign != 0:
+                        return result, value
+                result.status = int(PredicateStatus.UNCERTAIN)
+                return result, wp.float64(0.0)
         value, scale = evaluate_wide(wide)
         if wp.static(lifted):
             if wp.abs(value) <= wp.static(wp.float64(2.0**-40)) * scale:
@@ -276,7 +320,7 @@ def _make_operations(name, dim, lifted, weighted=False):
     def term(points: Points, index: int):
         code = permutations[index // wp.static(lift_terms)]
         axis = index % wp.static(lift_terms)
-        product = _Product()
+        product = Product()
         product[0] = wp.int64(1)
         negative = (code >> 16) != 0
         shift = int(0)
@@ -289,27 +333,51 @@ def _make_operations(name, dim, lifted, weighted=False):
             if wp.static(weighted):
                 if axis == wp.static(dim) and k == wp.static(degree - 1):
                     # A weight replaces two coordinate factors. Express it
-                    # in units of 2^-298, then subtract it from the lift.
-                    shift += 149
+                    # in squared coordinate units, then subtract it from the lift.
+                    shift += wp.static(unit_exponent)
                     negative = not negative
                     break
-            bits = wp.cast(points[row, col], wp.int32)
-            exponent = (bits >> 23) & 255
-            mantissa = bits & 0x7FFFFF
-            if exponent != 0:
-                mantissa += 0x800000
-                shift += exponent - 1
-            negative = negative != (bits < 0)
+            bits = wp.cast(points[row, col], Bits)
+            if wp.static(double):
+                exponent = int((bits >> wp.int64(52)) & wp.int64(2047))
+                mantissa = bits & wp.static(wp.int64(0xFFFFFFFFFFFFF))
+                if exponent != 0:
+                    mantissa += wp.static(wp.int64(1 << 52))
+            else:
+                exponent = (bits >> 23) & 255
+                mantissa = bits & 0x7FFFFF
+                if exponent != 0:
+                    mantissa += 0x800000
+            shift += wp.max(exponent - 1, 0)
+            negative = negative != (bits < Bits(0))
             carry = wp.int64(0)
-            for j in range(count):
-                v = product[j] * wp.int64(mantissa) + carry
-                product[j] = v & _MASK
-                carry = v >> _SHIFT
-            if carry != wp.int64(0):
-                product[count] = carry
-                count += 1
+            if wp.static(double):
+                # Convolve the three radix-2^24 limbs of a 53-bit significand.
+                # Three products plus carry fit comfortably in a signed int64.
+                next_product = Product()
+                next_count = (53 * (k + 1) + 23) // 24
+                for j in range(next_count):
+                    v = carry
+                    if j < count:
+                        v += product[j] * (mantissa & _MASK)
+                    if j >= 1 and j - 1 < count:
+                        v += product[j - 1] * ((mantissa >> _SHIFT) & _MASK)
+                    if j >= 2 and j - 2 < count:
+                        v += product[j - 2] * (mantissa >> wp.int64(48))
+                    next_product[j] = v & _MASK
+                    carry = v >> _SHIFT
+                product = next_product
+                count = next_count
+            else:
+                for j in range(count):
+                    v = product[j] * wp.int64(mantissa) + carry
+                    product[j] = v & _MASK
+                    carry = v >> _SHIFT
+                if carry != wp.int64(0):
+                    product[count] = carry
+                    count += 1
         offset = shift // 24
-        for k in range(wp.static(degree)):
+        for k in range(wp.static(product_digits)):
             v = product[k] << wp.int64(shift % 24)
             product[k] = wp.where(negative, -v, v)
         return offset, product
@@ -340,6 +408,44 @@ def _make_operations(name, dim, lifted, weighted=False):
                 words[k] = v & _MASK
                 carry = v >> _SHIFT
         result = PredicateEstimate()
+        if wp.static(double):
+            # Convert the exact integer magnitude to binary64, including ties
+            # at the subnormal and overflow boundaries. Keep the sign separately.
+            top = int(-1)
+            for k in range(wp.static(digits)):
+                if words[k] != wp.int64(0):
+                    top = k
+            if top < 0:
+                return result
+            word_exponent = int(wp.cast(wp.float64(words[top]), wp.int64) >> wp.int64(52)) - 1023
+            high = 24 * top + word_exponent
+            exponent = high - wp.static(unit_exponent * degree)
+            cut = wp.max(high - 52, wp.static(unit_exponent * degree - 1074))
+            mantissa = wp.int64(0)
+            for j in range(53):
+                pos = cut + j
+                if pos // 24 < wp.static(digits):
+                    bit = (words[pos // 24] >> wp.int64(pos % 24)) & wp.int64(1)
+                    mantissa |= bit << wp.int64(j)
+            guard_digit = (cut - 1) // 24
+            guard_mask = wp.int64(1) << wp.int64((cut - 1) % 24)
+            if (words[guard_digit] & guard_mask) != wp.int64(0):
+                sticky = words[guard_digit] & (guard_mask - wp.int64(1))
+                for k in range(guard_digit):
+                    sticky |= words[k]
+                if sticky != wp.int64(0) or (mantissa & wp.int64(1)) != wp.int64(0):
+                    mantissa += wp.int64(1)
+            encoded = mantissa
+            if exponent > 1023:
+                encoded = wp.static(wp.int64(0x7FF0000000000000))
+            elif exponent >= -1022:
+                encoded += wp.int64(exponent + 1022) << wp.int64(52)
+            bits = wp.uint64(encoded)
+            if negative:
+                bits |= wp.static(wp.uint64(1 << 63))
+            result.sign = wp.where(negative, -1, 1)
+            result.estimate = wp.cast(bits, wp.float64)
+            return result
         # Scale before adding. All digit powers and nonzero results fit in
         # normal FP64, even at the extremes of the finite binary32 domain.
         value = wp.float64(0.0)
@@ -355,7 +461,7 @@ def _make_operations(name, dim, lifted, weighted=False):
             acc = Expansion()
             for index in range(wp.static(num_terms)):
                 offset, product = term(points, index)
-                for j in range(wp.static(degree)):
+                for j in range(wp.static(product_digits)):
                     acc[offset + j] += product[j]
             return finalize(acc)
 
@@ -364,12 +470,26 @@ def _make_operations(name, dim, lifted, weighted=False):
     expand_sign = make_expansion(expansion_sign, "sign")
     expand_estimate = make_expansion(expansion_estimate, "estimate")
 
-    @wp.func(name=f"_{name}_sign")
-    def sign(points: Points):
+    @wp.func(name=f"_{name}_checked_sign", inline=False if double and not lifted else None)
+    def checked_sign(points: Points):
         filtered = fast_filter(points)
         if filtered.status == int(PredicateStatus.UNCERTAIN):
             return expand_sign(points)
         return filtered.sign
+
+    if double and not lifted:
+
+        @wp.func(name=f"_{name}_sign")
+        def sign(points: Points):
+            # Scalar inputs are finite by contract. Usually the translated
+            # determinant certifies its own sign before inspecting operand bits.
+            value, scale = evaluate_wide(points)
+            certified = _orientation_certificate(value, scale)
+            if certified != 0:
+                return certified
+            return checked_sign(points)
+    else:
+        sign = checked_sign
 
     @wp.func(name=f"_{name}_estimate")
     def estimate(points: Points):
@@ -385,7 +505,7 @@ def _make_operations(name, dim, lifted, weighted=False):
         for batch in range((wp.static(num_terms) + wp.block_dim() - 1) // wp.block_dim()):
             index = batch * wp.block_dim() + lane
             offset, product = term(points, wp.min(index, wp.static(num_terms - 1)))
-            for j in range(wp.static(degree)):
+            for j in range(wp.static(product_digits)):
                 wp.tile_scatter_add(acc, offset + j, product[j], index < wp.static(num_terms))
         return expansion_sign(acc)
 
