@@ -99,7 +99,7 @@ def orient2d_slow_expansion(a: wp.vec2, b: wp.vec2, c: wp.vec2) -> wp.int32:
         result = wp.map(geo.orient2d_slow_expansion, a, b, c).numpy()
         assert result[0] == 1
     """
-    return _orient2d.slow(_pack_orient2d(a, b, c)).sign
+    return _orient2d.slow(_pack_orient2d(a, b, c))
 
 
 @_public_predicate
@@ -118,6 +118,7 @@ def orient2d_with_estimate(a: wp.vec2, b: wp.vec2, c: wp.vec2) -> PredicateEstim
         c = wp.vec2(0.0, 1.0)
         result = wp.map(geo.orient2d_with_estimate, a, b, c).numpy()
         assert result["sign"][0] == 1
+        assert result["estimate"][0] == 1.0
     """
     return _orient2d.estimate(_pack_orient2d(a, b, c))
 
@@ -237,7 +238,7 @@ def orient3d_slow_expansion(a: wp.vec3, b: wp.vec3, c: wp.vec3, d: wp.vec3) -> w
         result = wp.map(geo.orient3d_slow_expansion, a, b, c, d).numpy()
         assert result[0] == -1
     """
-    return _orient3d.slow(_pack_orient3d(a, b, c, d)).sign
+    return _orient3d.slow(_pack_orient3d(a, b, c, d))
 
 
 @_public_predicate
@@ -257,6 +258,7 @@ def orient3d_with_estimate(a: wp.vec3, b: wp.vec3, c: wp.vec3, d: wp.vec3) -> Pr
         d = wp.vec3(0.0, 0.0, 1.0)
         result = wp.map(geo.orient3d_with_estimate, a, b, c, d).numpy()
         assert result["sign"][0] == -1
+        assert result["estimate"][0] == -1.0
     """
     return _orient3d.estimate(_pack_orient3d(a, b, c, d))
 
@@ -377,7 +379,7 @@ def incircle_slow_expansion(a: wp.vec2, b: wp.vec2, c: wp.vec2, q: wp.vec2) -> w
         result = wp.map(geo.incircle_slow_expansion, a, b, c, q).numpy()
         assert result[0] == 1
     """
-    return _incircle.slow(_pack_incircle(a, b, c, q)).sign
+    return _incircle.slow(_pack_incircle(a, b, c, q))
 
 
 @_public_predicate
@@ -397,6 +399,7 @@ def incircle_with_estimate(a: wp.vec2, b: wp.vec2, c: wp.vec2, q: wp.vec2) -> Pr
         q = wp.vec2(0.25)
         result = wp.map(geo.incircle_with_estimate, a, b, c, q).numpy()
         assert result["sign"][0] == 1
+        assert result["estimate"][0] == 0.375
     """
     return _incircle.estimate(_pack_incircle(a, b, c, q))
 
@@ -449,6 +452,7 @@ def incircle_weighted(
     """Return the oriented power-circle sign, positive inside for counterclockwise abc.
 
     All sites and squared-distance weights must be finite binary32 values.
+    A positive query weight lowers its power distance.
     The sign is nondifferentiable.
 
     .. testcode::
@@ -458,8 +462,8 @@ def incircle_weighted(
         a = wp.array([[0.0, 0.0]], dtype=wp.vec2)
         b = wp.vec2(1.0, 0.0)
         c = wp.vec2(0.0, 1.0)
-        q = wp.vec2(0.25)
-        result = wp.map(geo.incircle_weighted, a, b, c, q, 0.0, 0.0, 0.0, 0.0).numpy()
+        q = wp.vec2(2.0, 0.0)
+        result = wp.map(geo.incircle_weighted, a, b, c, q, 0.0, 0.0, 0.0, 3.0).numpy()
         assert result[0] == 1
     """
     return _incircle_weighted.sign(_pack_incircle_weighted(a, b, c, q, wa, wb, wc, wq))
@@ -529,7 +533,7 @@ def incircle_weighted_slow_expansion(
         result = wp.map(geo.incircle_weighted_slow_expansion, a, b, c, q, 0.0, 0.0, 0.0, 0.0).numpy()
         assert result[0] == 1
     """
-    return _incircle_weighted.slow(_pack_incircle_weighted(a, b, c, q, wa, wb, wc, wq)).sign
+    return _incircle_weighted.slow(_pack_incircle_weighted(a, b, c, q, wa, wb, wc, wq))
 
 
 @_public_predicate
@@ -539,6 +543,7 @@ def incircle_weighted_with_estimate(
     """Return the exact sign and a signed FP64 estimate in original determinant units.
 
     All sites and squared-distance weights must be finite binary32 values.
+    A positive query weight lowers its power distance.
     Both fields are nondifferentiable.
 
     .. testcode::
@@ -548,9 +553,10 @@ def incircle_weighted_with_estimate(
         a = wp.array([[0.0, 0.0]], dtype=wp.vec2)
         b = wp.vec2(1.0, 0.0)
         c = wp.vec2(0.0, 1.0)
-        q = wp.vec2(0.25)
-        result = wp.map(geo.incircle_weighted_with_estimate, a, b, c, q, 0.0, 0.0, 0.0, 0.0).numpy()
+        q = wp.vec2(2.0, 0.0)
+        result = wp.map(geo.incircle_weighted_with_estimate, a, b, c, q, 0.0, 0.0, 0.0, 3.0).numpy()
         assert result["sign"][0] == 1
+        assert result["estimate"][0] == 1.0
     """
     return _incircle_weighted.estimate(_pack_incircle_weighted(a, b, c, q, wa, wb, wc, wq))
 
@@ -685,7 +691,7 @@ def insphere_slow_expansion(a: wp.vec3, b: wp.vec3, c: wp.vec3, d: wp.vec3, q: w
         result = wp.map(geo.insphere_slow_expansion, a, b, c, d, q).numpy()
         assert result[0] == -1
     """
-    return _insphere.slow(_pack_insphere(a, b, c, d, q)).sign
+    return _insphere.slow(_pack_insphere(a, b, c, d, q))
 
 
 @_public_predicate
@@ -706,6 +712,7 @@ def insphere_with_estimate(a: wp.vec3, b: wp.vec3, c: wp.vec3, d: wp.vec3, q: wp
         q = wp.vec3(0.25)
         result = wp.map(geo.insphere_with_estimate, a, b, c, d, q).numpy()
         assert result["sign"][0] == -1
+        assert result["estimate"][0] == -0.5625
     """
     return _insphere.estimate(_pack_insphere(a, b, c, d, q))
 
@@ -781,6 +788,7 @@ def insphere_weighted(
     """Return the oriented power-sphere sign, positive inside for positive orient3d(a, b, c, d).
 
     All sites and squared-distance weights must be finite binary32 values.
+    A positive query weight lowers its power distance.
     The sign is nondifferentiable.
 
     .. testcode::
@@ -791,8 +799,8 @@ def insphere_weighted(
         b = wp.vec3(1.0, 0.0, 0.0)
         c = wp.vec3(0.0, 1.0, 0.0)
         d = wp.vec3(0.0, 0.0, 1.0)
-        q = wp.vec3(0.25)
-        result = wp.map(geo.insphere_weighted, a, b, c, d, q, 0.0, 0.0, 0.0, 0.0, 0.0).numpy()
+        q = wp.vec3(2.0, 0.0, 0.0)
+        result = wp.map(geo.insphere_weighted, a, b, c, d, q, 0.0, 0.0, 0.0, 0.0, 3.0).numpy()
         assert result[0] == -1
     """
     return _insphere_weighted.sign(_pack_insphere_weighted(a, b, c, d, q, wa, wb, wc, wd, wq))
@@ -892,7 +900,7 @@ def insphere_weighted_slow_expansion(
         result = wp.map(geo.insphere_weighted_slow_expansion, a, b, c, d, q, 0.0, 0.0, 0.0, 0.0, 0.0).numpy()
         assert result[0] == -1
     """
-    return _insphere_weighted.slow(_pack_insphere_weighted(a, b, c, d, q, wa, wb, wc, wd, wq)).sign
+    return _insphere_weighted.slow(_pack_insphere_weighted(a, b, c, d, q, wa, wb, wc, wd, wq))
 
 
 @_public_predicate
@@ -911,6 +919,7 @@ def insphere_weighted_with_estimate(
     """Return the exact sign and a signed FP64 estimate in original determinant units.
 
     All sites and squared-distance weights must be finite binary32 values.
+    A positive query weight lowers its power distance.
     Both fields are nondifferentiable.
 
     .. testcode::
@@ -921,9 +930,10 @@ def insphere_weighted_with_estimate(
         b = wp.vec3(1.0, 0.0, 0.0)
         c = wp.vec3(0.0, 1.0, 0.0)
         d = wp.vec3(0.0, 0.0, 1.0)
-        q = wp.vec3(0.25)
-        result = wp.map(geo.insphere_weighted_with_estimate, a, b, c, d, q, 0.0, 0.0, 0.0, 0.0, 0.0).numpy()
+        q = wp.vec3(2.0, 0.0, 0.0)
+        result = wp.map(geo.insphere_weighted_with_estimate, a, b, c, d, q, 0.0, 0.0, 0.0, 0.0, 3.0).numpy()
         assert result["sign"][0] == -1
+        assert result["estimate"][0] == -1.0
     """
     return _insphere_weighted.estimate(_pack_insphere_weighted(a, b, c, d, q, wa, wb, wc, wd, wq))
 
