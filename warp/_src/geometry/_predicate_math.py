@@ -92,6 +92,11 @@ class _Operations(NamedTuple):
     slow_cooperative: wp.Function
 
 
+@wp.func
+def _block_lane():
+    return wp.untile(wp.tile_scan_inclusive(wp.tile(int(1)))) - 1
+
+
 def _make_operations(name, dim, lifted, weighted=False):
     rows = dim + int(lifted) + 1
     cols = dim + int(weighted)
@@ -384,9 +389,13 @@ def _make_operations(name, dim, lifted, weighted=False):
                 wp.tile_scatter_add(acc, offset + j, product[j], index < wp.static(num_terms))
         return expansion_sign(acc)
 
+    @wp.func(name=f"_{name}_slow_cooperative")
+    def slow_cooperative(points: Points):
+        return expand_cooperative(points, _block_lane())
+
     @wp.func(name=f"_{name}_cooperative")
     def cooperative(points: Points, active: bool):
-        lane = wp.untile(wp.tile_scan_inclusive(wp.tile(int(1)))) - 1
+        lane = _block_lane()
         answer = int(0)
         pending = int(-1)
         if active:
@@ -409,4 +418,4 @@ def _make_operations(name, dim, lifted, weighted=False):
                 pending = -1
         return answer
 
-    return _Operations(approx, fast_filter, expand_sign, sign, estimate, cooperative, expand_cooperative)
+    return _Operations(approx, fast_filter, expand_sign, sign, estimate, cooperative, slow_cooperative)

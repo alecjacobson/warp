@@ -103,6 +103,36 @@ def orient2d_slow_expansion(a: wp.vec2, b: wp.vec2, c: wp.vec2) -> wp.int32:
 
 
 @_public_predicate
+def orient2d_slow_expansion_cooperative(a: wp.vec2, b: wp.vec2, c: wp.vec2) -> wp.int32:
+    """Expand one determinant per tiled block and return its exact sign in every lane.
+
+    Every lane must reach the call with the same finite binary32 sites.
+    The nondifferentiable sign follows ``orient2d``, including zero for a tie.
+
+    .. testcode::
+
+        import warp.geometry as geo
+
+        @wp.kernel(module="unique")
+        def resolve(sites: wp.array2d[wp.vec2], pending: wp.array[int], signs: wp.array[int]):
+            block, lane = wp.tid()
+            i = pending[block]
+            sign = geo.orient2d_slow_expansion_cooperative(
+                sites[i, 0], sites[i, 1], sites[i, 2]
+            )
+            if lane == 0:
+                signs[i] = sign
+
+        sites = wp.array([[[0, 0], [1, 0], [0, 1]]], dtype=wp.vec2)
+        pending = wp.array([0], dtype=int)
+        signs = wp.full(1, 2, dtype=int)
+        wp.launch_tiled(resolve, dim=1, inputs=[sites, pending, signs], block_dim=32)
+        assert signs.numpy()[0] == 1
+    """
+    return _orient2d.slow_cooperative(_pack_orient2d(a, b, c))
+
+
+@_public_predicate
 def orient2d_with_estimate(a: wp.vec2, b: wp.vec2, c: wp.vec2) -> PredicateEstimate:
     """Return the exact sign and a signed FP64 estimate in original determinant units.
 
@@ -239,6 +269,36 @@ def orient3d_slow_expansion(a: wp.vec3, b: wp.vec3, c: wp.vec3, d: wp.vec3) -> w
         assert result[0] == -1
     """
     return _orient3d.slow(_pack_orient3d(a, b, c, d))
+
+
+@_public_predicate
+def orient3d_slow_expansion_cooperative(a: wp.vec3, b: wp.vec3, c: wp.vec3, d: wp.vec3) -> wp.int32:
+    """Expand one determinant per tiled block and return its exact sign in every lane.
+
+    Every lane must reach the call with the same finite binary32 sites.
+    The nondifferentiable sign follows ``orient3d``, including zero for a tie.
+
+    .. testcode::
+
+        import warp.geometry as geo
+
+        @wp.kernel(module="unique")
+        def resolve(sites: wp.array2d[wp.vec3], pending: wp.array[int], signs: wp.array[int]):
+            block, lane = wp.tid()
+            i = pending[block]
+            sign = geo.orient3d_slow_expansion_cooperative(
+                sites[i, 0], sites[i, 1], sites[i, 2], sites[i, 3]
+            )
+            if lane == 0:
+                signs[i] = sign
+
+        sites = wp.array([[[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1]]], dtype=wp.vec3)
+        pending = wp.array([0], dtype=int)
+        signs = wp.full(1, 2, dtype=int)
+        wp.launch_tiled(resolve, dim=1, inputs=[sites, pending, signs], block_dim=32)
+        assert signs.numpy()[0] == -1
+    """
+    return _orient3d.slow_cooperative(_pack_orient3d(a, b, c, d))
 
 
 @_public_predicate
@@ -380,6 +440,36 @@ def incircle_slow_expansion(a: wp.vec2, b: wp.vec2, c: wp.vec2, q: wp.vec2) -> w
         assert result[0] == 1
     """
     return _incircle.slow(_pack_incircle(a, b, c, q))
+
+
+@_public_predicate
+def incircle_slow_expansion_cooperative(a: wp.vec2, b: wp.vec2, c: wp.vec2, q: wp.vec2) -> wp.int32:
+    """Expand one determinant per tiled block and return its exact sign in every lane.
+
+    Every lane must reach the call with the same finite binary32 sites.
+    The nondifferentiable sign follows ``incircle``, including zero for a tie.
+
+    .. testcode::
+
+        import warp.geometry as geo
+
+        @wp.kernel(module="unique")
+        def resolve(sites: wp.array2d[wp.vec2], pending: wp.array[int], signs: wp.array[int]):
+            block, lane = wp.tid()
+            i = pending[block]
+            sign = geo.incircle_slow_expansion_cooperative(
+                sites[i, 0], sites[i, 1], sites[i, 2], sites[i, 3]
+            )
+            if lane == 0:
+                signs[i] = sign
+
+        sites = wp.array([[[0, 0], [1, 0], [0, 1], [1, 1]]], dtype=wp.vec2)
+        pending = wp.array([0], dtype=int)
+        signs = wp.full(1, 2, dtype=int)
+        wp.launch_tiled(resolve, dim=1, inputs=[sites, pending, signs], block_dim=32)
+        assert signs.numpy()[0] == 0
+    """
+    return _incircle.slow_cooperative(_pack_incircle(a, b, c, q))
 
 
 @_public_predicate
@@ -534,6 +624,38 @@ def incircle_weighted_slow_expansion(
         assert result[0] == 1
     """
     return _incircle_weighted.slow(_pack_incircle_weighted(a, b, c, q, wa, wb, wc, wq))
+
+
+@_public_predicate
+def incircle_weighted_slow_expansion_cooperative(
+    a: wp.vec2, b: wp.vec2, c: wp.vec2, q: wp.vec2, wa: wp.float32, wb: wp.float32, wc: wp.float32, wq: wp.float32
+) -> wp.int32:
+    """Expand one determinant per tiled block and return its exact sign in every lane.
+
+    Every lane must reach the call with the same finite binary32 sites and squared-distance weights.
+    The nondifferentiable sign follows ``incircle_weighted``, including zero for a tie.
+
+    .. testcode::
+
+        import warp.geometry as geo
+
+        @wp.kernel(module="unique")
+        def resolve(sites: wp.array2d[wp.vec2], pending: wp.array[int], signs: wp.array[int]):
+            block, lane = wp.tid()
+            i = pending[block]
+            sign = geo.incircle_weighted_slow_expansion_cooperative(
+                sites[i, 0], sites[i, 1], sites[i, 2], sites[i, 3], 0.0, 0.0, 0.0, 1.0
+            )
+            if lane == 0:
+                signs[i] = sign
+
+        sites = wp.array([[[0, 0], [1, 0], [0, 1], [1, 1]]], dtype=wp.vec2)
+        pending = wp.array([0], dtype=int)
+        signs = wp.full(1, 2, dtype=int)
+        wp.launch_tiled(resolve, dim=1, inputs=[sites, pending, signs], block_dim=32)
+        assert signs.numpy()[0] == 1
+    """
+    return _incircle_weighted.slow_cooperative(_pack_incircle_weighted(a, b, c, q, wa, wb, wc, wq))
 
 
 @_public_predicate
@@ -722,8 +844,7 @@ def insphere_slow_expansion_cooperative(a: wp.vec3, b: wp.vec3, c: wp.vec3, d: w
         wp.launch_tiled(resolve, dim=1, inputs=[sites, pending, signs], block_dim=32)
         assert signs.numpy()[0] == 0
     """
-    lane = wp.untile(wp.tile_scan_inclusive(wp.tile(int(1)))) - 1
-    return _insphere.slow_cooperative(_pack_insphere(a, b, c, d, q), lane)
+    return _insphere.slow_cooperative(_pack_insphere(a, b, c, d, q))
 
 
 @_public_predicate
@@ -933,6 +1054,47 @@ def insphere_weighted_slow_expansion(
         assert result[0] == -1
     """
     return _insphere_weighted.slow(_pack_insphere_weighted(a, b, c, d, q, wa, wb, wc, wd, wq))
+
+
+@_public_predicate
+def insphere_weighted_slow_expansion_cooperative(
+    a: wp.vec3,
+    b: wp.vec3,
+    c: wp.vec3,
+    d: wp.vec3,
+    q: wp.vec3,
+    wa: wp.float32,
+    wb: wp.float32,
+    wc: wp.float32,
+    wd: wp.float32,
+    wq: wp.float32,
+) -> wp.int32:
+    """Expand one determinant per tiled block and return its exact sign in every lane.
+
+    Every lane must reach the call with the same finite binary32 sites and squared-distance weights.
+    The nondifferentiable sign follows ``insphere_weighted``, including zero for a tie.
+
+    .. testcode::
+
+        import warp.geometry as geo
+
+        @wp.kernel(module="unique")
+        def resolve(sites: wp.array2d[wp.vec3], pending: wp.array[int], signs: wp.array[int]):
+            block, lane = wp.tid()
+            i = pending[block]
+            sign = geo.insphere_weighted_slow_expansion_cooperative(
+                sites[i, 0], sites[i, 1], sites[i, 2], sites[i, 3], sites[i, 4], 0.0, 0.0, 0.0, 0.0, 1.0
+            )
+            if lane == 0:
+                signs[i] = sign
+
+        sites = wp.array([[[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1], [1, 1, 1]]], dtype=wp.vec3)
+        pending = wp.array([0], dtype=int)
+        signs = wp.full(1, 2, dtype=int)
+        wp.launch_tiled(resolve, dim=1, inputs=[sites, pending, signs], block_dim=32)
+        assert signs.numpy()[0] == -1
+    """
+    return _insphere_weighted.slow_cooperative(_pack_insphere_weighted(a, b, c, d, q, wa, wb, wc, wd, wq))
 
 
 @_public_predicate
