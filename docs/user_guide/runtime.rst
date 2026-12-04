@@ -2795,6 +2795,11 @@ The core test can also be called directly as
 without constructing a mesh. Pass flattened index and adjacency arrays, a closest
 face with its original three barycentric coordinates, and the query-minus-closest-point
 offset. Adjacency can be obtained from ``wp.geometry.tri_tri_adjacency()``.
+Use ``vec3`` positions, barycentrics, and offset for a ``float32`` sign, or
+``vec3d`` for a ``float64`` sign. All three vector inputs must have the same
+precision. The double-precision overload evaluates normals, corner angles, and
+the sign in double precision, using the closest feature supplied by the caller.
+``wp.Mesh`` and its closest-point queries continue to use single precision.
 
 The result object returned by :func:`wp.mesh_query_ray() <warp._src.lang.mesh_query_ray>` exposes the hit distance,
 face normal, face index, and barycentric coordinates:

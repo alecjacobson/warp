@@ -35,6 +35,17 @@ def mesh_pseudonormal_test(
     bary: wp.vec3,
     offset: wp.vec3,
 ) -> float: ...
+
+
+@wp.func(inline=True)
+def mesh_pseudonormal_test(
+    points: wp.array[wp.vec3d],
+    indices: wp.array[int],
+    triangle_neighbors: wp.array[int],
+    face: int,
+    bary: wp.vec3d,
+    offset: wp.vec3d,
+) -> wp.float64: ...
 ```
 
 `Mesh` gains the optional `support_sign_normal_with_topology: bool = False` constructor argument. Enable it to use the new query. The returned `MeshQueryPoint` exposes `result`, `sign`, `face`, `u`, and `v`; check `result` before using its closest-point fields. A valid sign is −1 inside and +1 outside. The search uses a strict `max_dist` bound.
@@ -117,6 +128,20 @@ print(signs.numpy())  # [1.] — the oriented positive side of this open triangl
 ```
 
 Supply the barycentric coordinates from the closest-point calculation, preserving exact zeros that identify edges and vertices; do not reconstruct feature membership from rounded coordinates. `offset` is the query point minus that closest point. The function returns −1 or +1, or NaN with a diagnostic for an undefined pseudonormal, mismatched adjacency length, or an untraversable fan. Both integer arrays are one-dimensional `int32` arrays of length `3 * num_triangles`.
+
+For FP64, pass `wp.array[wp.vec3d]` positions and `wp.vec3d` barycentrics and offset; the result is `wp.float64`. Normals, angles, accumulation, and the final dot product use that precision. All vector inputs must agree in precision. For example, inside a kernel whose arrays have those types:
+
+```python
+bary = wp.vec3d(0.5, 0.25, 0.25)
+offset = wp.vec3d(0.0, 0.0, 1.0)
+signs_double[0] = wp.geometry.mesh_pseudonormal_test(points_double, indices, triangle_neighbors, 0, bary, offset)
+```
+
+This overload takes a closest feature supplied by the caller. `wp.Mesh` and the native closest-point query remain FP32. Both overloads specialize the same inlined implementation at compile time.
+
+The FP64 helper matches libigl FP64 on **all 49,630,000 original samples across 4,963 Thingi10K meshes**, with zero undefined results, using libigl's saved FP64 closest features. Both methods retain the same 62 disagreements with the winding reference beyond `1e-5 * bbox_diagonal` (73 without a cutoff). This comparison isolates the pseudonormal test; it does not add an FP64 BVH search.
+
+FP32 before/after comparisons show identical normalized PTX instructions and unchanged register usage for both the full query (75 registers) and standalone helper (42). Across 32 full-query cases the median paired time change is +0.009%, and across 18 standalone cases it is +0.002%, consistent with no performance regression. See the [precision validation and performance report](design/pseudonormal-precision.md) for methodology, per-case data, and limitations.
 
 ### Implementation
 
