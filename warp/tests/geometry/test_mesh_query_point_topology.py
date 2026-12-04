@@ -94,7 +94,7 @@ def test_topology_sign_tetrahedron(test, device):
     for permutation in ((0, 1, 2), (1, 2, 0), (2, 0, 1)):
         indices = mesh.indices.numpy().reshape(-1, 3)[:, permutation].copy()
         mesh.indices.assign(indices.flatten())
-        mesh.refit()
+        mesh.refit(rebuild_topology=True)
         valid, signs, _ = query_mesh(mesh, points)
         np.testing.assert_array_equal(valid, 1)
         np.testing.assert_array_equal(signs, expected)
@@ -149,32 +149,50 @@ def test_topology_sign_fans(test, device):
 
 
 def test_topology_sign_refit(test, device):
-    """Refresh adjacency after index edits and normals after point edits in captured refits."""
+    """Preserve adjacency for point updates and explicitly rebuild it after index edits."""
     mesh = make_tetrahedron(device)
     positions = wp.array([[1.15, 1.2, 2.1], [0.1, 0.1, 0.1]], dtype=wp.vec3, device=device)
     valid = wp.empty(2, dtype=int, device=device)
     signs = wp.empty(2, device=device)
     closest = wp.empty(2, dtype=wp.vec3, device=device)
     # Warm up all kernels used inside the capture.
-    mesh.refit()
+    mesh.refit(rebuild_topology=True)
     wp.launch(topology_query_kernel, 2, inputs=[mesh.id, positions, 10.0, valid, signs, closest], device=device)
-    with wp.ScopedCapture(device=device) as capture:
-        mesh.refit()
-        wp.launch(topology_query_kernel, 2, inputs=[mesh.id, positions, 10.0, valid, signs, closest], device=device)
-    mesh.indices.assign(mesh.indices.numpy().reshape(-1, 3)[[2, 0, 3, 1]].flatten())
-    wp.capture_launch(capture.graph)
-    np.testing.assert_array_equal(signs.numpy(), [1.0, -1.0])
-    expected_adjacency = wp.geometry.tri_tri_adjacency(
-        mesh.indices.reshape((-1, 3)), vertex_count=4, return_neighbor_edge_indices=False
-    )
     actual_adjacency = wp.empty(len(mesh.indices), dtype=int, device=device)
     wp.launch(read_adjacency_kernel, len(mesh.indices), inputs=[mesh.id, actual_adjacency], device=device)
-    np.testing.assert_array_equal(actual_adjacency.numpy(), expected_adjacency.numpy().flatten())
-    mesh.points.assign(mesh.points.numpy() + np.array([3, 0, 0]))
-    wp.capture_launch(capture.graph)
+    original_adjacency = actual_adjacency.numpy().copy()
+    with wp.ScopedCapture(device=device) as topology_capture:
+        mesh.refit(rebuild_topology=True)
+        wp.launch(topology_query_kernel, 2, inputs=[mesh.id, positions, 10.0, valid, signs, closest], device=device)
+    with wp.ScopedCapture(device=device) as points_capture:
+        mesh.refit()
+
+    # Stage index edits to make an unintended adjacency rebuild observable.
+    # Defer signed queries until the explicit topology rebuild below.
+    mesh.indices.assign(mesh.indices.numpy().reshape(-1, 3)[[1, 0, 2, 3]].flatten())
+    expected_adjacency = (
+        wp.geometry.tri_tri_adjacency(mesh.indices.reshape((-1, 3)), vertex_count=4, return_neighbor_edge_indices=False)
+        .numpy()
+        .flatten()
+    )
+    test.assertFalse(np.array_equal(expected_adjacency, original_adjacency))
+    wp.capture_launch(points_capture.graph)
+    wp.launch(read_adjacency_kernel, len(mesh.indices), inputs=[mesh.id, actual_adjacency], device=device)
+    np.testing.assert_array_equal(actual_adjacency.numpy(), original_adjacency)
+    mesh.points = wp.array(mesh.points.numpy() + np.array([3, 0, 0]), dtype=wp.vec3, device=device)
+    wp.launch(read_adjacency_kernel, len(mesh.indices), inputs=[mesh.id, actual_adjacency], device=device)
+    np.testing.assert_array_equal(actual_adjacency.numpy(), original_adjacency)
+
+    wp.capture_launch(topology_capture.graph)
     np.testing.assert_array_equal(signs.numpy(), [1.0, 1.0])
-    mesh.points = wp.array(mesh.points.numpy() - [3, 0, 0], dtype=wp.vec3, device=device)
-    np.testing.assert_array_equal(query_mesh(mesh, positions.numpy())[1], [1.0, -1.0])
+    mesh.points.assign(mesh.points.numpy() - [3, 0, 0])
+    wp.capture_launch(points_capture.graph)
+    wp.launch(topology_query_kernel, 2, inputs=[mesh.id, positions, 10.0, valid, signs, closest], device=device)
+    np.testing.assert_array_equal(signs.numpy(), [1.0, -1.0])
+    wp.launch(read_adjacency_kernel, len(mesh.indices), inputs=[mesh.id, actual_adjacency], device=device)
+    np.testing.assert_array_equal(actual_adjacency.numpy(), expected_adjacency)
+    mesh.points = wp.array(mesh.points.numpy() + np.array([3, 0, 0]), dtype=wp.vec3, device=device)
+    np.testing.assert_array_equal(query_mesh(mesh, positions.numpy())[1], [1.0, 1.0])
 
 
 def test_topology_sign_thin_and_radius(test, device):

@@ -14,7 +14,7 @@ Construct a mesh with `support_sign_normal_with_topology=True`, then call `wp.me
 
 Construction calls `tri_tri_adjacency` with the known vertex count, without host synchronization. The mesh owns a flat adjacency array with three int32 neighbors per face (12 bytes per triangle). Native descriptors borrow this array just as they borrow points and indices. Indices must encode a consistently oriented vertex- and edge-manifold mesh. Shared positions with different indices are not welded. These are caller preconditions, not a mesh validation service.
 
-Refit accepts in-place index edits without changing array sizes, so it rebuilds adjacency as well as the BVH. A copy into the original adjacency allocation keeps its address stable for captured queries. Assigning new points also refreshes adjacency, matching the refit contract. Normals are never cached, so deformations are reflected immediately after refit. CPU and CUDA capture/replay work. APIC serialization explicitly rejects topology meshes because its mesh record has no adjacency storage.
+`Mesh.refit(*, rebuild_topology=False)` updates BVH bounds and any winding-number data while preserving adjacency for the common position-only case. After in-place index edits, including face or corner reordering, callers must use `refit(rebuild_topology=True)` to rebuild adjacency as well. Array sizes must stay fixed. A copy into the original adjacency allocation keeps its address stable for captured queries. Assigning new points automatically refits the BVH without rebuilding adjacency; index edits still require an explicit topology rebuild. Meshes without topology support ignore the flag. Normals are never cached, so deformations are reflected immediately after refit. CPU and CUDA capture/replay work. APIC serialization explicitly rejects topology meshes because its mesh record has no adjacency storage.
 
 The native BVH traversal minimizes squared distance and retains the winning face, Cartesian closest point, and all three barycentric coordinates together. The triangle-region calculation preserves exact zero coordinates on edges and vertices; it does not classify a reconstructed Cartesian point. Triangles with zero computed squared area are excluded, including underflow. Thin triangles are retained without a geometric sliver threshold. This is floating-point feature classification, not an exact predicate or a guarantee under degeneracy.
 
@@ -61,9 +61,9 @@ A machine-wide exclusive cooperative GPU lock was held through initialization, w
 
 ### Construction and refit cost
 
-Median elapsed host wall time in milliseconds, including synchronization, from five repetitions after one warmup. Refit rebuilds adjacency even for position-only edits, preserving support for in-place index changes.
+Median elapsed host wall time in milliseconds, including synchronization, from five repetitions after one warmup. These earlier measurements rebuilt adjacency on every topology refit, corresponding to the current `refit(rebuild_topology=True)` path. They do not measure the new default position-only path, which preserves adjacency.
 
-| Triangles | Plain build | Topology build | Plain refit | Topology refit |
+| Triangles | Plain build | Topology build | Plain refit | Topology refit with rebuilding |
 | --- | ---: | ---: | ---: | ---: |
 | 4 | 0.1651 | 0.2994 | 0.0272 | 0.1687 |
 | 228 | 0.1008 | 0.2190 | 0.0358 | 0.1586 |
@@ -74,7 +74,7 @@ Median elapsed host wall time in milliseconds, including synchronization, from f
 | 191,204 | 0.4269 | 0.5535 | 0.0819 | 0.2438 |
 | 2,451,710 | 4.2110 | 5.3792 | 0.9267 | 2.5299 |
 
-The largest mesh retains 29.4 MB of adjacency. Construction and refit also allocate temporary adjacency work arrays; 12 bytes per face describes retained storage, not peak allocation.
+The largest mesh retains 29.4 MB of adjacency. Construction and explicit topology rebuilding also allocate temporary adjacency work arrays; 12 bytes per face describes retained storage, not peak allocation.
 
 ### Passing arrays directly
 
@@ -113,7 +113,7 @@ uv run --no-sync -m unittest -v \
   warp.tests.geometry.test_delaunay
 ```
 
-Coverage includes a regression that the existing sign query fails, all feature regions, closed and boundary fans, index edits and position edits in captured refits, thin and collapsed faces, strict radii, missing adjacency, undefined normals, empty meshes, barycentric adjoints, and explicit APIC-save rejection. Both public API examples also executed successfully on CPU and CUDA. The runtime guide's Sphinx doctest run passed all 27 tests. The full documentation build and doctest shards completed; the HTML build emitted 1,238 warnings, including missing generated geometry stubs and unresolved references. The direct API-example checks compensate for those examples not being collected through missing stubs; the documentation build is not warning-free.
+Coverage includes a regression that the existing sign query fails, all feature regions, closed and boundary fans, index edits and position edits in captured refits, thin and collapsed faces, strict radii, missing adjacency, undefined normals, empty meshes, barycentric adjoints, and explicit APIC-save rejection. Both public API examples also executed successfully on CPU and CUDA. After making topology rebuilding explicit, all 44 mesh/topology tests passed on CPU and CUDA; adjacency-preservation assertions were verified to fail when either the default refit or the points setter resumed rebuilding automatically. The runtime guide's latest Sphinx doctest run passed all 28 tests. The earlier full documentation build and doctest shards completed; the HTML build emitted 1,238 warnings, including missing generated geometry stubs and unresolved references. The direct API-example checks compensate for those examples not being collected through missing stubs; that documentation build was not warning-free.
 
 Use the existing corpus and a fresh output directory:
 

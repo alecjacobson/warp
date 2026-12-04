@@ -66,7 +66,19 @@ wp.launch(classify_points_kernel, 2, inputs=[mesh.id, query_points, signs])
 print(signs.numpy())  # [-1.  1.]
 ```
 
-After editing mesh positions or indices in place, call the existing `mesh.refit()` method; for opted-in meshes it also refreshes adjacency. Keep the mesh alive while its ID is in use.
+`Mesh.refit(self, *, rebuild_topology: bool = False)` preserves adjacency unless explicitly requested. Use the following calls after updating a mesh:
+
+```python
+mesh.points.assign(new_positions)
+mesh.refit()  # Position-only update: reuse adjacency.
+
+mesh.indices.assign(new_indices)
+mesh.refit(rebuild_topology=True)  # Index edits: also rebuild adjacency.
+
+mesh.points = new_points  # Automatically refit the BVH, preserving adjacency.
+```
+
+Keep vertex and triangle counts fixed. Index edits include reordering faces or corners. Assigning points does not replace the explicit topology rebuild required after index edits. Bounds and any winding-number data are refreshed regardless of `rebuild_topology`; meshes without topology support ignore the flag. Keep the mesh alive while its ID is in use.
 
 ### Pseudonormal test with arrays directly
 
@@ -106,7 +118,7 @@ Supply the barycentric coordinates from the closest-point calculation, preservin
 
 ### Implementation
 
-- Build and retain adjacency with `wp.geometry.tri_tri_adjacency` at mesh construction; refresh it on refit, including in-place index changes. Retained adjacency costs 12 bytes per triangle.
+- Build and retain adjacency with `wp.geometry.tri_tri_adjacency` at mesh construction; refresh it with `refit(rebuild_topology=True)` after in-place index changes. Ordinary refits and points assignment preserve adjacency. Retained adjacency costs 12 bytes per triangle.
 - Carry the closest face, Cartesian point, and barycentric coordinates with exact feature zeros through the native BVH traversal. Accumulate only the incident faces of the selected face, edge, or vertex, without a geometric epsilon.
 - Compute unit normals and vertex corner angles on demand in the pure, inlined Warp function `wp.geometry.mesh_pseudonormal_test(points, indices, triangle_neighbors, face, bary, offset)`. The native query invokes it as a statically known callable; it is also usable without a `Mesh`.
 - Preserve existing query APIs and propagate barycentric derivatives with respect to the query point. Sign and feature selection are discrete. Include the callback implementation in the kernel cache key.
@@ -148,7 +160,8 @@ Only topology was freshly timed across the corpus; normal and parity results wer
 ### Related-code audit and other checks
 
 - Initial implementation: all 84 CPU/CUDA geometry tests passed across mesh queries, mesh operations, and triangle adjacency. Final array API: all 15 focused tests passed. Coverage includes face/edge/vertex selection, closed and boundary fans, thin and collapsed faces, strict query radii, missing adjacency, undefined normals, empty meshes, gradients, and captured refits with index and position edits.
-- CPU/CUDA builds, both public API examples on both devices, 27 runtime-guide doctests, and pre-commit checks passed. The documentation build completed with 1,238 warnings, including missing generated geometry stubs and unresolved references; it was not warning-free.
+- With the explicit topology-rebuild API, all 44 mesh/topology tests passed on CPU and CUDA, including graph replay and points assignment. The adjacency-preservation assertions fail when either automatic rebuild is restored. All 28 runtime-guide doctests passed.
+- CPU/CUDA builds, both public API examples on both devices, and pre-commit checks passed. The earlier full documentation build completed with 1,238 warnings, including missing generated geometry stubs and unresolved references; it was not warning-free.
 - Related APIs retain their existing behavior. Ordinary graph capture/replay works. APIC graph serialization explicitly rejects meshes with topology support.
 - Performance measurements use focused benchmarks, not new ASV coverage. Hardware: NVIDIA RTX PRO 6000 Blackwell MIG 2g.48gb, 94 SMs, Linux x86-64, CUDA toolkit 12.9.1, driver 595.58. No performance claim is made for CPU or other GPU architectures.
 - The full-corpus timing process held the machine-wide cooperative exclusive GPU lock. GPU process visibility is restricted in this MIG environment, so hardware-wide isolation cannot be established. CPU quota was four cores; throttling counters did not advance during the run.
@@ -157,7 +170,7 @@ Only topology was freshly timed across the corpus; normal and parity results wer
 
 Triangles must be consistently oriented and vertex- and edge-manifold, sharing indices at shared vertices. Closed, non-self-intersecting surfaces are required for inside/outside classification; open surfaces provide an oriented local side. Topology selection does not make the FP32 closest-point calculation exact, and the remaining finite sign failures have not all been individually diagnosed.
 
-Adjacency rebuilds even for position-only refits. On the 2.45-million-triangle mesh in the separate construction benchmark, retained adjacency is 29.4 MB; median build time increased from 4.211 to 5.379 ms and refit from 0.927 to 2.530 ms. Temporary construction storage adds to the retained footprint. The full-corpus run's winding-enabled setup had unexplained outliers, up to 2.591 s per mesh; those are outside the query timing totals.
+Position-only refits and points assignment reuse adjacency. The earlier construction benchmark rebuilt adjacency on every refit, corresponding to the current `refit(rebuild_topology=True)` path. On its 2.45-million-triangle mesh, retained adjacency is 29.4 MB; median build time increased from 4.211 to 5.379 ms and refit with rebuilding from 0.927 to 2.530 ms. These measurements do not time the new default refit path. Temporary adjacency-construction storage adds to the retained footprint when building or rebuilding topology. The full-corpus run's winding-enabled setup had unexplained outliers, up to 2.591 s per mesh; those are outside the query timing totals.
 
 APIC serialization support, broader GPU performance validation, and diagnosis of residual FP32 failures remain outside this change. The measured improvement over parity is useful but does not establish a large speedup for every workload.
 

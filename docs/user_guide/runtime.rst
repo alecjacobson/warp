@@ -2764,9 +2764,31 @@ and a closed, nonintersecting surface are required for inside/outside signs.
 
     [-1.]
 
-Call ``topology_mesh.refit()`` after changing positions or triangle indices in
-place; adjacency is rebuilt along with the BVH. The mesh retains an additional
-12 bytes per triangle for adjacency. CPU and CUDA graph replay are supported;
+Call ``topology_mesh.refit()`` after changing positions in place. The keyword-only
+``rebuild_topology`` argument defaults to ``False``, so position-only refits
+preserve adjacency. After changing triangle indices, including face or corner
+order, call ``topology_mesh.refit(rebuild_topology=True)`` before querying:
+
+.. testcode::
+
+    topology_mesh.points.assign([[0, 0, 0], [2, 0, 0], [0, 1, 0], [0, 0, 1]])
+    topology_mesh.refit()
+    topology_mesh.indices.assign([0, 3, 2, 0, 1, 3, 1, 2, 3, 0, 2, 1])
+    topology_mesh.refit(rebuild_topology=True)
+    wp.launch(topology_sign_example, 1, inputs=[topology_mesh.id, topology_signs])
+    print(topology_signs.numpy())
+
+.. testoutput::
+
+    [-1.]
+
+Vertex and triangle counts must stay fixed. Assigning a new array to
+``topology_mesh.points`` automatically refits the BVH and preserves adjacency;
+it does not replace the explicit topology rebuild required after index edits.
+BVH bounds and any winding-number data are refreshed regardless of
+``rebuild_topology``. Meshes without topology support ignore that argument.
+The mesh retains an additional 12 bytes per triangle for adjacency.
+CPU and CUDA graph replay are supported;
 saving these meshes with ``wp.capture_save()`` is currently unsupported.
 The core test can also be called directly as
 ``wp.geometry.mesh_pseudonormal_test(points, indices, triangle_neighbors, face, bary, offset)``
@@ -2811,12 +2833,13 @@ face normal, face index, and barycentric coordinates:
     [[0. 0. 1.]]
 
 
-Users may update mesh vertex positions at runtime simply by modifying the points buffer.
-After modifying point locations users should call :meth:`Mesh.refit()` to rebuild the bounding volume hierarchy (BVH)
-structure and ensure that queries work correctly.
-
-.. note::
-    Updating Mesh topology (indices) at runtime is not currently supported. Users should instead recreate a new Mesh object.
+Users may update mesh vertex positions at runtime by modifying the points buffer,
+then calling :meth:`Mesh.refit()` to update bounds in the existing BVH.
+Triangle indices may also be modified in place while preserving vertex and triangle
+counts. After index edits, call ``mesh.refit(rebuild_topology=True)`` to refresh
+both the BVH bounds and any stored triangle adjacency. Assigning a new array to
+``mesh.indices`` does not update the native mesh; construct a new :class:`Mesh`
+to replace the index buffer or change the vertex or triangle count.
 
 
 Hash Grids

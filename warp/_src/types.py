@@ -6850,7 +6850,8 @@ class Mesh:
               :func:`warp.mesh_query_point_sign_normal_with_topology`. Requires indexed,
               consistently oriented, vertex- and edge-manifold triangles. Coincident
               vertices with different indices are not welded. Adjacency uses three
-              ``int32`` values per triangle and is rebuilt by :meth:`refit`.
+              ``int32`` values per triangle. After changing triangle indices, call
+              ``refit(rebuild_topology=True)`` to refresh adjacency.
               CPU/CUDA graph replay is supported; :func:`warp.capture_save`
               does not support meshes with this flag.
 
@@ -6980,12 +6981,19 @@ class Mesh:
             # Suppress TypeError and AttributeError when callables become None during shutdown
             pass
 
-    def refit(self):
-        """Refit the BVH to points.
+    def refit(self, *, rebuild_topology: builtins.bool = False):
+        """Refit the BVH to the current vertex positions and triangle indices.
 
         Call after modifying vertex positions or triangle indices in place. The
-        number of vertices and triangles must stay fixed. Meshes constructed with
-        ``support_sign_normal_with_topology=True`` also rebuild their adjacency.
+        number of vertices and triangles must stay fixed. Position-only updates
+        preserve triangle adjacency. For meshes constructed with
+        ``support_sign_normal_with_topology=True``, pass ``rebuild_topology=True``
+        after changing triangle indices, including changes to face or corner order.
+
+        Args:
+            rebuild_topology: Rebuild stored triangle adjacency from the current
+                indices. Has no effect on meshes without topology support. BVH
+                bounds and any winding-number data are updated regardless.
 
         Note:
             Under a CPU graph capture the refit is recorded and re-run on replay against the
@@ -6993,7 +7001,8 @@ class Mesh:
             with :func:`warp.capture_save`.
         """
 
-        self._refit_topology()
+        if rebuild_topology:
+            self._refit_topology()
         if self.device.is_cpu:
             self.runtime.core.wp_mesh_refit_host(self.id)
         else:
@@ -7053,6 +7062,8 @@ class Mesh:
         but :meth:`refit` must be called manually after such modifications. Alternatively, assigning a new array
         to this property is also supported. The new array must have the same shape as the original, and once assigned,
         The :class:`Mesh` will automatically perform a refit operation based on the new vertex positions.
+        Assigning points preserves triangle adjacency. If triangle indices also changed,
+        call ``refit(rebuild_topology=True)`` on meshes with topology support before querying.
 
         Under a CPU graph capture, an assignment is recorded and applied on each replay, in capture order, followed by
         the refit. The property returns the new array immediately, but kernels see it only once the graph is
@@ -7074,7 +7085,6 @@ class Mesh:
                 f"new points' shape is {points_new.shape}, while the old points' shape is {self._points.shape}."
             )
 
-        self._refit_topology()
         if self.device.is_cpu:
             self._retain_assigned_arrays(self._points, points_new)
         self._points = points_new
