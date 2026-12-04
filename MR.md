@@ -3,6 +3,8 @@
 
 # Add topology-based normal signing [GH-1836]
 
+This is a temporary file for preparing and reviewing the merge request. It can be removed when the change is merged into `main`; preserve the relevant contents in the MR description.
+
 ## Context
 
 The existing `mesh_query_point_sign_normal()` accumulates pseudonormals using a geometric tolerance. Nearby faces that do not meet at the closest feature can contribute, causing incorrect signs. This adds an opt-in query that selects incident faces through mesh topology and preserves the closest feature during the nearest-point search.
