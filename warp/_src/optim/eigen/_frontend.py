@@ -341,29 +341,33 @@ class EigenSolverState:
         core.iterations.zero_()
         core.running.fill_(1)
 
-        def iteration():
-            core.step()
-            if isinstance(core, BlockLOBPCG):
-                wp.launch(
-                    _loop_kernel,
-                    1,
-                    [core.converged, core.status, core.iterations, core.running, self.k, self.maxiter],
-                    device=self.device,
-                )
-            else:
-                core.finalize()
-                core._update_loop(self.maxiter)
-
         operands = (core.op, getattr(core, "mass", None), getattr(core, "preconditioner", None))
         conditional = wp.is_conditional_graph_supported() and not any(
             getattr(operand, "requires_static_outer_capture", False) for operand in operands
         )
         if conditional:
-            wp.capture_while(core.running, iteration)
+            wp.capture_while(core.running, self._iterate)
         else:
             for _ in range(self.maxiter):
-                iteration()
+                self._iterate()
         self._finalize()
+
+    def _iterate(self):
+        # One outer iteration followed by the device-side stopping decision. CUDA graphs and
+        # eager CPU execution share it, so both backends stop by the same rule.
+        core = self._core
+        core.step()
+        if isinstance(core, BlockLOBPCG):
+            wp.launch(
+                _loop_kernel,
+                1,
+                [core.converged, core.status, core.iterations, core.running, self.k, self.maxiter],
+                device=self.device,
+            )
+        else:
+            core.finalize()
+            # Krylov iteration keeps exploring after the residuals pass, to find repeated eigenvalues.
+            core._update_loop(self.maxiter)
 
     def _reject_tape(self):
         if context.runtime is not None and context.runtime.tape is not None:
@@ -391,15 +395,7 @@ class EigenSolverState:
             core.initialize()
             core.iterations.zero_()
             for _ in range(self.maxiter):
-                core.step()
-                if not isinstance(core, BlockLOBPCG):
-                    core.finalize()
-                wp.launch(
-                    _loop_kernel,
-                    1,
-                    [core.converged, core.status, core.iterations, core.running, self.k, self.maxiter],
-                    device=self.device,
-                )
+                self._iterate()
                 # CPU eager execution reads only CPU storage; CUDA replay uses graph control.
                 if not core.running.numpy()[0]:
                     break
@@ -548,6 +544,13 @@ class KrylovSchur(EigenSolverState):
     solve for an SPD generalized regular problem. The caller assembles shifted
     matrices and owns inverse resources. Residuals always use the original A
     and mass. Call ``prepare()`` before execution.
+
+    The iteration starts from one vector, so it finds further copies of a
+    repeated eigenvalue only through the random directions it adds once the
+    first copies converge. On CPU and CUDA alike it keeps iterating for that
+    purpose after the requested residuals pass, unless ``ncv`` equals the system
+    size. It can still miss a copy when ``ncv`` is much smaller than the system
+    size.
 
     Args:
         A: Symmetric float64 sparse matrix, array or LinearOperator.

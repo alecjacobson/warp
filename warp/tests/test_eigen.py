@@ -71,6 +71,13 @@ def test_low_modes(test, device):
             _check(test, result, diagonal, np.arange(1.0, 4.0))
 
 
+def test_repeated_eigenvalue(test, device):
+    """Find both copies of a repeated eigenvalue with a Krylov basis smaller than the problem."""
+    diagonal = np.concatenate(([1.0, 1.0], np.arange(2.0, 24.0)))
+    result = eigen.krylov_schur(_array(diagonal, device), 3, which="SA", ncv=16, maxiter=100)
+    _check(test, result, diagonal, [1.0, 1.0, 2.0])
+
+
 def test_spectrum_selection(test, device):
     """Select the requested spectrum independently of residual convergence."""
     diagonal = np.array([-30.0, -20.0, -10.0, -4.0, -1.0, 2.0, 3.0, 5.0, 7.0, 11.0, 15.0, 25.0])
@@ -343,6 +350,7 @@ class TestEigen(unittest.TestCase):
 
 for test_function in (
     test_low_modes,
+    test_repeated_eigenvalue,
     test_spectrum_selection,
     test_generalized_metric,
     test_shift_invert,
