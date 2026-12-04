@@ -187,7 +187,7 @@ def test_graph_reuse(test, device):
     matrix = _array(diagonal, device)
     for factory, kwargs in ((eigen.lobpcg, {}), (eigen.krylov_schur, {"which": "SA", "ncv": 16})):
         state = factory(matrix, 3, maxiter=100, run=False, **kwargs).prepare()
-        with wp.ScopedCapture(device=device) as capture:
+        with wp.ScopedCapture(device=device, force_module_load=False) as capture:
             result = state()
         wp.capture_launch(capture.graph)
         _check(test, result, diagonal, [1.0, 2.0, 3.0])
