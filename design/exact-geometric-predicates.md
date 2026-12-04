@@ -706,6 +706,41 @@ gpu_run exclusive uv run --with scipy --with usd-core -m tools.experiments.profi
 gpu_run exclusive uv run --with scipy -m tools.experiments.profile_ffhull_predicates --ffhull /path/to/warp-ffhull --hand /path/to/warpower/tests/data/hand-refined384.npz --variants original zero_on_retry direct_fp64 --mode replay
 ```
 
+#### Does the FP64 orientation exponent test generalize?
+
+Keep the exponent test as the first stage of scalar FP64 `orient3d`. Independent callers show a benefit when most calls certify here and predicate arithmetic accounts for a material part of runtime. The test has a measurable cost when it declines most calls. These results apply to scalar signs. Estimates, split filters, and cooperative calls use different entry points.
+
+**Correctness.** The [bound](#implemented-arithmetic) uses only the four stored sites. For the largest absolute translated coordinate `M` with binary exponent `e`, the test uses `2^(3e − 37)` as a sufficient determinant magnitude. This threshold is at most eight times the previous `2^-40 M³` threshold. The exponent window keeps the calculation in the previously justified range. An inconclusive test, including a possible zero, takes the previous exact path. Uniform power-of-two rescaling within the window preserves the mathematical comparison. Crossing the window can change which stage supplies the sign.
+
+**Independent workloads.** The baseline below is the previous exact FP64 scalar. Both kernels take the same data and produce the same output type. The Warpower case gathers all 5,595 tetrahedra from a saved 1,000-site mesh using its original connectivity and FP32 coordinates widened to FP64. It measures one orientation per cell. The FEM case classifies points in a jittered binary64 tetrahedral grid using shared indexed vertices and up to four early-exiting face tests. Half the queries are interior and half exterior. All results matched between versions. All 5,595 recorded cell signs and a seeded sample of each synthetic workload were also checked against rational determinants. [Benchmark](../tools/experiments/benchmark_orient3d_exponents.py) · [Warpower fixture provenance](https://github.com/alecjacobson/warpower/blob/4bfc0129b6bc6f5563b734e6628ff2d31f1c7796/tests/data/NOTICE.md#proven-exterior-recovery-fixtures)
+
+Ratios are **revised time / previous time**. Each is the median of five fresh-process medians, each from 31 shuffled, paired, warm rounds. Each CUDA sample replays a graph containing eight kernel launches and synchronizes the stream. CPU timings use one launch on a pinned AMD EPYC 9B45 core. The GPU was an RTX PRO 6000 Blackwell MIG 1g.24gb, NVRTC 13.2. The four-core cgroup recorded zero throttling in the timed runs. Unspecified batches contain 32,768 items. Percentages in the third column count calls accepted by the exponent test.
+
+| Workload | Items | Exponent accepts | GPU ratio | CPU ratio |
+| --- | ---: | ---: | ---: | ---: |
+| Independent Gaussian tetrahedra | 32,768 | 100% | 0.722 | 0.410 |
+| Same coordinates translated by `2^40` on each axis | 32,768 | 100% | 0.722 | 0.409 |
+| Recorded Warpower tetrahedra | 5,595 | 100% | 0.824 | 0.582 |
+| Indexed FEM point containment | 32,768 | — | 0.630 | 0.513 |
+| Gaussian tetrahedra scaled by `2^100` | 32,768 | 0% | 1.010 | 1.066 |
+| Gaussian tetrahedra scaled by `2^-100` | 32,768 | 0% | 1.010 | 1.066 |
+| Random power-of-two scales from `2^-250` to `2^250` | 32,768 | 34.2% | 1.010 | 0.943 |
+| Thin tetrahedra accepted by the norm bound alone | 32,768 | 0% | 1.022 | 1.100 |
+| Gaussian with 1% scattered coplanar calls | 32,768 | 99% | 0.987 | 0.767 |
+| Entirely coplanar | 32,768 | 0% | 0.999 | 1.042 |
+| Four recorded Warpower tiny nonzero tetrahedra, repeated | 32,768 | 0% | 0.999 | 1.044 |
+
+Two limits matter in practice. First, even well-conditioned inputs miss when their scale is outside the window. Across the five CPU processes, the two uniformly rescaled batches took 6–15% longer. Thin inputs deliberately placed between the two bounds took 10–11% longer. No expansions were needed in any of those three batches. When every call needed expansion, CPU ratios ranged from 0.97 to 1.05 across processes and GPU times were within 0.3% of the old path.
+
+Second, acceptance alone does not predict elapsed time. In a separate GPU size sweep with 100% acceptance, 262,144 packed Gaussian calls took 49.29 µs before and 30.08 µs after. At 1,048,576 calls (96 MiB of input), the times were 284.10 and 282.67 µs, a 0.5% saving. Removing certification altogether took 285.92 µs at that size, consistent with input traffic dominating. The pinned CPU retained a 60% time reduction at one million calls. Throughput on other GPU architectures remains unmeasured.
+
+```bash
+# Run each device five times in fresh processes for the table above.
+gpu_run exclusive uv run -m tools.experiments.benchmark_orient3d_exponents --device cuda:0 --warpower-data /path/to/warpower/tests/data
+gpu_run exclusive taskset -c 17 uv run -m tools.experiments.benchmark_orient3d_exponents --device cpu --warpower-data /path/to/warpower/tests/data
+gpu_run exclusive uv run -m tools.experiments.benchmark_orient3d_exponents --device cuda:0 --gaussian-only --count 1048576
+```
+
 [api]: https://github.com/alecjacobson/warp/blob/4dc03c37297885b7848139803892ed40a66bc6e9/warp/geometry.py
 [flips]: ../warp/_src/geometry/delaunay.py
 [intersect]: ../warp/_src/geometry/intersect.py
