@@ -314,6 +314,10 @@ element methods, and :mod:`warp.sparse` for sparse linear algebra.
 if _TYPE_CHECKING:
     from warp._src.geometry.marching_cubes import IsoSurfaceMarchingCubes as _IsoSurfaceMarchingCubes
 
+    from warp._src.geometry.pseudonormal import (
+        mesh_query_point_sign_normal_with_topology as mesh_query_point_sign_normal_with_topology,
+    )
+
     MarchingCubes = _IsoSurfaceMarchingCubes
 
     # Deprecated alias of `warp.experimental.build`, kept visible to type checkers

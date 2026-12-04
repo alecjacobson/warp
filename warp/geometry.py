@@ -65,3 +65,8 @@ from warp._src.geometry.intersect import intersect_tri_tri as intersect_tri_tri
 from warp._src.geometry.intersect import intersect_tri_tri_self as intersect_tri_tri_self
 from warp._src.geometry import super_fibonacci as super_fibonacci
 from warp._src.geometry import swept_volume_sdf as swept_volume_sdf
+
+from warp._src.geometry.pseudonormal import mesh_pseudonormal_test as mesh_pseudonormal_test
+from warp._src.geometry.pseudonormal import (
+    mesh_query_point_sign_normal_with_topology as mesh_query_point_sign_normal_with_topology,
+)

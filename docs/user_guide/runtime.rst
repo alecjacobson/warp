@@ -2738,6 +2738,40 @@ hit face and barycentric coordinates, which can be passed to
 
     [[0.25 0.25 0.  ]]
 
+For indexed manifold meshes, enable topology-based pseudonormal signing when
+constructing the mesh. The closest-point query then gathers only the faces
+incident to its selected face, edge, or vertex, without a geometric epsilon.
+Normals and corner angles are computed at query time. Consistent orientation
+and a closed, nonintersecting surface are required for inside/outside signs.
+
+.. testcode::
+
+    topology_points = wp.array([[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1]], dtype=wp.vec3)
+    topology_indices = wp.array([0, 2, 1, 0, 3, 2, 0, 1, 3, 1, 2, 3], dtype=wp.int32)
+    topology_mesh = wp.Mesh(topology_points, topology_indices, support_sign_normal_with_topology=True)
+    topology_signs = wp.zeros(1)
+
+    @wp.kernel
+    def topology_sign_example(mesh_id: wp.handle, signs: wp.array[float]):
+        query = wp.mesh_query_point_sign_normal_with_topology(mesh_id, wp.vec3(0.1, 0.1, 0.1), 10.0)
+        if query.result:
+            signs[0] = query.sign
+
+    wp.launch(topology_sign_example, 1, inputs=[topology_mesh.id, topology_signs])
+    print(topology_signs.numpy())
+
+.. testoutput::
+
+    [-1.]
+
+Call ``topology_mesh.refit()`` after changing positions or triangle indices in
+place; adjacency is rebuilt along with the BVH. The mesh retains an additional
+12 bytes per triangle for adjacency. CPU and CUDA graph replay are supported;
+saving these meshes with ``wp.capture_save()`` is currently unsupported.
+The core test can also be called directly as
+``wp.geometry.mesh_pseudonormal_test()`` with a closest face and its original
+three barycentric coordinates.
+
 The result object returned by :func:`wp.mesh_query_ray() <warp._src.lang.mesh_query_ray>` exposes the hit distance,
 face normal, face index, and barycentric coordinates:
 

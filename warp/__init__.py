@@ -616,6 +616,10 @@ from typing import TYPE_CHECKING as _TYPE_CHECKING
 if _TYPE_CHECKING:
     from warp._src.geometry.marching_cubes import IsoSurfaceMarchingCubes as _IsoSurfaceMarchingCubes
 
+    from warp._src.geometry.pseudonormal import (
+        mesh_query_point_sign_normal_with_topology as mesh_query_point_sign_normal_with_topology,
+    )
+
     MarchingCubes = _IsoSurfaceMarchingCubes
 
     # Deprecated alias of `warp.experimental.build`, kept visible to type checkers
@@ -624,6 +628,11 @@ if _TYPE_CHECKING:
 
 
 def __getattr__(name):
+    if name == "mesh_query_point_sign_normal_with_topology":
+        from warp._src.geometry.pseudonormal import mesh_query_point_sign_normal_with_topology  # noqa: PLC0415
+
+        return mesh_query_point_sign_normal_with_topology
+
     # Deprecated module `warp.build_experimental`, imported lazily so that a plain
     # `import warp` neither loads it nor warns. The module itself warns when one of
     # its forwarded names is used.

@@ -1,0 +1,259 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+import tempfile
+import unittest
+from pathlib import Path
+
+import numpy as np
+
+import warp as wp
+import warp.geometry
+from warp.tests.unittest_utils import StdOutCapture, add_function_test, get_test_devices
+
+
+@wp.kernel
+def topology_query_kernel(
+    mesh: wp.handle,
+    points: wp.array[wp.vec3],
+    radius: float,
+    valid: wp.array[int],
+    signs: wp.array[float],
+    closest: wp.array[wp.vec3],
+):
+    tid = wp.tid()
+    query = wp.mesh_query_point_sign_normal_with_topology(mesh, points[tid], radius)
+    valid[tid] = int(query.result)
+    signs[tid] = query.sign
+    if query.result:
+        closest[tid] = wp.mesh_eval_position(mesh, query.face, query.u, query.v)
+
+
+@wp.kernel
+def read_adjacency_kernel(mesh_id: wp.handle, neighbors: wp.array[int]):
+    mesh = wp.mesh_get(mesh_id)
+    neighbors[wp.tid()] = mesh.triangle_neighbors[wp.tid()]
+
+
+@wp.kernel
+def legacy_query_kernel(mesh: wp.handle, points: wp.array[wp.vec3], signs: wp.array[float]):
+    tid = wp.tid()
+    signs[tid] = wp.mesh_query_point_sign_normal(mesh, points[tid], 10.0).sign
+
+
+@wp.kernel
+def topology_gradient_kernel(mesh: wp.handle, point: wp.array[wp.vec3], weights: wp.array[float]):
+    query = wp.mesh_query_point_sign_normal_with_topology(mesh, point[0], 10.0)
+    weights[0] = query.u + 2.0 * query.v
+
+
+@wp.kernel
+def pseudonormal_kernel(
+    mesh: wp.handle, faces: wp.array[int], bary: wp.array[wp.vec3], offsets: wp.array[wp.vec3], signs: wp.array[float]
+):
+    tid = wp.tid()
+    signs[tid] = wp.geometry.mesh_pseudonormal_test(mesh, faces[tid], bary[tid], offsets[tid])
+
+
+def make_tetrahedron(device):
+    points = wp.array([[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1]], dtype=wp.vec3, device=device)
+    indices = wp.array([0, 2, 1, 0, 3, 2, 0, 1, 3, 1, 2, 3], dtype=int, device=device)
+    return wp.Mesh(points, indices, support_sign_normal_with_topology=True)
+
+
+def query_mesh(mesh, points, radius=10.0):
+    points = wp.array(points, dtype=wp.vec3, device=mesh.device)
+    valid = wp.empty(len(points), dtype=int, device=mesh.device)
+    signs = wp.empty(len(points), device=mesh.device)
+    closest = wp.zeros(len(points), dtype=wp.vec3, device=mesh.device)
+    wp.launch(
+        topology_query_kernel, len(points), inputs=[mesh.id, points, radius, valid, signs, closest], device=mesh.device
+    )
+    return valid.numpy(), signs.numpy(), closest.numpy()
+
+
+def test_topology_sign_tetrahedron(test, device):
+    """Exclude unrelated nearby features from the pseudonormal sum."""
+    mesh = make_tetrahedron(device)
+    coordinates = np.linspace(-1.0, 2.1, 31, dtype=np.float32)
+    points = np.stack(np.meshgrid(coordinates, coordinates, coordinates), axis=-1).reshape(-1, 3)
+    # Keep away from the surface so all expected signs are unambiguous.
+    points = points[np.min(np.abs(np.column_stack((points, points.sum(axis=1) - 1.0))), axis=1) > 1.0e-4]
+    points = np.vstack(([[1.15, 1.2, 2.1], [0.1, 0.1, 0.1], [-1, -1, -1]], points))
+    expected = np.where(np.all(points > 0, axis=1) & (points.sum(axis=1) < 1), -1.0, 1.0)
+    for permutation in ((0, 1, 2), (1, 2, 0), (2, 0, 1)):
+        indices = mesh.indices.numpy().reshape(-1, 3)[:, permutation].copy()
+        mesh.indices.assign(indices.flatten())
+        mesh.refit()
+        valid, signs, _ = query_mesh(mesh, points)
+        np.testing.assert_array_equal(valid, 1)
+        np.testing.assert_array_equal(signs, expected)
+    legacy = wp.empty(1, device=device)
+    wp.launch(
+        legacy_query_kernel,
+        1,
+        inputs=[mesh.id, wp.array(points[:1], dtype=wp.vec3, device=device), legacy],
+        device=device,
+    )
+    test.assertEqual(legacy.numpy()[0], -1.0)
+
+
+def test_topology_sign_fans(test, device):
+    """Accumulate complete closed and boundary vertex fans from every starting face."""
+    for closed in (False, True):
+        count = 37
+        angles = np.linspace(0, 2 * np.pi if closed else 1.5 * np.pi, count, endpoint=not closed)
+        vertices = np.vstack(([0, 0, 0], np.column_stack((np.cos(angles), np.sin(angles), 0.3 * np.sin(3 * angles)))))
+        faces = np.array(
+            [[0, i + 1, (i + 1) % count + 1] for i in range(count if closed else count - 1)], dtype=np.int32
+        )
+        mesh = wp.Mesh(
+            wp.array(vertices, dtype=wp.vec3, device=device),
+            wp.array(faces.flatten(), dtype=int, device=device),
+            support_sign_normal_with_topology=True,
+        )
+        edges_a = vertices[faces[:, 1]]
+        edges_b = vertices[faces[:, 2]]
+        cross_edges = np.cross(edges_a, edges_b)
+        normals = cross_edges / np.linalg.norm(cross_edges, axis=1)[:, None]
+        corner_angles = np.arctan2(np.linalg.norm(cross_edges, axis=1), np.sum(edges_a * edges_b, axis=1))
+        normal = np.sum(normals * corner_angles[:, None], axis=0)
+        rng = np.random.default_rng(32)
+        offsets = rng.normal(size=(len(faces), 3))
+        output = wp.empty(len(faces), device=device)
+        wp.launch(
+            pseudonormal_kernel,
+            len(faces),
+            inputs=[
+                mesh.id,
+                wp.array(np.arange(len(faces)), dtype=int, device=device),
+                wp.array(np.tile([1, 0, 0], (len(faces), 1)), dtype=wp.vec3, device=device),
+                wp.array(offsets, dtype=wp.vec3, device=device),
+                output,
+            ],
+            device=device,
+        )
+        np.testing.assert_array_equal(output.numpy(), np.where(offsets @ normal >= 0, 1.0, -1.0))
+
+
+def test_topology_sign_refit(test, device):
+    """Refresh adjacency after index edits and normals after point edits in captured refits."""
+    mesh = make_tetrahedron(device)
+    positions = wp.array([[1.15, 1.2, 2.1], [0.1, 0.1, 0.1]], dtype=wp.vec3, device=device)
+    valid = wp.empty(2, dtype=int, device=device)
+    signs = wp.empty(2, device=device)
+    closest = wp.empty(2, dtype=wp.vec3, device=device)
+    # Warm up all kernels used inside the capture.
+    mesh.refit()
+    wp.launch(topology_query_kernel, 2, inputs=[mesh.id, positions, 10.0, valid, signs, closest], device=device)
+    with wp.ScopedCapture(device=device) as capture:
+        mesh.refit()
+        wp.launch(topology_query_kernel, 2, inputs=[mesh.id, positions, 10.0, valid, signs, closest], device=device)
+    mesh.indices.assign(mesh.indices.numpy().reshape(-1, 3)[[2, 0, 3, 1]].flatten())
+    wp.capture_launch(capture.graph)
+    np.testing.assert_array_equal(signs.numpy(), [1.0, -1.0])
+    expected_adjacency = wp.geometry.tri_tri_adjacency(
+        mesh.indices.reshape((-1, 3)), vertex_count=4, return_neighbor_edge_indices=False
+    )
+    actual_adjacency = wp.empty(len(mesh.indices), dtype=int, device=device)
+    wp.launch(read_adjacency_kernel, len(mesh.indices), inputs=[mesh.id, actual_adjacency], device=device)
+    np.testing.assert_array_equal(actual_adjacency.numpy(), expected_adjacency.numpy().flatten())
+    mesh.points.assign(mesh.points.numpy() + np.array([3, 0, 0]))
+    wp.capture_launch(capture.graph)
+    np.testing.assert_array_equal(signs.numpy(), [1.0, 1.0])
+    mesh.points = wp.array(mesh.points.numpy() - [3, 0, 0], dtype=wp.vec3, device=device)
+    np.testing.assert_array_equal(query_mesh(mesh, positions.numpy())[1], [1.0, -1.0])
+
+
+def test_topology_sign_thin_and_radius(test, device):
+    """Retain thin faces while respecting strict query radii and collapsed faces."""
+    points = wp.array([[0, 0, 0], [1, 0, 0], [0, 1.0e-7, 0]], dtype=wp.vec3, device=device)
+    indices = wp.array([0, 1, 2], dtype=int, device=device)
+    mesh = wp.Mesh(points, indices, support_sign_normal_with_topology=True)
+    valid, signs, closest = query_mesh(mesh, [[0.25, 2.5e-8, 1.0]], 2.0)
+    np.testing.assert_array_equal(valid, 1)
+    np.testing.assert_array_equal(signs, 1.0)
+    np.testing.assert_allclose(closest, [[0.25, 2.5e-8, 0.0]], rtol=1e-5, atol=1e-12)
+    for radius in (1.0, 0.0, -1.0):
+        np.testing.assert_array_equal(query_mesh(mesh, [[0.25, 2.5e-8, 1.0]], radius)[0], 0)
+    mesh.points.assign([[0, 0, 0], [1, 0, 0], [2, 0, 0]])
+    mesh.refit()
+    np.testing.assert_array_equal(query_mesh(mesh, [[0, 0, 1]])[0], 0)
+
+
+def test_topology_sign_gradient(test, device):
+    """Differentiate closest barycentrics in face, edge, and vertex regions."""
+    mesh = wp.Mesh(
+        wp.array([[0, 0, 0], [1, 0, 0], [0, 1, 0]], dtype=wp.vec3, device=device),
+        wp.array([0, 1, 2], dtype=int, device=device),
+        support_sign_normal_with_topology=True,
+    )
+    for position, expected in (([0.2, 0.3, 1], [1, -1, 0]), ([0.4, -1, 1], [1, 0, 0]), ([-1, -1, 1], [0, 0, 0])):
+        point = wp.array([position], dtype=wp.vec3, device=device, requires_grad=True)
+        weights = wp.zeros(1, device=device, requires_grad=True)
+        with wp.Tape() as tape:
+            wp.launch(topology_gradient_kernel, 1, inputs=[mesh.id, point, weights], device=device)
+        tape.backward(weights)
+        np.testing.assert_allclose(point.grad.numpy(), [expected], atol=1e-5)
+
+
+def test_topology_sign_diagnostics(test, device):
+    """Report missing adjacency and undefined normals without returning a valid sign."""
+    vertices = wp.array([[0, 0, 0], [1, 0, 0], [0, 1, 0]], dtype=wp.vec3, device=device)
+    for faces, support, diagnostic in (
+        ([0, 1, 2], False, "requires support_sign_normal_with_topology=True"),
+        ([0, 1, 2, 0, 2, 1], True, "undefined pseudonormal"),
+    ):
+        mesh = wp.Mesh(vertices, wp.array(faces, dtype=int, device=device), support_sign_normal_with_topology=support)
+        capture = StdOutCapture()
+        capture.begin()
+        try:
+            valid, _, _ = query_mesh(mesh, [[0.5, -1.0, 0.0]])
+            wp.synchronize_device(device)
+        finally:
+            diagnostic_output = capture.end()
+        np.testing.assert_array_equal(valid, 0)
+        test.assertIn(diagnostic, diagnostic_output)
+    empty = wp.Mesh(vertices, wp.empty(0, dtype=int, device=device), support_sign_normal_with_topology=True)
+    np.testing.assert_array_equal(query_mesh(empty, [[0, 0, 1]])[0], 0)
+
+
+def test_topology_sign_save_rejection(test, device):
+    """Reject serialization that would lose mesh adjacency."""
+    mesh = make_tetrahedron(device)
+    positions = wp.array([[0.1, 0.1, 0.1]], dtype=wp.vec3, device=device)
+    valid = wp.empty(1, dtype=int, device=device)
+    signs = wp.empty(1, device=device)
+    closest = wp.empty(1, dtype=wp.vec3, device=device)
+    wp.launch(topology_query_kernel, 1, inputs=[mesh.id, positions, 10.0, valid, signs, closest], device=device)
+    with wp.ScopedCapture(device=device, apic=True, force_module_load=False) as capture:
+        wp.launch(topology_query_kernel, 1, inputs=[mesh.id, positions, 10.0, valid, signs, closest], device=device)
+    with tempfile.TemporaryDirectory() as temporary_directory:
+        with test.assertRaisesRegex(RuntimeError, "capture_save does not support meshes with triangle adjacency"):
+            wp.capture_save(capture.graph, str(Path(temporary_directory) / "topology"))
+
+
+class TestMeshQueryPointTopology(unittest.TestCase):
+    pass
+
+
+for test_function in (
+    test_topology_sign_tetrahedron,
+    test_topology_sign_fans,
+    test_topology_sign_refit,
+    test_topology_sign_thin_and_radius,
+    test_topology_sign_gradient,
+    test_topology_sign_diagnostics,
+    test_topology_sign_save_rejection,
+):
+    add_function_test(
+        TestMeshQueryPointTopology,
+        test_function.__name__,
+        test_function,
+        devices=get_test_devices(),
+        check_output=test_function is not test_topology_sign_diagnostics,
+    )
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

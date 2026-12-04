@@ -1396,6 +1396,11 @@ bool apic_register_cpu_mesh(APICState* state, uint64_t mesh_id)
         return false;
     }
 
+    if (mesh.triangle_neighbors.data) {
+        wp::set_error_string("Warp APIC error: capture_save does not support meshes with triangle adjacency");
+        return false;
+    }
+
     uint64_t points_size = mesh.num_points * sizeof(wp::vec3);
     uint64_t indices_size = mesh.num_tris * (3 * sizeof(int));
 
@@ -1997,12 +2002,12 @@ bool apic_create_meshes(APICGraph* graph)
         if (graph->device_type == APIC_DEVICE_CPU) {
             new_mesh_id = wp_mesh_create_host(
                 points, velocities, indices, rec.num_points, rec.num_tris, rec.support_winding_number,
-                rec.bvh_constructor, nullptr, rec.bvh_leaf_size
+                rec.bvh_constructor, nullptr, rec.bvh_leaf_size, wp::array_t<int>()
             );
         } else {
             new_mesh_id = wp_mesh_create_device(
                 graph->cuda_context, points, velocities, indices, rec.num_points, rec.num_tris,
-                rec.support_winding_number, rec.bvh_constructor, nullptr, rec.bvh_leaf_size
+                rec.support_winding_number, rec.bvh_constructor, nullptr, rec.bvh_leaf_size, wp::array_t<int>()
             );
         }
 

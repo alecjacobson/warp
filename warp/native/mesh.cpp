@@ -141,11 +141,13 @@ uint64_t wp_mesh_create_host(
     int support_winding_number,
     int constructor_type,
     int* groups,
-    int bvh_leaf_size
+    int bvh_leaf_size,
+    wp::array_t<int> triangle_neighbors
 )
 {
     Mesh* m
         = new (wp_alloc_host(sizeof(Mesh), "(native:mesh)")) Mesh(points, velocities, indices, num_points, num_tris);
+    m->triangle_neighbors = triangle_neighbors;
     const bool use_cubql = (constructor_type == BVH_CONSTRUCTOR_CUBQL);
 
     m->lowers = static_cast<vec3*>(wp_alloc_host(sizeof(vec3) * num_tris, "(native:mesh)"));
@@ -169,7 +171,7 @@ uint64_t wp_mesh_create_host(
         // compute edge lengths
         sum += length(p0 - p1) + length(p0 - p2) + length(p2 - p1);
     }
-    m->average_edge_length = sum / (num_tris * 3);
+    m->average_edge_length = num_tris > 0 ? sum / (num_tris * 3) : 0.0f;
 
 #ifndef WP_DISABLE_CUBQL
     if (use_cubql) {
@@ -281,7 +283,7 @@ void wp_mesh_refit_host(uint64_t id)
 
         sum += length(p0 - p1) + length(p0 - p2) + length(p2 - p1);
     }
-    m->average_edge_length = sum / (m->num_tris * 3);
+    m->average_edge_length = m->num_tris > 0 ? sum / (m->num_tris * 3) : 0.0f;
 
     if (m->solid_angle_props) {
         // If solid angle were used, use refit solid angle
@@ -354,7 +356,8 @@ WP_API uint64_t wp_mesh_create_device(
     int support_winding_number,
     int constructor_type,
     int* groups,
-    int bvh_leaf_size
+    int bvh_leaf_size,
+    wp::array_t<int> triangle_neighbors
 )
 {
     return 0;

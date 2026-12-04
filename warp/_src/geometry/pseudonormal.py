@@ -1,0 +1,193 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Evaluate pseudonormals using the incidence of the selected closest feature."""
+
+import warp as wp
+
+
+@wp.func(inline=True)
+def _face_normal(mesh_id: wp.uint64, face: int):
+    mesh = wp.mesh_get(mesh_id)
+    a = mesh.points[mesh.indices[3 * face]]
+    b = mesh.points[mesh.indices[3 * face + 1]]
+    c = mesh.points[mesh.indices[3 * face + 2]]
+    return wp.normalize(wp.cross(b - a, c - a))
+
+
+@wp.func(inline=True)
+def mesh_pseudonormal_test(mesh_id: wp.uint64, face: int, bary: wp.vec3, offset: wp.vec3):
+    """Classify a point using the pseudonormal of its closest mesh feature.
+
+    Supply the nonnegative barycentric coordinates produced by the closest-point
+    search, preserving exact zeros for edges and vertices. Recomputing them from
+    a rounded Cartesian point can select a different feature. The mesh must have
+    been constructed with ``support_sign_normal_with_topology=True`` and must be
+    consistently oriented and vertex- and edge-manifold. Closed, nonintersecting
+    surfaces are required for inside/outside classification; on an open surface
+    the result describes the local oriented side. No geometric epsilon is used.
+
+    Args:
+        mesh_id: Mesh identifier.
+        face: Index of the closest triangle.
+        bary: Three barycentric coordinates of the closest point on ``face``.
+        offset: Query point minus the closest point, in mesh coordinates.
+
+    Returns:
+        ``-1.0`` on the inside and ``1.0`` on the outside, including a zero dot
+        product. Returns NaN with a diagnostic if the pseudonormal is undefined
+        or the adjacency fan cannot be traversed. The sign is not differentiable.
+
+    Example:
+
+        .. testcode::
+
+            import warp.geometry
+
+            @wp.kernel
+            def test_face_side(mesh_id: wp.handle, signs: wp.array[float]):
+                signs[0] = wp.geometry.mesh_pseudonormal_test(
+                    mesh_id, 0, wp.vec3(0.5, 0.25, 0.25), wp.vec3(0.0, 0.0, 1.0)
+                )
+
+            vertices = wp.array([[0, 0, 0], [1, 0, 0], [0, 1, 0]], dtype=wp.vec3)
+            faces = wp.array([0, 1, 2], dtype=wp.int32)
+            mesh = wp.Mesh(vertices, faces, support_sign_normal_with_topology=True)
+            signs = wp.zeros(1)
+            wp.launch(test_face_side, 1, inputs=[mesh.id, signs])
+            print(signs.numpy())
+
+        .. testoutput::
+
+            [1.]
+    """
+    mesh = wp.mesh_get(mesh_id)
+    if mesh.triangle_neighbors.shape[0] != mesh.indices.shape[0]:
+        wp.printf("mesh_pseudonormal_test requires support_sign_normal_with_topology=True\n")
+        return wp.nan
+    positive = int(bary[0] > 0.0) + int(bary[1] > 0.0) + int(bary[2] > 0.0)
+    normal = wp.vec3(0.0)
+    if positive == 3:
+        normal = _face_normal(mesh_id, face)
+    elif positive == 2:
+        edge = int(0)
+        if bary[1] == 0.0:
+            edge = 1
+        elif bary[2] == 0.0:
+            edge = 2
+        normal = _face_normal(mesh_id, face)
+        neighbor = mesh.triangle_neighbors[3 * face + edge]
+        if neighbor >= 0:
+            normal += _face_normal(mesh_id, neighbor)
+    elif positive == 1:
+        corner = int(0)
+        if bary[1] > 0.0:
+            corner = 1
+        elif bary[2] > 0.0:
+            corner = 2
+        vertex = mesh.indices[3 * face + corner]
+        current = face
+        previous = int(-1)
+        first_edge = (corner + 1) % 3
+        other_edge = (corner + 2) % 3
+        reversed_fan = bool(False)
+        # A manifold vertex is a cycle or a path. For a path, visit both sides
+        # of the starting triangle without counting the starting face twice.
+        for step in range(mesh.indices.shape[0] // 3):
+            local = int(0)
+            if mesh.indices[3 * current + 1] == vertex:
+                local = 1
+            elif mesh.indices[3 * current + 2] == vertex:
+                local = 2
+            a = mesh.points[vertex]
+            b = mesh.points[mesh.indices[3 * current + (local + 1) % 3]]
+            c = mesh.points[mesh.indices[3 * current + (local + 2) % 3]]
+            ab = b - a
+            ac = c - a
+            cross_edges = wp.cross(ab, ac)
+            angle = wp.atan2(wp.length(cross_edges), wp.dot(ab, ac))
+            normal += angle * wp.normalize(cross_edges)
+
+            next_face = mesh.triangle_neighbors[3 * current + (local + 1) % 3]
+            if current != face and next_face == previous:
+                next_face = mesh.triangle_neighbors[3 * current + (local + 2) % 3]
+            if current == face:
+                next_face = mesh.triangle_neighbors[3 * face + first_edge]
+            if next_face == face:
+                break
+            previous = current
+            current = next_face
+            if current == -1:
+                if reversed_fan:
+                    break
+                reversed_fan = True
+                previous = face
+                current = mesh.triangle_neighbors[3 * face + other_edge]
+                if current == -1:
+                    break
+            if step == mesh.indices.shape[0] // 3 - 1:
+                wp.printf("mesh_pseudonormal_test: invalid triangle adjacency fan\n")
+                return wp.nan
+
+    if not wp.isfinite(normal) or wp.length_sq(normal) == 0.0:
+        wp.printf("mesh_pseudonormal_test: undefined pseudonormal\n")
+        return wp.nan
+    return wp.where(wp.dot(normal, offset) >= 0.0, 1.0, -1.0)
+
+
+@wp.func(inline=True)
+def mesh_query_point_sign_normal_with_topology(id: wp.uint64, point: wp.vec3, max_dist: float):
+    """Find the closest point and classify its side using mesh topology.
+
+    The mesh must be constructed with ``support_sign_normal_with_topology=True``.
+    Triangles must be consistently oriented, vertex- and edge-manifold, with shared
+    vertices represented by shared indices. A closed, non-self-intersecting surface
+    is required for inside/outside classification. Open surfaces give a local side.
+    Triangles with zero computed squared area are excluded from the search.
+
+    The closest feature selects its incident face normals without a geometric
+    epsilon. Normals and vertex angles are evaluated at query time. Call
+    :meth:`warp.Mesh.refit` after editing points or indices. Floating-point
+    degeneracies and nearly equal distances can still affect classification.
+    Gradients of the barycentric coordinates with respect to ``point`` are
+    supported away from feature transitions; the sign is discrete.
+
+    Args:
+        id: Mesh identifier.
+        point: Query point in the mesh's local space.
+        max_dist: Strict upper bound on the distance to the closest point.
+
+    Returns:
+        A :class:`warp.MeshQueryPoint`. ``result`` is true when a face is strictly
+        closer than ``max_dist`` and its pseudonormal is defined. ``sign`` is -1
+        inside and +1 outside (including a zero dot product). ``face``, ``u`` and
+        ``v`` identify the closest point, as for :func:`warp.mesh_query_point_no_sign`.
+        Missing topology or an undefined normal emits a diagnostic and returns
+        ``result=False``. Nonpositive radii and empty meshes return no result.
+
+    Example:
+
+        .. testcode::
+
+            @wp.kernel
+            def classify_topology(mesh_id: wp.handle, signs: wp.array[float]):
+                query = wp.mesh_query_point_sign_normal_with_topology(
+                    mesh_id, wp.vec3(0.1, 0.1, 0.1), 10.0
+                )
+                signs[0] = query.sign
+
+            points = wp.array([[0,0,0], [1,0,0], [0,1,0], [0,0,1]], dtype=wp.vec3)
+            indices = wp.array([0,2,1, 0,3,2, 0,1,3, 1,2,3], dtype=wp.int32)
+            mesh = wp.Mesh(points, indices, support_sign_normal_with_topology=True)
+            signs = wp.zeros(1)
+            wp.launch(classify_topology, 1, inputs=[mesh.id, signs])
+            print(signs.numpy())
+
+        .. testoutput::
+
+            [-1.]"""
+    return wp._mesh_query_point_sign_normal_with_topology(id, point, max_dist, mesh_pseudonormal_test)
+
+
+wp._src.context.register_api_function(mesh_pseudonormal_test, module="warp.geometry", differentiable=False)
+wp._src.context.register_api_function(mesh_query_point_sign_normal_with_topology, module="warp.geometry")

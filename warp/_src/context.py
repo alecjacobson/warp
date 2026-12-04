@@ -7809,6 +7809,7 @@ class Runtime:
                 ctypes.c_int,
                 ctypes.c_void_p,
                 ctypes.c_int,
+                warp._src.types.array_t,
             ]
 
             self.core.wp_mesh_create_device.restype = ctypes.c_uint64
@@ -7823,6 +7824,7 @@ class Runtime:
                 ctypes.c_int,
                 ctypes.c_void_p,
                 ctypes.c_int,
+                warp._src.types.array_t,
             ]
 
             self.core.wp_mesh_destroy_host.argtypes = [ctypes.c_uint64]

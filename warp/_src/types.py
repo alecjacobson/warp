@@ -6800,12 +6800,14 @@ class Mesh:
         "points": _Var("points", array(dtype=vec3)),
         "velocities": _Var("velocities", array(dtype=vec3)),
         "indices": _Var("indices", array(dtype=int32)),
+        "triangle_neighbors": _Var("triangle_neighbors", array(dtype=int32)),
     }
 
     def __new__(cls, *args, **kwargs):
         instance = super().__new__(cls)
         instance.id = None
         instance._capture_retained_arrays = []
+        instance._triangle_neighbors = None
         return instance
 
     def __init__(
@@ -6817,6 +6819,7 @@ class Mesh:
         bvh_constructor: BvhConstructor | str | None = None,
         bvh_leaf_size: int | None = None,
         groups: array | None = None,
+        support_sign_normal_with_topology: builtins.bool = False,
     ):
         """Class representing a triangle mesh.
 
@@ -6843,6 +6846,13 @@ class Mesh:
               value based on the ``bvh_constructor`` will be used.
             groups: Optional array of triangle group indices of data type :class:`warp.int32`.
               Should be a 1D array with shape ``(num_tris)``.
+            support_sign_normal_with_topology: Build triangle adjacency for
+              :func:`warp.mesh_query_point_sign_normal_with_topology`. Requires indexed,
+              consistently oriented, vertex- and edge-manifold triangles. Coincident
+              vertices with different indices are not welded. Adjacency uses three
+              ``int32`` values per triangle and is rebuilt by :meth:`refit`.
+              CPU/CUDA graph replay is supported; :func:`warp.capture_save`
+              does not support meshes with this flag.
 
         Raises:
             NotImplementedError: If called during CPU graph capture, which cannot record the build. Build the mesh
@@ -6882,6 +6892,17 @@ class Mesh:
         """Whether the mesh was built with the data structures that
         :func:`warp.mesh_query_point_sign_winding_number` requires."""
         self.runtime = warp._src.context.runtime
+
+        self.support_sign_normal_with_topology = support_sign_normal_with_topology
+        self._triangle_neighbors = None
+        if support_sign_normal_with_topology:
+            from warp._src.geometry.delaunay import tri_tri_adjacency  # noqa: PLC0415
+
+            if indices.size % 3:
+                raise ValueError("Mesh indices must contain three indices per triangle")
+            self._triangle_neighbors = tri_tri_adjacency(
+                indices.reshape((-1, 3)), vertex_count=len(points), return_neighbor_edge_indices=False
+            ).flatten()
 
         if bvh_constructor is None:
             if self.device.is_cpu:
@@ -6924,6 +6945,7 @@ class Mesh:
                 bvh_constructor,
                 ctypes.c_void_p(groups.ptr) if groups else ctypes.c_void_p(0),
                 bvh_leaf_size,
+                self._triangle_neighbors.__ctype__() if self._triangle_neighbors is not None else array().__ctype__(),
             )
         else:
             self.id = self.runtime.core.wp_mesh_create_device(
@@ -6937,6 +6959,7 @@ class Mesh:
                 bvh_constructor,
                 ctypes.c_void_p(groups.ptr) if groups else ctypes.c_void_p(0),
                 bvh_leaf_size,
+                self._triangle_neighbors.__ctype__() if self._triangle_neighbors is not None else array().__ctype__(),
             )
 
         if not self.id:
@@ -6960,7 +6983,9 @@ class Mesh:
     def refit(self):
         """Refit the BVH to points.
 
-        This should be called after users modify the ``points`` data.
+        Call after modifying vertex positions or triangle indices in place. The
+        number of vertices and triangles must stay fixed. Meshes constructed with
+        ``support_sign_normal_with_topology=True`` also rebuild their adjacency.
 
         Note:
             Under a CPU graph capture the refit is recorded and re-run on replay against the
@@ -6968,12 +6993,23 @@ class Mesh:
             with :func:`warp.capture_save`.
         """
 
+        self._refit_topology()
         if self.device.is_cpu:
             self.runtime.core.wp_mesh_refit_host(self.id)
         else:
             if not self.runtime.core.wp_mesh_refit_device(self.id):
                 raise RuntimeError(f"Failed to refit mesh: {self.runtime.get_error_string()}")
             self.runtime.verify_cuda_device(self.device)
+
+    def _refit_topology(self):
+        if self._triangle_neighbors is not None:
+            from warp._src.geometry.delaunay import tri_tri_adjacency  # noqa: PLC0415
+
+            neighbors = tri_tri_adjacency(
+                self.indices.reshape((-1, 3)), vertex_count=len(self.points), return_neighbor_edge_indices=False
+            )
+            # Keep the native descriptor and captured queries pointing at the same allocation.
+            warp.copy(self._triangle_neighbors, neighbors.flatten())
 
     def _retain_assigned_arrays(self, current, new):
         """Keep the arrays an assignment swaps alive while the native mesh can still read them.
@@ -7038,6 +7074,7 @@ class Mesh:
                 f"new points' shape is {points_new.shape}, while the old points' shape is {self._points.shape}."
             )
 
+        self._refit_topology()
         if self.device.is_cpu:
             self._retain_assigned_arrays(self._points, points_new)
         self._points = points_new

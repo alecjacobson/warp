@@ -124,6 +124,11 @@ bool wp_apic_register_mesh(APICState* state, uint64_t mesh_id)
         return rid;
     };
 
+    if (mesh.triangle_neighbors.data) {
+        wp::set_error_string("Warp APIC error: capture_save does not support meshes with triangle adjacency");
+        return false;
+    }
+
     uint64_t points_size = mesh.num_points * sizeof(wp::vec3);
     uint64_t indices_size = mesh.num_tris * (3 * sizeof(int));
 
