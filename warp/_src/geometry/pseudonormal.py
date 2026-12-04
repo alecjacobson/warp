@@ -7,36 +7,48 @@ import warp as wp
 
 
 @wp.func(inline=True)
-def _face_normal(mesh_id: wp.uint64, face: int):
-    mesh = wp.mesh_get(mesh_id)
-    a = mesh.points[mesh.indices[3 * face]]
-    b = mesh.points[mesh.indices[3 * face + 1]]
-    c = mesh.points[mesh.indices[3 * face + 2]]
+def _face_normal(points: wp.array[wp.vec3], indices: wp.array[int], face: int):
+    a = points[indices[3 * face]]
+    b = points[indices[3 * face + 1]]
+    c = points[indices[3 * face + 2]]
     return wp.normalize(wp.cross(b - a, c - a))
 
 
 @wp.func(inline=True)
-def mesh_pseudonormal_test(mesh_id: wp.uint64, face: int, bary: wp.vec3, offset: wp.vec3):
+def mesh_pseudonormal_test(
+    points: wp.array[wp.vec3],
+    indices: wp.array[int],
+    triangle_neighbors: wp.array[int],
+    face: int,
+    bary: wp.vec3,
+    offset: wp.vec3,
+):
     """Classify a point using the pseudonormal of its closest mesh feature.
 
     Supply the nonnegative barycentric coordinates produced by the closest-point
     search, preserving exact zeros for edges and vertices. Recomputing them from
-    a rounded Cartesian point can select a different feature. The mesh must have
-    been constructed with ``support_sign_normal_with_topology=True`` and must be
+    a rounded Cartesian point can select a different feature. Triangles must be
     consistently oriented and vertex- and edge-manifold. Closed, nonintersecting
     surfaces are required for inside/outside classification; on an open surface
     the result describes the local oriented side. No geometric epsilon is used.
 
     Args:
-        mesh_id: Mesh identifier.
-        face: Index of the closest triangle.
+        points: Vertex positions as a one-dimensional array of ``vec3`` values.
+        indices: Flattened triangle vertex indices, with three ``int32`` values
+            per face. Each index must refer to a vertex in ``points``.
+        triangle_neighbors: Flattened ``int32`` adjacency from
+            :func:`warp.geometry.tri_tri_adjacency`, with the same length as
+            ``indices``. Entry ``3 * f + c`` is the face across the edge opposite
+            corner ``c`` of face ``f``, or -1 at a boundary.
+        face: Index of the closest triangle, in ``[0, len(indices) // 3)``.
         bary: Three barycentric coordinates of the closest point on ``face``.
         offset: Query point minus the closest point, in mesh coordinates.
 
     Returns:
         ``-1.0`` on the inside and ``1.0`` on the outside, including a zero dot
-        product. Returns NaN with a diagnostic if the pseudonormal is undefined
-        or the adjacency fan cannot be traversed. The sign is not differentiable.
+        product. Returns NaN with a diagnostic if the pseudonormal is undefined,
+        the adjacency and index lengths differ, or the adjacency fan cannot be
+        traversed. The sign is not differentiable.
 
     Example:
 
@@ -45,47 +57,52 @@ def mesh_pseudonormal_test(mesh_id: wp.uint64, face: int, bary: wp.vec3, offset:
             import warp.geometry
 
             @wp.kernel
-            def test_face_side(mesh_id: wp.handle, signs: wp.array[float]):
+            def test_face_side(
+                points: wp.array[wp.vec3], indices: wp.array[int],
+                neighbors: wp.array[int], signs: wp.array[float],
+            ):
                 signs[0] = wp.geometry.mesh_pseudonormal_test(
-                    mesh_id, 0, wp.vec3(0.5, 0.25, 0.25), wp.vec3(0.0, 0.0, 1.0)
+                    points, indices, neighbors, 0,
+                    wp.vec3(0.5, 0.25, 0.25), wp.vec3(0.0, 0.0, 1.0)
                 )
 
             vertices = wp.array([[0, 0, 0], [1, 0, 0], [0, 1, 0]], dtype=wp.vec3)
             faces = wp.array([0, 1, 2], dtype=wp.int32)
-            mesh = wp.Mesh(vertices, faces, support_sign_normal_with_topology=True)
+            neighbors = wp.geometry.tri_tri_adjacency(
+                faces.reshape((-1, 3)), vertex_count=3, return_neighbor_edge_indices=False
+            ).flatten()
             signs = wp.zeros(1)
-            wp.launch(test_face_side, 1, inputs=[mesh.id, signs])
+            wp.launch(test_face_side, 1, inputs=[vertices, faces, neighbors, signs])
             print(signs.numpy())
 
         .. testoutput::
 
             [1.]
     """
-    mesh = wp.mesh_get(mesh_id)
-    if mesh.triangle_neighbors.shape[0] != mesh.indices.shape[0]:
-        wp.printf("mesh_pseudonormal_test requires support_sign_normal_with_topology=True\n")
+    if triangle_neighbors.shape[0] != indices.shape[0]:
+        wp.printf("mesh_pseudonormal_test: triangle_neighbors must have the same length as indices\n")
         return wp.nan
     positive = int(bary[0] > 0.0) + int(bary[1] > 0.0) + int(bary[2] > 0.0)
     normal = wp.vec3(0.0)
     if positive == 3:
-        normal = _face_normal(mesh_id, face)
+        normal = _face_normal(points, indices, face)
     elif positive == 2:
         edge = int(0)
         if bary[1] == 0.0:
             edge = 1
         elif bary[2] == 0.0:
             edge = 2
-        normal = _face_normal(mesh_id, face)
-        neighbor = mesh.triangle_neighbors[3 * face + edge]
+        normal = _face_normal(points, indices, face)
+        neighbor = triangle_neighbors[3 * face + edge]
         if neighbor >= 0:
-            normal += _face_normal(mesh_id, neighbor)
+            normal += _face_normal(points, indices, neighbor)
     elif positive == 1:
         corner = int(0)
         if bary[1] > 0.0:
             corner = 1
         elif bary[2] > 0.0:
             corner = 2
-        vertex = mesh.indices[3 * face + corner]
+        vertex = indices[3 * face + corner]
         current = face
         previous = int(-1)
         first_edge = (corner + 1) % 3
@@ -93,26 +110,26 @@ def mesh_pseudonormal_test(mesh_id: wp.uint64, face: int, bary: wp.vec3, offset:
         reversed_fan = bool(False)
         # A manifold vertex is a cycle or a path. For a path, visit both sides
         # of the starting triangle without counting the starting face twice.
-        for step in range(mesh.indices.shape[0] // 3):
+        for step in range(indices.shape[0] // 3):
             local = int(0)
-            if mesh.indices[3 * current + 1] == vertex:
+            if indices[3 * current + 1] == vertex:
                 local = 1
-            elif mesh.indices[3 * current + 2] == vertex:
+            elif indices[3 * current + 2] == vertex:
                 local = 2
-            a = mesh.points[vertex]
-            b = mesh.points[mesh.indices[3 * current + (local + 1) % 3]]
-            c = mesh.points[mesh.indices[3 * current + (local + 2) % 3]]
+            a = points[vertex]
+            b = points[indices[3 * current + (local + 1) % 3]]
+            c = points[indices[3 * current + (local + 2) % 3]]
             ab = b - a
             ac = c - a
             cross_edges = wp.cross(ab, ac)
             angle = wp.atan2(wp.length(cross_edges), wp.dot(ab, ac))
             normal += angle * wp.normalize(cross_edges)
 
-            next_face = mesh.triangle_neighbors[3 * current + (local + 1) % 3]
+            next_face = triangle_neighbors[3 * current + (local + 1) % 3]
             if current != face and next_face == previous:
-                next_face = mesh.triangle_neighbors[3 * current + (local + 2) % 3]
+                next_face = triangle_neighbors[3 * current + (local + 2) % 3]
             if current == face:
-                next_face = mesh.triangle_neighbors[3 * face + first_edge]
+                next_face = triangle_neighbors[3 * face + first_edge]
             if next_face == face:
                 break
             previous = current
@@ -122,10 +139,10 @@ def mesh_pseudonormal_test(mesh_id: wp.uint64, face: int, bary: wp.vec3, offset:
                     break
                 reversed_fan = True
                 previous = face
-                current = mesh.triangle_neighbors[3 * face + other_edge]
+                current = triangle_neighbors[3 * face + other_edge]
                 if current == -1:
                     break
-            if step == mesh.indices.shape[0] // 3 - 1:
+            if step == indices.shape[0] // 3 - 1:
                 wp.printf("mesh_pseudonormal_test: invalid triangle adjacency fan\n")
                 return wp.nan
 
@@ -186,7 +203,9 @@ def mesh_query_point_sign_normal_with_topology(id: wp.uint64, point: wp.vec3, ma
         .. testoutput::
 
             [-1.]"""
-    return wp._mesh_query_point_sign_normal_with_topology(id, point, max_dist, mesh_pseudonormal_test)
+    # Bind the callable locally so its implementation participates in the kernel cache key.
+    pseudonormal_test = mesh_pseudonormal_test
+    return wp._mesh_query_point_sign_normal_with_topology(id, point, max_dist, pseudonormal_test)
 
 
 wp._src.context.register_api_function(mesh_pseudonormal_test, module="warp.geometry", differentiable=False)

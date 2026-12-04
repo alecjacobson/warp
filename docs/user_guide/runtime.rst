@@ -2769,8 +2769,10 @@ place; adjacency is rebuilt along with the BVH. The mesh retains an additional
 12 bytes per triangle for adjacency. CPU and CUDA graph replay are supported;
 saving these meshes with ``wp.capture_save()`` is currently unsupported.
 The core test can also be called directly as
-``wp.geometry.mesh_pseudonormal_test()`` with a closest face and its original
-three barycentric coordinates.
+``wp.geometry.mesh_pseudonormal_test(points, indices, triangle_neighbors, face, bary, offset)``
+without constructing a mesh. Pass flattened index and adjacency arrays, a closest
+face with its original three barycentric coordinates, and the query-minus-closest-point
+offset. Adjacency can be obtained from ``wp.geometry.tri_tri_adjacency()``.
 
 The result object returned by :func:`wp.mesh_query_ray() <warp._src.lang.mesh_query_ray>` exposes the hit distance,
 face normal, face index, and barycentric coordinates:

@@ -786,7 +786,8 @@ CUDA_CALLABLE inline bool mesh_query_point_sign_normal_with_topology(
         v = min_bary[1];
         face = min_face;
 
-        inside = pseudonormal_test(id, face, min_bary, point - min_point);
+        inside
+            = pseudonormal_test(mesh.points, mesh.indices, mesh.triangle_neighbors, face, min_bary, point - min_point);
         if (!isfinite(inside))
             return false;
 

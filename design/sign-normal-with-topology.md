@@ -18,7 +18,7 @@ Refit accepts in-place index edits without changing array sizes, so it rebuilds 
 
 The native BVH traversal minimizes squared distance and retains the winning face, Cartesian closest point, and all three barycentric coordinates together. The triangle-region calculation preserves exact zero coordinates on edges and vertices; it does not classify a reconstructed Cartesian point. Triangles with zero computed squared area are excluded, including underflow. Thin triangles are retained without a geometric sliver threshold. This is floating-point feature classification, not an exact predicate or a guarantee under degeneracy.
 
-The actual pseudonormal test is the pure Warp function `wp.geometry.mesh_pseudonormal_test`. A small public Warp wrapper passes this function to a private native query template as a statically known callable. Warp's existing callable dependency tracking includes its source in the module cache key. No code-generation changes, device function-pointer dispatch, extra kernel launch, or Python work per query are needed.
+The actual pseudonormal test is the pure Warp function `wp.geometry.mesh_pseudonormal_test(points, indices, triangle_neighbors, face, bary, offset)`. Its arrays use the mesh's existing one-dimensional storage layout, with flattened triangle indices and opposite-edge adjacency. The function can also be called without constructing a `Mesh`. A small public Warp wrapper passes this function to a private native query template as a statically known callable; the native traversal supplies its existing array descriptors. Warp's existing callable dependency tracking includes its source in the module cache key. No code-generation changes, device function-pointer dispatch, extra kernel launch, or Python work per query are needed.
 
 The test uses one unit normal for a face, the sum of the incident unit normals for an edge, and a corner-angle-weighted sum around a vertex. A vertex fan is traversed in both directions if a boundary is encountered. Corner angles use `atan2(length(cross(a,b)), dot(a,b))`, avoiding the domain error of an unclamped `acos`. Normals and angles are computed on demand. A zero or nonfinite normal emits a diagnostic and returns no valid signed query. Open surfaces yield an oriented local side; global containment requires a closed nonintersecting surface.
 
@@ -75,6 +75,31 @@ Median elapsed host wall time in milliseconds, including synchronization, from f
 | 2,451,710 | 4.2110 | 5.3792 | 0.9267 | 2.5299 |
 
 The largest mesh retains 29.4 MB of adjacency. Construction and refit also allocate temporary adjacency work arrays; 12 bytes per face describes retained storage, not peak allocation.
+
+### Passing arrays directly
+
+The core test now accepts `points`, `indices`, and `triangle_neighbors` directly, replacing its mesh-handle argument. The native query supplies array descriptors that it already owns; it neither copies array contents nor performs an additional lookup. Both the core test and its face-normal helper remain force-inlined.
+
+Compared against commit `c688f0b119fcf657204ab2a71a006e790a87b19f` using the same eight meshes and timing procedure:
+
+| Triangles | Handle interface (ms) | Array interface (ms) | Change |
+| --- | ---: | ---: | ---: |
+| 4 | 0.006118 | 0.005906 | -3.48% |
+| 228 | 0.064979 | 0.064907 | -0.11% |
+| 704 | 0.081309 | 0.081139 | -0.21% |
+| 2,364 | 0.177166 | 0.174099 | -1.73% |
+| 9,996 | 0.355318 | 0.357978 | +0.75% |
+| 35,802 | 1.242197 | 1.241955 | -0.02% |
+| 191,204 | 1.933869 | 1.933309 | -0.03% |
+| 2,451,710 | 12.771767 | 12.743855 | -0.22% |
+
+There is no material measured regression at the default block size. The largest slowdown, 0.75%, coincided with a 0.80% slowdown in unchanged parity queries; the 1.73% improvement coincided with roughly 1.4% improvements in both controls. These are sequential before/after measurements, not a precise confidence bound on the API's isolated cost. Cooperative exclusive GPU locks were held, with the same MIG visibility limitations described above. CPU throttling counters did not advance in either measurement window.
+
+CUDA 12.9.1 `ptxas` reports 65 registers per thread for the handle version and 75 for the array version, both with a 128-byte traversal stack and no register spills. Thus the estimate is approximately zero query-time cost for the measured workload, with a possible occupancy cost in different kernels or launch configurations. The comparison does not establish standalone-helper or CPU performance.
+
+The first after-change timing attempt reused an old cached kernel and was discarded. Passing the callback directly as a native builtin argument did not register its implementation as a hash dependency. The wrapper now binds the function to a local before passing it, using Warp's existing local-function dependency tracking. A CPU subprocess regression changes only the callback's return value while keeping the query kernel and wrapper fixed, verifying that cached code is invalidated. All 15 focused tests pass; removing the local binding makes the cache test fail by returning the previous callback's sign. The updated array example runs without constructing a mesh, and a fresh full-corpus run reproduced all 84 failures; all 39 saved failure-sample files also match the previous implementation, including samples excluded by the distance cutoff.
+
+The array-interface measurements and compiler comparison are retained locally under `outputs/sign-normal-topology/array-interface`, with valid measurements in `before` and `after-fresh` and accuracy results in `validation`.
 
 ### Checks and reproduction
 
