@@ -390,6 +390,8 @@ A local ffHull adapter used exact orientation for visibility, reflex and same-si
 
 For each alternative, the goal is to **demonstrate a concrete robustness gap for the proposed API or outperform the alternative at the same contract**. Make that decision per predicate, input precision, device and caller. An alternative with a narrower numeric domain still provides a performance target wherever both implementations give the required result. If a qualifying alternative matches or beats Warp, report that outcome and retain it as the target.
 
+The [Shewchuk Revisited replay](exact-predicate-revisited.md) checks the public APIs against an independent integer oracle and measures all four schedules on the original synthetic and Delaunay call streams.
+
 ### Implementations to compare
 
 | Alternative | Predicates and runs |
