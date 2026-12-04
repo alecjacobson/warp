@@ -239,24 +239,24 @@ def test_closest_edge_piercing(test, device):
 
 
 def test_closest_extreme_scales(test, device):
-    # Segment pairs must not lose accuracy when the fourth power of their length
-    # leaves the float32 range (crossing segments used to report s = 0).
+    """Stay accurate at small and large input scales."""
+    # Both queries multiply four lengths together, which bounds the float32
+    # range of lengths.
     rng = np.random.default_rng(31)
     points = rng.normal(size=(64, 4, 3))
     points[0] = [[-1, 0, 0], [1, 0, 0], [0, -1, 0], [0, 1, 0]]
-    for scale in (1e-15, 1e-12, 1e10, 1e15):
-        check_cases(test, points * scale, False, device)
     triangles = rng.normal(size=(64, 5, 3))
     triangles[0] = [[0, 0, 0], [2, 0, 0], [0, 2, 0], [0.5, 0.5, -1], [0.5, 0.5, 1]]
-    for scale in (1e-15, 1e-12, 1e10, 1e15):
+    for scale in (1e-9, 1e8):
+        check_cases(test, points * scale, False, device)
         check_cases(test, triangles * scale, True, device)
 
 
 def test_closest_mixed_segment_lengths(test, device):
-    # Normalizing v by its squared length overflows the determinant when the
-    # first segment is long and the second short, despite a well-conditioned
-    # right angle and representable squared lengths. Check absolute distance:
-    # a tolerance relative to the longest edge would hide this regression.
+    """Pair a long segment with a short one at a right angle."""
+    # The squared lengths are representable and their product is of order one,
+    # so both precisions must find the two midpoints. Check absolute distance:
+    # a tolerance relative to the longest edge would accept a wrong pair.
     for length in (1e3, 1e10, 1e15):
         first = [[-length, 0, 1], [length, 0, 1]]
         second = [[0, -1 / length, 0], [0, 1 / length, 0]]
@@ -269,8 +269,8 @@ def test_closest_mixed_segment_lengths(test, device):
 
 def test_closest_subnormal_face_denominator(test, device):
     """Keep a float32 face hit whose normal denominator is subnormal."""
-    # The rescaled squared normal is 2^-128, below the float32 normal range.
-    # Its reciprocal overflows, which used to reject the face and return an edge.
+    # The squared normal is 2^-128, below the float32 normal range. Its
+    # reciprocal overflows, so the barycentric numerators must be divided by it.
     height = 2.0**-64
     point = [0.25, height / 4, 0]
     points = [[[0, 0, 0], [1, 0, 0], [0, height, 0], point, point]]

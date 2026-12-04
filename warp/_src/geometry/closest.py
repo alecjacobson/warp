@@ -11,12 +11,8 @@ from warp._src.context import register_api_function
 
 
 @wp.func(inline=True)
-def _segment_pair_directed(p0: Any, p1: Any, q0: Any, v: Any, e: Any, w: Any, normalize: bool):
-    # The second segment is q0 + t * v, with squared length e. The line
-    # parameter s is computed from w, the direction v at the scale described
-    # below. With normalize set, w is v and is scaled here, only on the path
-    # that uses it. A caller that pairs several first segments with one v
-    # scales it once instead and clears normalize.
+def _segment_pair_directed(p0: Any, p1: Any, q0: Any, v: Any, e: Any):
+    # The second segment is q0 + t * v, with squared length e.
     zero = type(p0[0])(0.0)
     one = type(p0[0])(1.0)
     u = p1 - p0
@@ -36,17 +32,10 @@ def _segment_pair_directed(p0: Any, p1: Any, q0: Any, v: Any, e: Any, w: Any, no
         # A cross product avoids subtracting nearly equal squared dot products
         # for near-parallel segments. In particular, do not collapse short or
         # nearly parallel but nondegenerate inputs with an absolute epsilon.
-        # s is invariant to scaling v. In float32, normalize its length to
-        # reduce fourth-order products to second order. Dividing by e instead
-        # can overflow when u is much longer than v. Float64 retains the
-        # unscaled computation and its wider exponent range.
-        scaled = w
-        if normalize:
-            scaled = w * (one / wp.sqrt(e))
-        n = wp.cross(u, scaled)
+        n = wp.cross(u, v)
         denom = wp.dot(n, n)
         if denom > zero:
-            s = wp.clamp(wp.dot(wp.cross(scaled, r), n) / denom, zero, one)
+            s = wp.clamp(wp.dot(wp.cross(v, r), n) / denom, zero, one)
         t = (b * s + f) / e
         if t < zero:
             t = zero
@@ -59,9 +48,9 @@ def _segment_pair_directed(p0: Any, p1: Any, q0: Any, v: Any, e: Any, w: Any, no
 
 
 @wp.func(inline=True)
-def _segment_pair(p0: Any, p1: Any, q0: Any, q1: Any, scale_free: bool):
+def _segment_pair(p0: Any, p1: Any, q0: Any, q1: Any):
     v = q1 - q0
-    return _segment_pair_directed(p0, p1, q0, v, wp.dot(v, v), v, scale_free)
+    return _segment_pair_directed(p0, p1, q0, v, wp.dot(v, v))
 
 
 @wp.func(inline=True)
@@ -84,37 +73,29 @@ def closest_point_seg_seg(p0: wp.vec3, p1: wp.vec3, q0: wp.vec3, q1: wp.vec3):
     Derivatives at nonunique minima are branch derivatives, not unique geometric
     derivatives. No positive distance or length cutoff is applied. Inputs and
     intermediate products must be representable in the chosen precision. The
-    float32 overload rescales its direction products to reduce sensitivity to
-    input scale. Finite forward results do not guarantee finite intermediate
-    products in reverse mode, particularly at extreme scales.
+    query multiplies four input lengths together. In float32, segment lengths
+    below about 1e-10 or above about 1e9 can make those products underflow or
+    overflow, and the returned pair may then not be the closest one; use the
+    float64 overload for such inputs. Finite forward results do not guarantee
+    finite intermediate products in reverse mode, particularly at extreme scales.
     """
-    return _segment_pair(p0, p1, q0, q1, True)
+    return _segment_pair(p0, p1, q0, q1)
 
 
 @wp.func(inline=True)
 def closest_point_seg_seg(p0: wp.vec3d, p1: wp.vec3d, q0: wp.vec3d, q1: wp.vec3d):
-    return _segment_pair(p0, p1, q0, q1, False)
+    return _segment_pair(p0, p1, q0, q1)
 
 
 @wp.func(inline=True)
-def _segment_triangle(p: Any, q: Any, a: Any, b: Any, c: Any, scale_free: bool):
+def _segment_triangle(p: Any, q: Any, a: Any, b: Any, c: Any):
     zero = type(a[0])(0.0)
     one = type(a[0])(1.0)
     ab = b - a
     ac = c - a
     direction = q - p
-    # Normalize the float32 normal by a squared edge scale so that its squared
-    # norm does not grow with the fourth power of the triangle's size.
-    scale = one
-    if scale_free:
-        scale = wp.max(wp.dot(ab, ab), wp.dot(ac, ac))
-    nn = zero
-    n = type(a)(zero)
-    if scale > zero:
-        n = wp.cross(ab, ac)
-        if scale_free:
-            n = n * (one / scale)
-        nn = wp.dot(n, n)
+    n = wp.cross(ab, ac)
+    nn = wp.dot(n, n)
     if nn > zero:
         # The closest point on the segment to the supporting plane is globally
         # optimal if its projection lies in the triangle. Otherwise a closest
@@ -125,17 +106,8 @@ def _segment_triangle(p: Any, q: Any, a: Any, b: Any, c: Any, scale_free: bool):
         if slope != zero:
             t = wp.clamp(-height / slope, zero, one)
         offset = (p - a) + t * direction
-        v = zero
-        w = zero
-        if scale_free:
-            # Divide directly: nn * scale can be subnormal for very thin
-            # triangles, and its reciprocal would then overflow.
-            denominator = nn * scale
-            v = wp.dot(wp.cross(offset, ac), n) / denominator
-            w = wp.dot(wp.cross(ab, offset), n) / denominator
-        else:
-            v = wp.dot(wp.cross(offset, ac), n) / nn
-            w = wp.dot(wp.cross(ab, offset), n) / nn
+        v = wp.dot(wp.cross(offset, ac), n) / nn
+        w = wp.dot(wp.cross(ab, offset), n) / nn
         # Test the returned weight itself: v + w <= 1 can hold after rounding
         # while one - v - w is still slightly negative.
         u = one - v - w
@@ -144,13 +116,10 @@ def _segment_triangle(p: Any, q: Any, a: Any, b: Any, c: Any, scale_free: bool):
             delta = v * ab + w * ac - offset
             return t, bary, wp.dot(delta, delta)
 
-    # The three edge queries share the segment. Form its squared length and,
-    # in float32, its unit direction once instead of once per edge.
+    # The three edge queries share the segment. Form its squared length once
+    # instead of once per edge.
     length_sq = wp.dot(direction, direction)
-    scaled = direction
-    if scale_free and length_sq > zero:
-        scaled = direction * (one / wp.sqrt(length_sq))
-    s, t, best = _segment_pair_directed(a, b, p, direction, length_sq, scaled, False)
+    s, t, best = _segment_pair_directed(a, b, p, direction, length_sq)
     bary = type(a)(one - s, s, zero)
     # An edge's closest point at a triangle vertex is never strictly closer
     # than the closest point of the other edge through that vertex. Decide
@@ -158,13 +127,13 @@ def _segment_triangle(p: Any, q: Any, a: Any, b: Any, c: Any, scale_free: bool):
     # distances: the two agree to within rounding near a vertex, and letting
     # the vertex win would hide the open-edge minimum next to it. Selects keep
     # the added tests free of branches.
-    edge_s, edge_t, d2 = _segment_pair_directed(b, c, p, direction, length_sq, scaled, False)
+    edge_s, edge_t, d2 = _segment_pair_directed(b, c, p, direction, length_sq)
     take = edge_s > zero and (s == one or d2 < best)
     bary = wp.where(take, type(a)(zero, one - edge_s, edge_s), bary)
     t = wp.where(take, edge_t, t)
     best = wp.where(take, d2, best)
     # Before edge ca, the middle weight is zero only at vertex a or c.
-    edge_s, edge_t, d2 = _segment_pair_directed(c, a, p, direction, length_sq, scaled, False)
+    edge_s, edge_t, d2 = _segment_pair_directed(c, a, p, direction, length_sq)
     take = edge_s > zero and edge_s < one and (bary[1] == zero or d2 < best)
     bary = wp.where(take, type(a)(edge_s, zero, one - edge_s), bary)
     t = wp.where(take, edge_t, t)
@@ -200,17 +169,19 @@ def closest_point_seg_tri(p0: wp.vec3, p1: wp.vec3, v0: wp.vec3, v1: wp.vec3, v2
     Nonunique minima use deterministic input-order tie breaking. Derivatives
     follow the selected branch away from feature changes; they are not unique
     at ties. No geometric tolerance is applied. Inputs and intermediate products
-    must be representable in the chosen precision. The float32 overload rescales
-    its normal to reduce sensitivity to input scale. Finite forward results do
-    not guarantee finite intermediate products in reverse mode, particularly at
-    extreme scales.
+    must be representable in the chosen precision. The query multiplies four
+    input lengths together. In float32, segment or triangle edge lengths below
+    about 1e-10 or above about 1e9 can make those products underflow or
+    overflow, and the returned pair may then not be the closest one; use the
+    float64 overload for such inputs. Finite forward results do not guarantee
+    finite intermediate products in reverse mode, particularly at extreme scales.
     """
-    return _segment_triangle(p0, p1, v0, v1, v2, True)
+    return _segment_triangle(p0, p1, v0, v1, v2)
 
 
 @wp.func(inline=True)
 def closest_point_seg_tri(p0: wp.vec3d, p1: wp.vec3d, v0: wp.vec3d, v1: wp.vec3d, v2: wp.vec3d):
-    return _segment_triangle(p0, p1, v0, v1, v2, False)
+    return _segment_triangle(p0, p1, v0, v1, v2)
 
 
 register_api_function(closest_point_seg_seg, module="warp.geometry", python_callable=True, differentiable=True)

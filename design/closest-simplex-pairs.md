@@ -45,10 +45,15 @@ The segment query uses constrained line parameters with endpoint correction.
 Its line determinant is the squared cross-product norm, avoiding cancellation
 in `dot(u,u)*dot(v,v)-dot(u,v)**2` for almost parallel lines. Its residual is formed
 in a translated frame to avoid subtracting reconstructed world-space witnesses.
-For float32, the second direction is divided by its length before forming the
-cross products. This reduces fourth-order products to second order without
-changing the line parameter. Dividing by its squared length instead was rejected:
-it overflows for a long first segment and a short second segment.
+The cross products are fourth order in the input lengths, and
+`closest_point_seg_seg` leaves them unscaled in both precisions. In float32 this
+limits it to segment lengths from about 1e-10 to 1e9, the range of
+`wp.closest_point_edge_edge`. Dividing the second direction by its length first
+would widen that to about 1e-19 through 1e18 without changing the line parameter,
+but it adds a quarter to a third to the arithmetic of a general query, depending
+on the CUDA compiler version, so it was rejected. A long first segment with a
+short second one needs no scaling, since the product of their lengths stays
+representable.
 
 The triangle query first minimizes distance from the segment to the triangle's
 supporting plane. If that point's projection is inside the triangle, it attains
@@ -60,16 +65,27 @@ or reaches a triangle boundary. This also covers parallel and coplanar inputs:
 if the selected endpoint projection is outside but another portion projects
 inside, it must cross the triangle boundary. Explicitly testing the plane case
 is essential: triangle boundary tests alone miss interior piercing.
-For float32, divide the normal by the larger squared edge length and restore
-that factor in the barycentric denominator. This avoids losing valid interiors
-when the unscaled squared normal underflows or overflows. Float64 retains the
-unscaled expressions. See the [normalization review](https://github.com/alecjacobson/warp/blob/alecjacobson/closest-points-reports/reports/closest-points/normalization-review.md)
-for the measured tradeoff and Newton-specific rationale.
 
-The three edge queries share the segment's squared length and, in float32, its
-unit direction, which are formed once. `closest_point_seg_seg` still forms its
-unit direction only on the path that uses it. The three edge results are not
-ranked by squared distance alone. An edge whose
+The squared normal and the barycentric numerators of the plane case are fourth
+order in the input lengths as well, and `closest_point_seg_tri` leaves them
+unscaled in both precisions. Its float32 range is therefore the segment query's:
+segment and triangle edge lengths from about 1e-10 to 1e9. Outside that range the
+products underflow or overflow and the query can lose a valid interior, for
+example by returning a positive distance for a segment that pierces the
+triangle. Dividing the normal by the larger squared edge length and the segment
+direction by its length would widen the range to about 1e-18 through 1e18. The
+two scalings do not improve accuracy inside the narrower range and together add
+11% to 15% to the arithmetic of a query (about 7% for the direction and 4% for
+the normal), so they were rejected. Dividing the direction by its largest component
+avoids the square root but recovers only about 2%. Inputs outside the float32
+range need the float64 overload. An earlier
+[normalization review](https://github.com/alecjacobson/warp/blob/alecjacobson/closest-points-reports/reports/closest-points/normalization-review.md)
+adopted the normal scaling from a capsule kernel whose time was mostly launch
+overhead; the costs above come from a kernel that repeats the query in each
+thread.
+
+The three edge queries share the segment's squared length, which is formed
+once. The three edge results are not ranked by squared distance alone. An edge whose
 closest point is a triangle vertex is never strictly closer than the other edge
 through that vertex, but next to a vertex the two rounded squared distances agree
 to within rounding and can order either way. Those pairs are decided by the rule
@@ -94,8 +110,8 @@ Consumers must not silently assume identical gradient regularization.
 Forward and reverse computations have different intermediate ranges: finite
 forward values at extreme scales do not imply finite gradients. Scale-covariance
 tests cover parameter and squared-distance gradients from 1e-6 to 1e6 on smooth
-fixtures; the forward scale tests extend from 1e-15 to 1e15. Neither is a universal
-error or representability guarantee.
+fixtures; the forward scale tests cover 1e-9 and 1e8 for both queries. Neither
+is a universal error or representability guarantee.
 
 ### Capsule adapter
 
