@@ -4,6 +4,7 @@
   - With extras: `uv run --extra dev -m warp.tests`
   - With additional packages: `uv run --with rich script.py`
 - If `warp/bin/` is empty, build first with `build_lib.py` (or `--quick`).
+- Use CUDA 13 or newer for exact-predicate development and benchmarking on this branch. Verify Warp's NVRTC version with `wp.print_diagnostics()` and the native comparator's NVCC version with `nvcc --version`. Report both versions in head-to-head results.
 - Never use `python -c "..."` to run temporary scripts that define `@wp.kernel` functions—always write to a `.py` file because Warp's codegen calls `inspect.getsourcelines()`, which fails for code not in a file.
 - Always capitalize proper names in docstrings and error messages (NumPy, not numpy; Warp, not warp).
 - Use subscript syntax for Warp array types in annotations and overload signatures, such as `wp.array2d[float]`. Do not use factory syntax, such as `wp.array2d(dtype=float)`, unless a test specifically covers factory-style compatibility.
