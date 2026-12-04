@@ -303,8 +303,16 @@ def make_split_cooperative(name, enqueue, sites, weights, out, queue, count, dev
 
 
 def benchmark(name, kernels, n, hard, clustered, device, repeats, graph, shape, block_dim, verify):
+    dtype = wp.dtype_to_numpy(kernels[0]._wp_scalar_type_)
+    points, weights = inputs(name, n, hard, clustered, shape, dtype)
+    row = benchmark_inputs(name, kernels, points, weights, device, repeats, graph, block_dim, verify=verify)
+    return {**row, "injected": hard, "shape": shape, "clustered": clustered}
+
+
+def benchmark_inputs(name, kernels, points, weights, device, repeats, graph, block_dim, *, verify=False, signs=None):
+    """Run all schedules on resident operands. Zero repeats checks correctness only."""
     Sites, Weights, scalar, fused, enqueue, retry = kernels
-    points, weights = inputs(name, n, hard, clustered, shape, wp.dtype_to_numpy(Sites._wp_scalar_type_))
+    n = len(points)
     sites, w = wp.array(points, dtype=Sites, device=device), wp.array(weights, dtype=Weights, device=device)
     out = wp.empty(n, dtype=int, device=device)
     queue, count = wp.empty_like(out), wp.empty(1, dtype=int, device=device)
@@ -318,35 +326,33 @@ def benchmark(name, kernels, n, hard, clustered, device, repeats, graph, shape, 
         "split": partial(launch_split, enqueue, retry, sites, w, out, queue, count, device),
         "split_cooperative": partial(make_split_cooperative(name, enqueue, sites, w, out, queue, count, device), width),
     }
-    expected = None
+    expected = signs
     for key, op in ops.items():
         out.fill_(2)
         op()
+        observed = out.numpy()
         if expected is None:
-            expected = out.numpy().copy()
-            if verify:
-                verify_signs(name, points, weights, expected)
+            expected = observed.copy()
         else:
-            np.testing.assert_array_equal(out.numpy(), expected)
+            np.testing.assert_array_equal(observed, expected, err_msg=f"{name} {key} on {device}")
+        if verify and key == "scalar":
+            verify_signs(name, points, weights, observed)
         if graph:
             with wp.ScopedCapture(device=device) as capture:
                 op()
             ops[key] = lambda g=capture.graph: wp.capture_launch(g)
     queued = int(count.numpy()[0])
     retries = np.bincount(queue.numpy()[:queued] // width, minlength=math.ceil(n / width))
-    median_ms, intervals = time_operations(ops, "scalar", device, repeats)
+    median_ms, intervals = time_operations(ops, "scalar", device, repeats) if repeats else ({}, {})
     return {
         "predicate": name,
         "dtype": points.dtype.name,
         "device": str(device),
         "calls": n,
-        "oracle_checked": n if verify else 0,
-        "injected": hard,
-        "shape": shape,
+        "oracle_checked": n if verify or signs is not None else 0,
         "queued": queued,
         "block_dim": width,
         "max_retries_per_block": int(retries.max()),
-        "clustered": clustered,
         "graph": graph,
         "ms": median_ms,
         "scalar_over_variant": intervals,
