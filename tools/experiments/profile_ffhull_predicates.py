@@ -34,18 +34,38 @@ SIGN_CALLERS = {
     "hull": {"_oriented_face": 1},
 }
 HOT_KERNELS = ("init_associate", "reassociate", "label_kernel", "propose_claim", "apply_flips")
-VARIANTS = ("original", "guarded", "roundtrip", "filter_only", "outlined", "cone_dispatch")
+VARIANTS = ("original", "guarded", "roundtrip", "filter_only", "outlined", "cone_dispatch", "direct_fp64")
 
 
 def make_side(orient3d, variant, counter_address):
     """Specialize the downstream sign adapter once when the copied package imports."""
-    count = variant == "count"
+    count = variant in ("count", "count_fp64")
     address = wp.uint64(counter_address)
     if count:
         # The profiling run owns the device buffer through the final readback.
         @wp.func_native("atomicAdd(reinterpret_cast<unsigned long long*>(ptr) + bucket, 1ULL);")
         def bump(ptr: wp.uint64, bucket: int):
             pass
+
+    if variant in ("direct_fp64", "count_fp64"):
+
+        @wp.func(module=orient3d.module)
+        def direct(a: wp.vec3d, b: wp.vec3d, c: wp.vec3d, d: wp.vec3d):
+            if wp.static(count):
+                filtered = geo.orient3d_fast_filter(a, b, c, d)
+                sign = filtered.sign
+                if filtered.status == int(geo.PredicateStatus.UNCERTAIN):
+                    bump(address, 2)
+                    sign = geo.orient3d_slow_expansion(a, b, c, d)
+                else:
+                    bump(address, 1)
+                raw = orient3d(a, b, c, d)
+                if sign != int(raw > wp.float64(0.0)) - int(raw < wp.float64(0.0)):
+                    bump(address, 3)
+                return wp.float64(sign)
+            return wp.float64(geo.orient3d(a, b, c, d))
+
+        return direct
 
     @wp.func(module=orient3d.module, inline=False if variant == "outlined" else None)
     def guarded(a: wp.vec3d, b: wp.vec3d, c: wp.vec3d, d: wp.vec3d):
@@ -130,7 +150,7 @@ def make_variant(source, dest, variant, counters):
         src = "".join(lines)
         if module == "predicates":
             start = src.index("@wp.func\ndef " + ("raw_cone" if variant == "cone_dispatch" else "in_cone("))
-            address = counters.ptr if variant == "count" else 0
+            address = counters.ptr if variant in ("count", "count_fp64") else 0
             bind = (
                 "from tools.experiments.profile_ffhull_predicates import make_side\n"
                 f"side = make_side(orient3d, {variant!r}, {address})\n\n"
@@ -170,6 +190,8 @@ def main():
         "--bunny", action="store_true", help="Include the mesh from Warp's bunny.usd (requires usd-core)"
     )
     parser.add_argument("--mode", choices=("time", "count", "profile", "warmup"), default="time")
+    parser.add_argument("--variants", choices=VARIANTS, nargs="+", default=VARIANTS)
+    parser.add_argument("--gaussian-fp64", action="store_true", help="Also run the Gaussian before rounding it to FP32")
     parser.add_argument("--repeats", type=int, default=31)
     args = parser.parse_args()
     if args.repeats < 2:
@@ -190,11 +212,14 @@ def main():
         stage = Usd.Stage.Open(str(Path(get_asset_directory()) / "bunny.usd"))
         mesh = UsdGeom.Mesh(stage.GetPrimAtPath("/root/bunny"))
         clouds["bunny"] = np.asarray(mesh.GetPointsAttr().Get())
-    clouds["gaussian"] = np.random.default_rng(701).normal(size=(8192, 3)).astype(np.float32)
-    counters = wp.zeros(3, dtype=wp.uint64, device=device)
+    gaussian = np.random.default_rng(701).normal(size=(8192, 3))
+    clouds["gaussian"] = gaussian.astype(np.float32)
+    if args.gaussian_fp64:
+        clouds["gaussian_fp64"] = gaussian
+    counters = wp.zeros(4, dtype=wp.uint64, device=device)
     with tempfile.TemporaryDirectory() as tmp:
         sys.path.insert(0, tmp)
-        variants = ("count",) if args.mode == "count" else VARIANTS
+        variants = ("count", "count_fp64") if args.mode == "count" else dict.fromkeys(("original", *args.variants))
         modules = {v: make_variant(args.ffhull, Path(tmp), v, counters) for v in variants}
         for name, points in clouds.items():
             truth = np.unique(points[ConvexHull(points).vertices], axis=0)
@@ -204,11 +229,17 @@ def main():
                 faces = run()
                 np.testing.assert_array_equal(np.unique(points[np.unique(faces)], axis=0), truth)
                 if args.mode == "count":
-                    misses, certified, expanded = map(int, counters.numpy())
-                    print(
-                        json.dumps({"cloud": name, "fp64": misses, "certified": certified, "expanded": expanded}),
-                        flush=True,
-                    )
+                    misses, certified, expanded, mismatches = map(int, counters.numpy())
+                    stats = {
+                        "cloud": name,
+                        "variant": v,
+                        "raw_fp64": misses,
+                        "certified": certified,
+                        "expanded": expanded,
+                    }
+                    if v == "count_fp64":
+                        stats["raw_sign_disagreements"] = mismatches
+                    print(json.dumps(stats), flush=True)
                 if args.mode == "profile":
                     times = kernel_profile(modules[v], points, device)
                     print(json.dumps({"cloud": name, "variant": v, **times}), flush=True)
