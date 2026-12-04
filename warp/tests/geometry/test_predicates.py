@@ -101,13 +101,34 @@ def _cases(dim, lifted, weighted, dtype=np.float32):
         sites[13] = np.array(
             [[-0.55, 1.7, -0.12], [-0.15, 2, 0.12], [-0.55, 1.7, 0.12], [-0.15, 2, -0.12]], dtype=np.float32
         )
-        # Cancellation immediately above and below the exponent certificate's
-        # acceptance threshold, at both ends of its permitted scale range.
+    if not lifted:
+        # Place a cancelling determinant within one input ulp of the exponent
+        # threshold, just inside and outside both ends of its scale window.
+        if dtype == np.float64 and dim == 3:
+            exponents = (-86, -85, 84, 85)
+        else:
+            limit = (40 if dtype == np.float32 else 256) // dim
+            exponents = (-limit - 2, -limit - 1, limit - 1, limit)
+        margin = (17 if dim == 2 else 16) if dtype == np.float32 else 40
+        threshold = dtype(1 + 2.0 ** (dim - margin))
         boundary = []
-        for exponent in (-86, -85, 84, 85):
-            for y in (np.nextafter(1 + 2.0**-37, 1.0), 1 + 2.0**-37, np.nextafter(1 + 2.0**-37, 2.0)):
-                tetra = np.ldexp([[1, 1, 0], [1, y, 0], [0, 0, 1], [0, 0, 0]], exponent)
-                boundary.extend((tetra, tetra[[1, 0, 2, 3]]))
+        for exponent in exponents:
+            for y in (np.nextafter(threshold, dtype(1)), threshold, np.nextafter(threshold, dtype(2))):
+                simplex = np.vstack((np.eye(dim, dtype=dtype), np.zeros(dim, dtype=dtype)))
+                simplex[0, 1], simplex[1, :2] = 1, [1, y]
+                simplex = np.ldexp(simplex, exponent)
+                boundary.extend((simplex, simplex[[1, 0, *range(2, dim + 1)]]))
+        sites = np.concatenate((sites, boundary))
+        weights = np.pad(weights, ((0, len(boundary)), (0, 0)))
+    elif dtype == np.float32 and dim == 2 and not weighted:
+        # For this square the determinant magnitude is y*(y-1).
+        # With 1 < y < 2, the native certificate's threshold is 2^-11.
+        y = dtype(0.5 + math.sqrt(0.25 + 2.0**-11))
+        boundary = []
+        for exponent in (-12, -11, 9, 10):
+            for height in (np.nextafter(y, dtype(1)), y, np.nextafter(y, dtype(2))):
+                square = np.ldexp(np.array([[1, 0], [0, 1], [0, 0], [1, height]], dtype=dtype), exponent)
+                boundary.extend((square, square[[1, 0, 2, 3]]))
         sites = np.concatenate((sites, boundary))
         weights = np.pad(weights, ((0, len(boundary)), (0, 0)))
     return sites, weights

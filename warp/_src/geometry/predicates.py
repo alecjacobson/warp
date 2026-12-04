@@ -10,6 +10,7 @@ from warp._src.context import register_api_function
 from warp._src.geometry._predicate_math import (
     PredicateEstimate,
     PredicateFilterResult,
+    _make_exponent_sign,
     _make_operations,
     _orient3d_exponent_certificate,
 )
@@ -30,6 +31,8 @@ def _public_predicate(predicate):
 
 _orient2d = _make_operations("orient2d", 2, lifted=False, weighted=False)
 _orient2d_f64 = _make_operations("orient2d_f64", 2, lifted=False, weighted=False, dtype=wp.float64)
+_orient2d_sign = _make_exponent_sign("orient2d", 2, wp.float32, _orient2d)
+_orient2d_sign_f64 = _make_exponent_sign("orient2d", 2, wp.float64, _orient2d_f64)
 
 
 @wp.func
@@ -59,13 +62,13 @@ def orient2d(a: wp.vec2, b: wp.vec2, c: wp.vec2) -> wp.int32:
         result = wp.map(geo.orient2d, a, b, c).numpy()
         assert result[0] == 1
     """
-    return _orient2d.sign(_pack_orient2d(a, b, c))
+    return _orient2d_sign(_pack_orient2d(a, b, c))
 
 
 @_public_predicate
 @wp.func
 def orient2d(a: wp.vec2d, b: wp.vec2d, c: wp.vec2d) -> wp.int32:
-    return _orient2d_f64.sign(_pack_orient2d(a, b, c))
+    return _orient2d_sign_f64(_pack_orient2d(a, b, c))
 
 
 @wp.func
@@ -244,6 +247,7 @@ def orient2d_cooperative(a: wp.vec2d, b: wp.vec2d, c: wp.vec2d, active: bool) ->
 
 _orient3d = _make_operations("orient3d", 3, lifted=False, weighted=False)
 _orient3d_f64 = _make_operations("orient3d_f64", 3, lifted=False, weighted=False, dtype=wp.float64)
+_orient3d_sign = _make_exponent_sign("orient3d", 3, wp.float32, _orient3d)
 
 
 @wp.func
@@ -274,7 +278,7 @@ def orient3d(a: wp.vec3, b: wp.vec3, c: wp.vec3, d: wp.vec3) -> wp.int32:
         result = wp.map(geo.orient3d, a, b, c, d).numpy()
         assert result[0] == -1
     """
-    return _orient3d.sign(_pack_orient3d(a, b, c, d))
+    return _orient3d_sign(_pack_orient3d(a, b, c, d))
 
 
 @_public_predicate
@@ -480,6 +484,7 @@ def orient3d_cooperative(a: wp.vec3d, b: wp.vec3d, c: wp.vec3d, d: wp.vec3d, act
 
 _incircle = _make_operations("incircle", 2, lifted=True, weighted=False)
 _incircle_f64 = _make_operations("incircle_f64", 2, lifted=True, weighted=False, dtype=wp.float64)
+_incircle_sign = _make_exponent_sign("incircle", 2, wp.float32, _incircle, lifted=True)
 
 
 @wp.func
@@ -510,7 +515,7 @@ def incircle(a: wp.vec2, b: wp.vec2, c: wp.vec2, q: wp.vec2) -> wp.int32:
         result = wp.map(geo.incircle, a, b, c, q).numpy()
         assert result[0] == 1
     """
-    return _incircle.sign(_pack_incircle(a, b, c, q))
+    return _incircle_sign(_pack_incircle(a, b, c, q))
 
 
 @_public_predicate
