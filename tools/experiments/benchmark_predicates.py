@@ -260,6 +260,13 @@ def benchmark_flags(name, n, hard, clustered, device, repeats, shape, block_dim,
         }
 
 
+def launch_split(enqueue, retry, sites, weights, out, queue, count, device):
+    count.zero_()
+    args = [sites, weights, out, queue, count]
+    wp.launch(enqueue, dim=out.shape[0], inputs=args, device=device)
+    wp.launch(retry, dim=queue.shape[0], inputs=args, device=device)
+
+
 def benchmark(name, kernels, n, hard, clustered, device, repeats, graph, shape, block_dim, verify):
     Sites, Weights, scalar, fused, enqueue, retry = kernels
     points, weights = inputs(name, n, hard, clustered, shape)
@@ -268,17 +275,12 @@ def benchmark(name, kernels, n, hard, clustered, device, repeats, graph, shape, 
     queue, count = wp.empty_like(out), wp.empty(1, dtype=int, device=device)
     width = block_dim if device.is_cuda else 1
 
-    def split():
-        count.zero_()
-        wp.launch(enqueue, dim=n, inputs=[sites, w, out, queue, count], device=device)
-        wp.launch(retry, dim=n, inputs=[sites, w, out, queue, count], device=device)
-
     ops = {
         "scalar": lambda: wp.launch(scalar, dim=n, inputs=[sites, w, out], device=device),
         "cooperative": lambda: wp.launch_tiled(
             fused, dim=math.ceil(n / width), block_dim=width, inputs=[sites, w, out], device=device
         ),
-        "split": split,
+        "split": partial(launch_split, enqueue, retry, sites, w, out, queue, count, device),
     }
     expected = None
     for key, op in ops.items():

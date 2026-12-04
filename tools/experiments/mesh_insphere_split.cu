@@ -8,9 +8,12 @@ namespace pr = pc::predicates;
 
 namespace {
 
-constexpr auto predicate = pr::Predicate::insphere;
+#ifndef WARP_BENCH_PREDICATE
+#define WARP_BENCH_PREDICATE insphere
+#endif
+constexpr auto predicate = pr::Predicate::WARP_BENCH_PREDICATE;
 constexpr unsigned int blocks = 32;
-constexpr unsigned int lanes = 4;
+constexpr unsigned int lanes = predicate == pr::Predicate::orient2d ? 2 : 4;
 constexpr unsigned int threads = 128;
 using Workspace = pr::Workspace<predicate>;
 
@@ -36,7 +39,7 @@ __global__ void unpack_signs(size_t n, const double* det, int* out)
 
 extern "C" size_t split_workspace_bytes() { return blocks * (32 / lanes) * sizeof(Workspace); }
 
-extern "C" cudaError_t split_insphere(
+extern "C" cudaError_t split_predicate(
     unsigned int n,
     const float* sites,
     int* signs,

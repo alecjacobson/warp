@@ -442,26 +442,43 @@ For weighted sphere the driver reports 122 registers per thread for both the 256
 
 #### Native CUDA benchmark with Nick Leaf
 
-With **NVRTC 13.2 for Warp and NVCC 13.2.78 for Nick**, Nick’s split driver was **1.38× faster than 64-lane cooperative Warp and 3.92× faster than scalar Warp** on 8,192 unweighted `insphere` calls. Both started with the same resident FP32 sites. Nick’s timing includes packing FP64 columns, resetting the queue, filtering, expanding the 82 scattered nonzero residuals, and writing int32 signs. All four implementations matched an independent rational determinant on every input.
+With **NVRTC 13.2 for Warp and NVCC 13.2.78 for Nick**, Nick’s split driver was **4.56× faster than Warp’s unfused two-pass driver** and **1.38× faster than 64-lane cooperative Warp** on 8,192 unweighted `insphere` calls with 82 scattered nonzero residuals. All five implementations matched an independent rational determinant on every input.
 
-Each of 31 paired rounds timed all four warmed implementations in randomized order, including stream completion. Times are median microseconds per batch. The speedup is the median paired Warp time divided by Nick’s time. Both compilers targeted `sm_120`. Warp used its default caller options and a fresh kernel cache. Native implicit contraction was disabled as required by Nick’s headers. The GPU was reserved exclusively, and the four-core CPU cgroup recorded zero throttling during the matched run.
+Each of 31 paired rounds timed the five warmed implementations in randomized order, including stream completion. Both split paths start with the same resident FP32 sites, reuse their buffers, clear their device counters and scatter exact int32 signs. Warp filters all 8,192 queries and enqueues the uncertain indices. Its second kernel launches over the queue capacity and runs one scalar `insphere_slow_expansion` per queued index. Nick’s timing includes packing FP64 columns, filtering, a fixed grid of 32 blocks with four lanes cooperating per queued sphere, and converting the output to signs. Both queued exactly 82 indices. Neither reads the queue length back to the host between kernels.
 
-| Implementation | Median µs per 8,192 calls | Nick’s speedup (95% interval) |
+| Implementation | Median µs per 8,192 calls | Nick’s speedup (95% paired interval) |
 | --- | ---: | ---: |
 | Nick Leaf, split CUDA driver | 81.7 | baseline |
-| Warp scalar | 320.0 | 3.92× (3.88–3.95) |
-| Warp cooperative, 32 lanes | 145.4 | 1.78× (1.77–1.79) |
-| Warp cooperative, 64 lanes | 113.1 | 1.38× (1.37–1.39) |
+| Warp unfused, filter + scalar expansion | 374.5 | 4.56× (4.52–4.62) |
+| Warp scalar | 321.7 | 3.93× (3.89–3.96) |
+| Warp cooperative, 32 lanes | 145.3 | 1.78× (1.76–1.79) |
+| Warp cooperative, 64 lanes | 113.2 | 1.38× (1.37–1.40) |
 
-**Effect of the native compiler.** With Warp fixed at NVRTC 13.2, rebuilding Nick’s driver with NVCC 13.4.92 reduced its median time to 63.9 µs. In that run 64-lane Warp took 113.4 µs and scalar Warp took 321.7 µs. Nick’s paired speedups were 1.77× (95% interval 1.75–1.79) and 5.02× (4.97–5.05) respectively. All 8,192 signs again matched the oracle. The CPU cgroup recorded one throttled period, totaling 0.077 ms over the run.
+##### Split against split
 
-Run the head-to-head from the Warp checkout with Nick’s `sewchuck-bench-cleanup` sources. The runner builds the adapter in a temporary directory and reports both compiler versions, the number of queued cases, timings and paired intervals. [Benchmark runner](../tools/experiments/compare_mesh_insphere.py) · [CUDA adapter](../tools/experiments/mesh_insphere_split.cu)
+The ratio below is paired Warp split time divided by Nick’s split time. Values above one favor Nick. On rotated sphere ties, Warp’s filter certified every zero while Nick’s filter queued 82 expansions. All signs matched the oracle on every batch.
+
+| Predicate and 1% mixture | Warp queued | Nick queued | Warp split (µs) | Nick split (µs) | Warp split / Nick split (95% interval) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `orient2d`, nonzero residuals | 82 | 82 | 29.6 | 28.3 | 1.08× (1.05–1.10) |
+| `orient3d`, nonzero residuals | 82 | 82 | 38.0 | 39.0 | 0.98× (0.97–0.99) |
+| `incircle`, nonzero residuals | 82 | 82 | 45.5 | 45.2 | 1.02× (1.00–1.03) |
+| `insphere`, nonzero residuals | 82 | 82 | 374.5 | 81.7 | 4.56× (4.52–4.62) |
+| `insphere`, rotated ties | 0 | 82 | 30.7 | 42.2 | 0.72× (0.72–0.73) |
+
+Both compilers targeted `sm_120`. Warp used its default caller options and a CUDA 13.2 kernel cache. Native implicit contraction was disabled as required by Nick’s headers. Each run held an exclusive GPU reservation. The four-core CPU cgroup recorded 2.085 ms of throttling over the full `insphere` residual run and 8.003 ms over the `orient2d` run, including compilation and verification. It recorded zero over the other split comparisons.
+
+**Effect of the native compiler.** With Warp fixed at NVRTC 13.2, rebuilding Nick’s driver with NVCC 13.4.92 gave 64.0 µs for Nick, 375.1 µs for unfused Warp and 113.1 µs for 64-lane cooperative Warp on the nonzero sphere residuals. Nick’s paired speedups were 5.86× (95% interval 5.81–5.90) and 1.76× (1.76–1.77) respectively. Both filters queued 82 cases and all 8,192 signs matched the oracle.
+
+Run the head-to-head from the Warp checkout with Nick’s `sewchuck-bench-cleanup` sources. Select `--predicate orient2d`, `orient3d`, `incircle` or `insphere`. Use `--shape rotated` for the lattice ties. The runner reports both compiler versions, both queue counts, timings and paired intervals. [Benchmark runner](../tools/experiments/compare_mesh_insphere.py) · [CUDA adapter](../tools/experiments/mesh_insphere_split.cu)
 
 ```sh
-uv run -m tools.experiments.compare_mesh_insphere --mesh-experiments /path/to/mesh-experiments --nvcc /path/to/cuda-13.2/bin/nvcc --verify
+uv run -m tools.experiments.compare_mesh_insphere --predicate insphere --mesh-experiments /path/to/mesh-experiments --nvcc /path/to/cuda-13.2/bin/nvcc --verify
 ```
 
-**Four-predicate comparison with both compilers at 13.2.** Median microseconds per 8,192 calls with 1% scattered residuals, 15 randomized paired rounds. The first five timing columns start with the same FP32 array-of-structures data. Native fused and split include conversion to FP64 columns and conversion back to integer signs. The prepacked column uses resident FP64 columns. Warp’s collective uses 32 lanes. The native scalar callable used 1,024 grid-stride workers, each with a global workspace. The native drivers used 32 blocks, with fused group widths 2, 8, 8 and 16 and split fallback widths 2, 4, 4 and 4 in row order. Every implementation matched the rational oracle on each timed input. Nick’s scalar, fused and split drivers also passed the 67-case regression corpus per predicate.
+##### Four-predicate comparison with both compilers at 13.2
+
+Median microseconds per 8,192 calls with 1% scattered residuals, 15 randomized paired rounds. The first five timing columns start with the same FP32 array-of-structures data. Native fused and split include conversion to FP64 columns and conversion back to integer signs. The prepacked column uses resident FP64 columns. Warp’s collective uses 32 lanes. The native scalar callable used 1,024 grid-stride workers, each with a global workspace. The native drivers used 32 blocks, with fused group widths 2, 8, 8 and 16 and split fallback widths 2, 4, 4 and 4 in row order. Every implementation matched the rational oracle on each timed input. Nick’s scalar, fused and split drivers also passed the 67-case regression corpus per predicate.
 
 | Predicate | Warp scalar | Warp collective | Native scalar | Native fused | Native split | Native split prepacked | Warp scalar / native split (95% interval) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
