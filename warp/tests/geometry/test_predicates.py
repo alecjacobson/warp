@@ -1,29 +1,15 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-import itertools
 import math
 import unittest
-from fractions import Fraction
 
 import numpy as np
 
 import warp as wp
 import warp.geometry as geo
+from warp.tests.geometry._predicate_reference import rational_determinant
 from warp.tests.unittest_utils import add_function_test, get_test_devices
-
-
-def _oracle(points, weights, lifted):
-    coords = [[Fraction(float(x)) for x in row] for row in points]
-    rows = [[x - y for x, y in zip(p, coords[-1], strict=True)] for p in coords[:-1]]
-    if lifted:
-        for i, row in enumerate(rows):
-            row.append(sum(x * x for x in row) - Fraction(float(weights[i])) + Fraction(float(weights[-1])))
-    det = Fraction(0)
-    for perm in itertools.permutations(range(len(rows))):
-        parity = sum(a > b for a, b in itertools.combinations(perm, 2))
-        det += (-1) ** parity * math.prod(row[j] for row, j in zip(rows, perm, strict=True))
-    return det
 
 
 def _cases(dim, lifted, weighted):
@@ -155,7 +141,7 @@ def _check_family(test, device, predicate, dim, lifted, weighted, fast_math, fus
         outputs=[results, values],
         device=device,
     )
-    exact = np.array([float(_oracle(p, w, lifted)) for p, w in zip(sites, weights, strict=True)])
+    exact = np.array([float(rational_determinant(p, w, lifted)) for p, w in zip(sites, weights, strict=True)])
     signs = np.sign(exact).astype(np.int32)
     data = results.numpy()
     np.testing.assert_array_equal(data[len(sites) :, 2], np.zeros(len(data) - len(sites), dtype=np.int32))
