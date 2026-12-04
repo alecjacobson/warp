@@ -81,7 +81,7 @@ class DeviceBucketedCG:
     storage; upstream CG internal workspaces remain distinct per bucket. Public
     for_width variants retain independent adapter storage. Stats count
     scheduled vector iterations, including padding within the selected bucket.
-    `usage[:-1]` counts calls per bucket; `usage[-1]` sums active RHSs. Omitted
+    ``usage[:-1]`` counts calls per bucket; ``usage[-1]`` sums active RHSs. Omitted
     rows receive zero correction, but remain in the outer Ritz basis. This is
     residual-based soft locking, not a certificate of the requested spectrum.
     """
