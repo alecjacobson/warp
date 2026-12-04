@@ -3,7 +3,7 @@
 
 # Exact geometric predicates in Warp
 
-**Status.** The finite-FP32 API is implemented on this branch. See the [public API](#proposed-api), [implemented arithmetic](#implemented-arithmetic) and [measurements](#measurements).
+**Status.** The finite-FP32 API is implemented on this branch. See the [public API](#proposed-api), [implemented arithmetic](#implemented-arithmetic) and [measurements](#measurements), including the [caller compiler-flag timings](#caller-compiler-flag-timings) and [head-to-head with Nick Leaf](#native-cuda-benchmark-with-nick-leaf).
 
 **Related issues**: [GH-2150, intersection predicates and constructions](https://github.com/NVIDIA/warp/issues/2150) and [GH-2497, function-local floating-point options][func-fp-issue]
 
@@ -269,7 +269,7 @@ For a finite-FP32 prototype, every coordinate widens exactly to binary64, lies o
 
 **Caller contract.** The proposed `@wp.func(fuse_fp=False, fast_math=False)` on `orient3d` takes precedence over the calling kernel for both options. For the same finite input coordinates, the scalar and cooperative predicates must return the same exact sign under all four combinations of the caller's flags. The kernel uses its own settings to compute arguments before the call and to continue its work after the call. The caller can use the ordinary predicate API without setting either flag.
 
-**Current probe.** Warp enables floating-point contraction by default. This lets the compiler evaluate `a*b + c` as a fused multiply-add, rounding the entire expression once. The expansion in the probe assumes specific intermediate roundings when it recovers the low part of a product. The probe sets `fast_math=False, fuse_fp=False` for its own calling kernel. Anyone embedding that prototype helper in a new kernel must apply those options to the kernel's compilation module. An imported `@wp.func` is compiled with its caller, even with `inline=False`. [Warp compilation options][options] · [Warpower arithmetic contract][wp-contract]
+**Earlier floating-point expansion prototype.** The implemented integer fallback places no compiler-option requirements on the caller. Warp enables floating-point contraction by default. This lets the compiler evaluate `a*b + c` as a fused multiply-add, rounding the entire expression once. The expansion in the probe assumes specific intermediate roundings when it recovers the low part of a product. The probe sets `fast_math=False, fuse_fp=False` for its own calling kernel. Anyone embedding that prototype helper in a new kernel must apply those options to the kernel's compilation module. An imported `@wp.func` is compiled with its caller, even with `inline=False`. [Warp compilation options][options] · [Warpower arithmetic contract][wp-contract]
 
 An explicit FMA would also be useful inside a strict predicate. Given a separately rounded product `hi = a * b`, a correctly rounded `fma(a, b, -hi)` recovers its exact residual when that residual is representable and the product is finite. The probe uses split products today. A future Warp FMA primitive would let us compare the two transforms under the same range proof with automatic contraction disabled.
 
@@ -377,7 +377,38 @@ The 84 CPU and CUDA unit tests exercise all four combinations of caller `fast_ma
 
 **Batch setup.** Timings use 8,192 calls unless specified. Ordinary sites and weights come from a seeded Gaussian generator. A 1% mixture replaces 82 scattered calls. `rotated` uses randomly translated and power-of-two-scaled lattice circles or spheres, and coplanar or collinear sites for orientation. `residual` displaces a planar or spherical query by `±2^-149` to demand opposite nonzero signs. `box` exercises the alternative lift on rectangular and cuboid corners. Measurements include the launch or host-call boundary, reductions to a sign, queue reset and scatter where applicable. Buffers are reused. CUDA times include stream completion. Runs alternate after warmup. The confidence intervals are percentile bootstraps of paired median time ratios. The GPU is an RTX PRO 6000 Blackwell Server Edition MIG 1g.24gb, SM 120, with Warp NVRTC 12.9 and driver 13.2. CPU runs use a single thread on an AMD EPYC 9B45 in a four-CPU-quota cgroup. During the pinned native CPU comparison the cgroup recorded 0 throttled periods and 0.0 ms of throttled CPU time.
 
-**Native CPU comparisons.** Median microseconds per batch with 1% residuals. The ratio is the fastest listed alternative's time divided by scalar Warp time. Each alternative matched the rational regression corpus in its applicable domain. The original C predicates accepted binary64 widenings of the source FP32 bits. Revisited used main `a3a316f2`, D and C filters from `35c2fa4e` with main as their exact continuation, and integer routing from `64a71bed`. C includes computing the narrowing origin for each call. CGAL 5.4 used its exact-predicates/inexact-constructions kernel on nonsingular defining simplices. Nick's host scalar used the uploaded `pc_shewchuk.cuh`, SHA-256 prefix `e820cbcc1240`. These procedure timings include the reference API's input conversion. [Revisited][cpp-ledger] · [CPU filter experiment][cpp-float] · [CGAL][cgal-kernel]
+#### Caller compiler-flag timings
+
+The original scheduling and native-comparison tables use Warp’s defaults, `fast_math=False, fuse_fp=True`. The [arithmetic](#implemented-arithmetic) preserves signs under all four settings. The FP64 filter’s error bound allows either one or two roundings for a multiply-add, subnormal FP32 inputs are widened from their bits, and the uncertain path computes the sign in integer arithmetic. This guarantee applies to the coordinate and weight bits that reach the predicate. Caller arithmetic that computes those inputs can itself change with compiler settings.
+
+The following CUDA experiment varies the calling kernel’s options with the input bits, launch shape and implementation fixed. Values are median µs per 8,192 calls. Each of 31 paired rounds timed one warm graph replay of 16 consecutive launches per configuration in seeded random order, including synchronization, then divided by 16. The `1%` rows contain 82 scattered nonzero residuals. All configurations returned the same signs. The CPU quota was four cores, with no cgroup throttling during these runs. [Flag benchmark](../tools/experiments/benchmark_predicates.py)
+
+| Predicate and schedule | Residuals | Both off | Fusion only (default) | Fast math only | Both on |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `orient2d` scalar | 0% | 3.37 | 3.29 | 3.38 | 3.30 |
+| `orient2d` scalar | 1% | 5.06 | 4.99 | 5.07 | 4.99 |
+| `incircle` scalar | 0% | 5.42 | 4.77 | 5.43 | 4.78 |
+| `incircle` scalar | 1% | 26.65 | 26.00 | 26.64 | 25.91 |
+| `incircle_weighted` scalar | 0% | 6.26 | 5.64 | 6.24 | 5.59 |
+| `incircle_weighted` scalar | 1% | 35.20 | 34.57 | 35.21 | 34.39 |
+| `orient3d` scalar | 0% | 5.25 | 4.96 | 5.24 | 4.97 |
+| `orient3d` scalar | 1% | 13.75 | 13.40 | 13.68 | 13.40 |
+| `insphere` scalar | 0% | 9.54 | 7.59 | 9.45 | 7.53 |
+| `insphere` cooperative (32 lanes) | 0% | 7.96 | 6.70 | 7.97 | 6.74 |
+| `insphere` scalar | 1% | 313.89 | 311.87 | 313.52 | 311.59 |
+| `insphere` cooperative (32 lanes) | 1% | 131.08 | 131.27 | 131.47 | 130.88 |
+| `insphere_weighted` scalar | 0% | 10.69 | 8.76 | 10.63 | 8.78 |
+| `insphere_weighted` scalar | 1% | 412.89 | 410.80 | 413.29 | 411.03 |
+
+With fast math off, enabling contraction sped up ordinary scalar `insphere` by 1.25× (95% paired interval 1.25–1.26). With 1% residuals, the same comparison was 1.007× (1.006–1.008). At fixed fusion, enabling fast math changed median times by at most 1.2% across the tested CUDA predicates and schedules. The default is a good choice for these predicates on this GPU. On a pinned EPYC core, scalar `insphere` took 176.9–177.1 µs on ordinary inputs and 997–1,001 µs with 1% residuals across the four settings (21 rounds, zero cgroup throttling). Warp’s CPU compiler ignores `fast_math`. [Module options][options]
+
+```sh
+uv run -m tools.experiments.benchmark_predicates --compare-flags --count 8192 --hard 0 .01 --shape residual --repeats 31
+```
+
+#### Native CPU comparisons
+
+Median microseconds per batch with 1% residuals. The ratio is the fastest listed alternative's time divided by scalar Warp time. Each alternative matched the rational regression corpus in its applicable domain. The original C predicates accepted binary64 widenings of the source FP32 bits. Revisited used main `a3a316f2`, D and C filters from `35c2fa4e` with main as their exact continuation, and integer routing from `64a71bed`. C includes computing the narrowing origin for each call. CGAL 5.4 used its exact-predicates/inexact-constructions kernel on nonsingular defining simplices. Nick's host scalar used the uploaded `pc_shewchuk.cuh`, SHA-256 prefix `e820cbcc1240`. These procedure timings include the reference API's input conversion. [Revisited][cpp-ledger] · [CPU filter experiment][cpp-float] · [CGAL][cgal-kernel]
 
 | Predicate | Warp | Original C | Revisited | D | C | Integer routing | Nick | CGAL | Best alternative / Warp, 95% interval |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
@@ -390,7 +421,9 @@ The 84 CPU and CUDA unit tests exercise all four combinations of caller `fast_ma
 
 On rotated lattice ties, the zero certificate brings the weighted Warp circle and sphere down to 98 and 194 µs. CGAL took 271 and 145 µs respectively on those same inputs. Revisited remains the CPU performance target for the unweighted predicates, particularly when a nonzero residual reaches the degree-five fallback.
 
-**CUDA scheduling.** The following medians are microseconds for the same 8,192 inputs with 82 scattered residuals. All 82 reached expansion in every row. The split launch includes clearing its counter, enqueueing, dispatching over the queue capacity and scattering the answers. The collective uses a 32-lane block. Ratios compare paired scalar and cooperative times over 11 runs.
+#### CUDA scheduling
+
+The following medians are microseconds for the same 8,192 inputs with 82 scattered residuals. All 82 reached expansion in every row. The split launch includes clearing its counter, enqueueing, dispatching over the queue capacity and scattering the answers. The collective uses a 32-lane block. Ratios compare paired scalar and cooperative times over 11 runs.
 
 | Predicate | Scalar | Cooperative | Split | Max retries/block | Scalar / cooperative [95% interval] |
 | --- | ---: | ---: | ---: | ---: | --- |
@@ -407,7 +440,26 @@ With ordinary weighted-sphere inputs the filter accepted all 8,192 calls. Scalar
 
 For weighted sphere the driver reports 122 registers per thread for both the 256-thread scalar kernel and the 32-thread collective. The latter uses 3,056 bytes of shared memory per block, including 480 bytes of expansion digits and operand exchange. Thread-local memory fell from 1,080 to 600 bytes. Both have a driver occupancy limit of one third of the SM's supported threads. For orient2d the corresponding local sizes are 200 and 48 bytes, and maximum occupancies are 100% and 50%. These are compiled resource limits. They do not measure the number of spilled loads executed. CPU block execution with 16, 32 and 64 lanes also passed rational checks for partial blocks and multiple owners.
 
-**Nick's native CUDA implementation.** Median microseconds, 1% residuals, 15 paired runs. The first five timing columns start with the same FP32 array-of-structures data. Split and fused include conversion to the driver's FP64 structure-of-arrays layout and conversion back to integer signs. The prepacked column times the split path with the converted inputs resident. The native scalar callable used 1,024 grid-stride workers with one global workspace each. The drivers used 32 blocks, with fused group widths 2, 8, 8 and 16 and split fallback widths 2, 4, 4 and 4 in row order. Scalar, fused and split native signs matched the 67 rational regression inputs per family on CUDA.
+#### Native CUDA benchmark with Nick Leaf
+
+On 8,192 unweighted `insphere` calls with 82 scattered nonzero residuals, **Nick’s split driver was 1.79× faster than Warp’s 64-lane cooperative call and 5.11× faster than scalar Warp**. The driver starts with the same resident FP32 sites, packs them into FP64 columns, resets its queue, filters, expands and writes int32 signs. All four paths matched the rational oracle on every input. These are warm, individually launched operations with stream completion, in 31 randomized paired rounds on the Blackwell MIG device above. The last column divides paired Warp time by Nick’s time.
+
+| Implementation | Median µs per 8,192 calls | Nick’s speedup (95% interval) |
+| --- | ---: | ---: |
+| Nick Leaf, split CUDA driver | 63.7 | baseline |
+| Warp scalar | 325.7 | 5.11× (5.07–5.14) |
+| Warp cooperative, 32 lanes | 145.2 | 2.28× (2.27–2.30) |
+| Warp cooperative, 64 lanes | 113.7 | 1.79× (1.78–1.80) |
+
+The native compiler version matters here. The table uses NVCC 13.4.92 targeting `sm_120`, with implicit contraction disabled as required by the native headers. Rebuilding the same adapter with NVCC 12.9.86 gave 83.2 µs for Nick’s driver and a 1.37× paired speedup over 64-lane Warp (95% interval 1.36–1.38). Warp used its embedded NVRTC 12.9 and default caller options in both comparisons. Both runs used a four-core CPU quota with zero throttling.
+
+Run the head-to-head from the Warp checkout with Nick’s `sewchuck-bench-cleanup` sources. The runner builds the adapter in a temporary directory and prints the NVCC version, the number of queued cases, timings and paired intervals. Use `--nvcc /path/to/nvcc` to select the native compiler. [Benchmark runner](../tools/experiments/compare_mesh_insphere.py) · [CUDA adapter](../tools/experiments/mesh_insphere_split.cu)
+
+```sh
+uv run -m tools.experiments.compare_mesh_insphere --mesh-experiments /path/to/mesh-experiments --verify
+```
+
+**Four-predicate comparison.** Median microseconds, 1% residuals, 15 paired runs. The first five timing columns start with the same FP32 array-of-structures data. Split and fused include conversion to the driver's FP64 structure-of-arrays layout and conversion back to integer signs. The prepacked column times the split path with the converted inputs resident. The native scalar callable used 1,024 grid-stride workers with one global workspace each. The drivers used 32 blocks, with fused group widths 2, 8, 8 and 16 and split fallback widths 2, 4, 4 and 4 in row order. Scalar, fused and split native signs matched the 67 rational regression inputs per family on CUDA.
 
 | Predicate | Warp scalar | Warp collective | Native scalar | Native fused | Native split | Native split prepacked | Native split / Warp scalar [95% interval] |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
@@ -418,7 +470,9 @@ For weighted sphere the driver reports 122 registers per thread for both the 256
 
 The winner changes with the input. On the rotated sphere ties, scalar Warp took 27.1 µs against 36.6 µs for the native split path (30.9 µs prepacked). On the nonzero residuals the native split path took 65.1 µs against 146.9 µs for the Warp collective. The native fallback remains the performance target for that workload.
 
-**Warpower CUDA comparisons.** Median microseconds, 1% residuals, 15 paired runs. The projected 2D comparison uses Warpower's planar embedding. “Bounded” includes its FP32 first stage, FP64 analytic filter and original-sign continuation. The historical expansion is forced on all calls as exposed at revision `4150d12b`. The comparison uses the geometric zero before any caller-specific symbolic perturbation.
+#### Warpower CUDA comparisons
+
+Median microseconds, 1% residuals, 15 paired runs. The projected 2D comparison uses Warpower's planar embedding. “Bounded” includes its FP32 first stage, FP64 analytic filter and original-sign continuation. The historical expansion is forced on all calls as exposed at revision `4150d12b`. The comparison uses the geometric zero before any caller-specific symbolic perturbation.
 
 | Predicate | Warp scalar | Warpower interval + integer | Warpower bounded | Historical expansion | Interval + integer / Warp [95% interval] |
 | --- | ---: | ---: | ---: | ---: | --- |
@@ -429,7 +483,9 @@ The winner changes with the input. On the rotated sphere ties, scalar Warp took 
 
 For unweighted insphere, the FP64 analytic filter plus exact continuation took 2.653 ms, bounded FP32 followed by the interval continuation took 2.648 ms, and the bounded FP32 → analytic FP64 → interval/integer cascade took 2.630 ms. These differences are small relative to the fallbacks on this distribution. The implementation uses the FP64 filter and dyadic continuation. The Warpower interval/integer and historical expansion paths agreed with the rational regression cases, including the tested subnormals and weights.
 
-**Containing kernels and applications.** The original-site clipping comparator keeps the mixed halfspace branch, gathers all sites and weights, preserves invalid and singular-base results, and checks mixed rows before timing the original-site distribution. Cold compilation and loading took 6.48 s for Warpower, 7.10 s for the scalar migration and 7.89 s for the cooperative migration. On the warmed rotated mixture, the three kernels took 0.642, 0.0349 and 0.0336 ms respectively. On the residual mixture those times were 2.849, 0.436 and 0.150 ms. The paired Warpower/cooperative ratio was 19.05 [18.79, 19.36] on residuals. This supports exposing an embedded cooperative sign call for sparse, expensive retries. The estimate spelling and a collective returning per-owner magnitudes remain separate API decisions. [Clipping comparator](../tools/experiments/compare_warpower_predicates.py)
+#### Containing kernels and applications
+
+The original-site clipping comparator keeps the mixed halfspace branch, gathers all sites and weights, preserves invalid and singular-base results, and checks mixed rows before timing the original-site distribution. Cold compilation and loading took 6.48 s for Warpower, 7.10 s for the scalar migration and 7.89 s for the cooperative migration. On the warmed rotated mixture, the three kernels took 0.642, 0.0349 and 0.0336 ms respectively. On the residual mixture those times were 2.849, 0.436 and 0.150 ms. The paired Warpower/cooperative ratio was 19.05 [18.79, 19.36] on residuals. This supports exposing an embedded cooperative sign call for sparse, expensive retries. The estimate spelling and a collective returning per-owner magnitudes remain separate API decisions. [Clipping comparator](../tools/experiments/compare_warpower_predicates.py)
 
 In a separate unweighted workload with 32 queries per tetrahedron, direct Warp insphere took 21.3 µs. Warpower's prepared sphere query took 21.7 µs with resident cofactors, or 55.4 µs including preparation. The query-only timing interval included parity. This experiment times point tests. A BVH traversal can also amortize the prepared bounds across whole subtrees.
 
