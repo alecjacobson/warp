@@ -20,8 +20,14 @@ from pathlib import Path
 import numpy as np
 
 import warp as wp
-import warp.geometry as geo
-from tools.experiments.benchmark_predicates import inputs, launch_split, make_kernels, time_operations, verify_signs
+from tools.experiments.benchmark_predicates import (
+    inputs,
+    launch_split,
+    make_kernels,
+    make_split_cooperative,
+    time_operations,
+    verify_signs,
+)
 
 
 def benchmark(args, device, native, nvcc_version, nvrtc_version):
@@ -71,26 +77,9 @@ def benchmark(args, device, native, nvcc_version, nvrtc_version):
             wp.launch_tiled, cooperative, dim=math.ceil(args.count / width), block_dim=width, **common
         )
 
-    expand = getattr(geo, args.predicate + "_slow_expansion_cooperative")
-    # Match the number of independent queue workers in the native launch.
-    workers = min(512 if args.predicate == "orient2d" else 256, args.count)
-
-    @wp.kernel(module="unique", enable_backward=False)
-    def retry_cooperative(sites: wp.array[Sites], out: wp.array[int], queue: wp.array[int], count: wp.array[int]):
-        block, lane = wp.tid()
-        for slot in range(block, count[0], wp.static(workers)):
-            i = queue[slot]
-            sign = expand(*sites[i])
-            if lane == 0:
-                out[i] = sign
-
-    def split_cooperative(width):
-        warp_count.zero_()
-        wp.launch(enqueue, dim=args.count, inputs=[sites, powers, out, warp_queue, warp_count], device=device)
-        wp.launch_tiled(
-            retry_cooperative, dim=workers, block_dim=width, inputs=[sites, out, warp_queue, warp_count], device=device
-        )
-
+    split_cooperative = make_split_cooperative(
+        args.predicate, enqueue, sites, powers, out, warp_queue, warp_count, device
+    )
     for width in (4, 32, 64):
         ops[f"warp_split_cooperative_{width}"] = partial(split_cooperative, width)
 
@@ -98,13 +87,31 @@ def benchmark(args, device, native, nvcc_version, nvrtc_version):
     expected = out.numpy()
     if args.verify:
         verify_signs(args.predicate, points, weights, expected)
+    native_failure = None
     for name, call in ops.items():
         out.fill_(2)
         call()
-        np.testing.assert_array_equal(out.numpy(), expected, err_msg=name)
+        actual = out.numpy()
+        if name == "mesh_split" and np.any(actual != expected):
+            mismatch = np.flatnonzero(actual != expected)
+            i = mismatch[0]
+            native_failure = {
+                "mismatches": len(mismatch),
+                "nonfinite": int((actual == 2).sum()),
+                "first_index": int(i),
+                "sites_hex": [[float(x).hex() for x in row] for row in points[i]],
+                "expected": int(expected[i]),
+                "actual": int(actual[i]),
+            }
+        else:
+            np.testing.assert_array_equal(actual, expected, err_msg=name)
     queued = int(count.numpy()[0])
     warp_queued = int(warp_count.numpy()[0])
-    ms, speedup = time_operations(ops, "mesh_split", device, args.repeats, shuffle=True, variant_over_baseline=True)
+    baseline = "mesh_split"
+    if native_failure:
+        del ops[baseline]
+        baseline = "warp_scalar"
+    ms, speedup = time_operations(ops, baseline, device, args.repeats, shuffle=True, variant_over_baseline=True)
     print(
         json.dumps(
             {
@@ -121,7 +128,8 @@ def benchmark(args, device, native, nvcc_version, nvrtc_version):
                 "repeats": args.repeats,
                 "oracle_checked": args.count if args.verify else 0,
                 "median_us": {name: t * 1000 for name, t in ms.items()},
-                "warp_over_mesh_split": speedup,
+                "native_failure": native_failure,
+                f"warp_over_{baseline}": speedup,
             }
         )
     )
