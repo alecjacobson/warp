@@ -454,8 +454,12 @@ CUDA compilation uses NVRTC and device linking and requires CUBIN support for
 the target GPU. Warp selects CUBIN automatically when a function needs a
 different policy from its caller. Matching options keep the normal compilation
 path. Explicit PTX or raw LTO-IR export and ``llvm_cuda=True`` cannot preserve
-policy boundaries and raise an error. Mixed policies currently reject tile
-parameters and native snippets; separately compiled builtins cannot be called
-from an overridden scope. cuTile export rejects function options because its
+policy boundaries and raise an error. Tile parameters cannot cross policy
+boundaries, but calls within one policy are supported. Native snippets inherit
+the caller's policy. A mixed-policy module cannot use a nonempty
+``extra_cpu_preamble`` or ``extra_cuda_preamble`` on the corresponding target.
+Separately compiled external builtins and CUDA LTO builtins cannot be called
+from an overridden scope; CPU tile matrix multiplication is supported.
+cuTile export rejects function options because its
 external linker cannot preserve their policy boundaries. These restrictions are
 diagnosed during compilation.

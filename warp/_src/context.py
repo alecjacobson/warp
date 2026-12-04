@@ -1624,7 +1624,7 @@ def func(
         elif isinstance(module, str):
             m = get_module(module)
         else:
-            m = module
+            m = module._canonical_module or module
 
         doc = getattr(f, "__doc__", "") or ""
         Function(
@@ -2208,7 +2208,7 @@ def kernel(
             m = get_module(module)
         else:
             # Use the provided Module object directly
-            m = module
+            m = module._canonical_module or module
 
         # Apply module_options to the unique module's options dict
         if module_options is not None:
@@ -2278,7 +2278,7 @@ def kernel(
             # This can happen when the same kernel is compiled for multiple devices
             existing_module = user_modules.get(k.module.name)
             hasher = m.hashers[m.options["block_dim"]]
-            unresolved_policies = hasher.has_function_compile_options and not hasher.fp_scopes_resolved
+            unresolved_policies = hasher.has_unresolved_static_expressions and not hasher.fp_scopes_resolved
             # Policy instances can contain deferred statics whose values are
             # not known until first use. Their provisional declaration hash
             # cannot establish that an existing kernel has identical content.
@@ -2319,6 +2319,11 @@ def kernel(
                 # so run the dependency scan that registration deferred.
                 m.defer_reference_scan = False
                 m._find_references(k.adj)
+                if unresolved_policies:
+                    # Keep every provisional module visible to force_load(). Its
+                    # final content identity is established at first use.
+                    m._unique_kernel_key = k.key
+                    m.name += f"_pending{next(Module._unique_pending_ids)}"
                 # Register the new unique module in the global registry
                 user_modules[k.module.name] = k.module
                 log_debug(f"[wp.kernel] Created new unique module: {k.module.name}")
@@ -2353,7 +2358,7 @@ def struct(
         elif isinstance(module, str):
             m = get_module(module)
         else:
-            m = module
+            m = module._canonical_module or module
         s = warp._src.codegen.Struct(key=warp._src.codegen.make_full_qualified_name(c), cls=c, module=m)
         s = functools.update_wrapper(s, c)
         return s
@@ -3240,6 +3245,9 @@ class ModuleHasher:
         # cache function hashes to avoid hashing multiple times
         self.function_hashes = {}  # (function: hash)
         self.has_function_compile_options = False
+        self.needs_policy_analysis = False
+        self.has_unresolved_static_expressions = False
+        self.options = options
         self.fp_scopes_resolved = fp_specializations is not None
         self.requires_fp_scopes = bool(fp_specializations)
         self.fp_specializations = {}
@@ -3296,6 +3304,8 @@ class ModuleHasher:
         for opt in sorted(options.keys()):
             s = f"{opt}:{options[opt]}"
             ch.update(bytes(s, "utf-8"))
+        if not options["fuse_fp"]:
+            ch.update(b"cpu-frontend-contract-off-v1")
 
         # Note: cuda_output defaults to None in the options dict and is not
         # resolved before hashing, so modules with different cuda_output
@@ -3396,7 +3406,10 @@ class ModuleHasher:
                 ch.update(f"{option}:{value}".encode())
             if ovl.compile_options:
                 self.has_function_compile_options = True
-                ch.update(b"function-fp-scopes-v6")
+                self.needs_policy_analysis |= any(
+                    options_value != self.options[name] for name, options_value in ovl.compile_options.items()
+                )
+                ch.update(b"function-fp-scopes-v7")
 
         h = ch.digest()
 
@@ -3456,6 +3469,7 @@ class ModuleHasher:
         # different argument types.
 
         ch = hashlib.sha256()
+        self.has_unresolved_static_expressions |= adj.has_unresolved_static_expressions
 
         # source
         ch.update(bytes(adj.source, "utf-8"))
@@ -3774,8 +3788,6 @@ class ModuleBuilder:
             return func
         if self.target == "cuda" and self.options.get("llvm_cuda"):
             raise ValueError("Function-local floating-point policy boundaries are not supported by llvm_cuda")
-        if self.target is not None and func.native_snippet is not None:
-            raise WarpCodegenError("Function-local floating-point options do not support native snippets")
         key = (func, effective["fuse_fp"], effective["fast_math"])
         if key not in self.fp_specializations:
             specialized = shallowcopy(func)
@@ -3980,13 +3992,24 @@ class ModuleBuilder:
         source = ""
         for func in functions:
             scoped = bool(self.fp_specializations)
-            if scoped and func.native_snippet is not None:
-                raise WarpCodegenError("Function-local floating-point options do not support native snippets")
+            template = any(
+                warp._src.types.is_tile(arg.type) or warp._src.types.is_tile_stack(arg.type) for arg in func.adj.args
+            )
+            if scoped and template:
+                policy = getattr(func.adj, "fp_options", self.options)
+                for caller in (*self.kernels, *self.functions):
+                    caller_policy = getattr(caller.adj, "fp_options", self.options)
+                    if func in caller.adj.called_user_functions and any(
+                        policy[name] != caller_policy[name] for name in ("fuse_fp", "fast_math")
+                    ):
+                        raise WarpCodegenError(
+                            f"Function '{func.key}': function-local floating-point policy boundaries do not support tile parameters"
+                        )
+            if scoped:
+                policy = getattr(func.adj, "fp_options", self.options)
+                scope = int(policy["fuse_fp"]) + 2 * int(policy["fast_math"])
+                source += f"#if WP_FP_SCOPE == {scope}\n"
             if func.native_snippet is None:
-                if scoped:
-                    policy = getattr(func.adj, "fp_options", self.options)
-                    scope = int(policy["fuse_fp"]) + 2 * int(policy["fast_math"])
-                    source += f"#if WP_FP_SCOPE == {scope}\n"
                 source += warp._src.codegen.codegen_func(
                     func.adj,
                     c_func_name=func.native_func,
@@ -3995,9 +4018,9 @@ class ModuleBuilder:
                     forward_only=forward_only,
                     reverse_only=reverse_only,
                     inline_hint=func.inline_hint,
-                    external=scoped,
+                    external=scoped and not template,
                 )
-                if scoped:
+                if scoped and not template:
                     source += "#else\n"
                     source += warp._src.codegen.codegen_func(
                         func.adj,
@@ -4009,7 +4032,6 @@ class ModuleBuilder:
                         external=True,
                         declarations_only=True,
                     )
-                    source += "#endif\n"
             else:
                 source += warp._src.codegen.codegen_snippet(
                     func.adj,
@@ -4020,6 +4042,8 @@ class ModuleBuilder:
                     forward_only=forward_only,
                     reverse_only=reverse_only,
                 )
+            if scoped:
+                source += "#endif\n"
         return source
 
     def codegen(self, device):
@@ -4183,6 +4207,12 @@ class ModuleBuilder:
         else:
             extra_preamble = self.options.get("extra_cuda_preamble", "")
             module_header = warp._src.codegen.cuda_module_header.format(block_dim=self.options["block_dim"])
+
+        if self.fp_specializations and extra_preamble:
+            raise ValueError(
+                f"extra_{device}_preamble is not supported with function-local floating-point policy boundaries; "
+                "preamble definitions cannot be shared between separately compiled units"
+            )
 
         source = type_defines + module_header + extra_preamble + warp._src.codegen.codegen_cast_macros + source
 
@@ -4488,6 +4518,7 @@ class Module:
     """Warp module containing kernels and functions to be compiled."""
 
     _cpu_exec_ids = itertools.count(1)
+    _unique_pending_ids = itertools.count(1)
 
     def __init__(self, name: str | None, loader=None):
         self.name = name if name is not None else "None"
@@ -4533,6 +4564,8 @@ class Module:
         # Set while a module="unique" module awaits its dedup decision: the dependency scan
         # runs only if the module is kept, so a duplicate never creates edges to detach.
         self.defer_reference_scan = False
+        self._unique_kernel_key = None
+        self._canonical_module = None
 
         self.options = {
             "max_unroll": warp.config.max_unroll,
@@ -4866,6 +4899,8 @@ class Module:
 
         This function always creates a new ``ModuleHasher`` and computes the hash.
         """
+        if self._canonical_module is not None:
+            return self._canonical_module.hash_module()
         block_dim = self.options["block_dim"]
         self.hashers.pop(block_dim, None)
         return self.get_module_hash(block_dim)
@@ -4877,6 +4912,8 @@ class Module:
         If ``block_dim`` is ``None``, use the module-level default. If the
         variant hash has not been computed yet, compute and cache it.
         """
+        if self._canonical_module is not None:
+            return self._canonical_module.get_module_hash(block_dim)
         if block_dim is None:
             block_dim = self.options["block_dim"]
 
@@ -4892,7 +4929,7 @@ class Module:
         cached_hasher = self.hashers.get(block_dim)
         unresolved_policies = (
             cached_hasher is not None
-            and cached_hasher.has_function_compile_options
+            and (cached_hasher.needs_policy_analysis or cached_hasher.has_unresolved_static_expressions)
             and not cached_hasher.fp_scopes_resolved
             and not self.defer_reference_scan
         )
@@ -4904,7 +4941,8 @@ class Module:
                 # functions in the Python file necessarily exist. Resolve
                 # policy specializations when the module is first used.
                 if self.has_unresolved_static_expressions or (
-                    hasher.has_function_compile_options and not self.defer_reference_scan
+                    (hasher.needs_policy_analysis or hasher.has_unresolved_static_expressions)
+                    and not self.defer_reference_scan
                 ):
                     builder = ModuleBuilder(self, options | {"output_arch": None}, hasher=hasher)
                     hasher = ModuleHasher(self._get_live_kernels(), options, builder.fp_specializations)
@@ -4981,6 +5019,9 @@ class Module:
         Depending on the setting of the ``"strip_hash"`` option for this module,
         the module identifier might include a content-dependent hash as a suffix.
         """
+        canonical = self._deduplicate_unique_module()
+        if canonical is not self:
+            return canonical.get_module_identifier(block_dim)
         if self.options["strip_hash"]:
             module_name_short = f"wp_{self.name}"
         else:
@@ -5182,6 +5223,9 @@ class Module:
             ``True`` if compilation was performed, ``False`` if a cached
             binary already exists and compilation was skipped.
         """
+        canonical = self._deduplicate_unique_module()
+        if canonical is not self:
+            return canonical._compile(device, output_dir, output_name, output_arch, use_ptx, options)
         if options is None:
             options = self.resolve_options(warp.config)
             # Output names come from the cached hash of this variant. If the
@@ -5470,7 +5514,6 @@ class Module:
         meta_path: os.PathLike | None = None,
     ) -> ModuleExec | None:
         device = runtime.get_device(device)
-
         # Resolve the active block_dim without mutating self.options.
         # Module.options["block_dim"] is the documented per-module default
         # (settable via wp.set_module_options); per-load variants flow
@@ -5495,6 +5538,10 @@ class Module:
         build_error = self.failed_builds.get((device.context, active_block_dim))
         if build_error is not None:
             _raise_recorded_build_error(build_error)
+
+        canonical = self._deduplicate_unique_module()
+        if canonical is not self:
+            return canonical.load(device, block_dim, binary_path, output_arch, meta_path)
 
         module_hash = self.get_module_hash(active_block_dim)
         options = self.resolved_options[active_block_dim]
@@ -5617,7 +5664,55 @@ class Module:
 
         return module_exec
 
+    @synchronized(_codegen_lock)
+    def _deduplicate_unique_module(self):
+        """Intern provisional unique modules after their deferred content is known."""
+        if self._canonical_module is not None:
+            return self._canonical_module
+        if self._unique_kernel_key is None:
+            return self
+
+        module_hash = self.get_module_hash()
+        name = f"{self._unique_kernel_key}_{module_hash.hex()[:8]}"
+        existing = user_modules.get(name)
+        if existing is not None and existing is not self:
+            existing_hash = existing.get_module_hash()
+            if existing_hash != module_hash:
+                # A previously interned module may have gained kernels or new
+                # options. Keep it registered under its current content identity.
+                existing_name = f"{self._unique_kernel_key}_{existing_hash.hex()}"
+                if existing_name in user_modules:
+                    existing_name += f"_{next(Module._unique_pending_ids)}"
+                existing.name = existing_name
+                user_modules[existing_name] = existing
+                existing = None
+        if user_modules.get(self.name) is self:
+            del user_modules[self.name]
+        if existing is None or existing is self:
+            self.name = name
+            user_modules[name] = self
+            self._unique_kernel_key = None
+            return self
+
+        for kernel in self._get_live_kernels():
+            kernel.module = existing
+            existing._live_kernels.add(kernel)
+            # Equivalent kernels share symbols in every cached block-size
+            # variant, including variants already loaded by force_load().
+            for hasher in existing.hashers.values():
+                for kernel_hash, canonical_kernel in hasher.unique_kernels.items():
+                    if canonical_kernel.key == kernel.key:
+                        hasher.kernel_hashes[kernel] = kernel_hash
+                        break
+        self._detach_references()
+        self._canonical_module = existing
+        self.name = existing.name
+        self.options = existing.options
+        return existing
+
     def unload(self):
+        if self._canonical_module is not None:
+            return self._canonical_module.unload()
         # force rehashing on next load
         self.mark_modified()
 
@@ -5637,6 +5732,8 @@ class Module:
         self.unload()
 
     def mark_modified(self):
+        if self._canonical_module is not None:
+            return self._canonical_module.mark_modified()
         # clear hash data
         self.hashers = {}
         self.resolved_options = {}
@@ -13263,6 +13360,9 @@ def force_load(
 
     if modules is None:
         modules = list(user_modules.values())
+    # Deferred unique modules can converge to one identity. Intern before
+    # submitting work so parallel preloading never loads their binary twice.
+    modules = list(dict.fromkeys(module._deduplicate_unique_module() for module in modules))
 
     if max_workers is None:
         if warp.config.load_module_max_workers is None:
@@ -13487,7 +13587,7 @@ def _resolve_module(module: Module | types.ModuleType | str) -> Module:
     if isinstance(module, str):
         module_object = get_module(module)
     elif isinstance(module, Module):
-        module_object = module
+        module_object = module._canonical_module or module
     elif isinstance(module, types.ModuleType):
         module_object = get_module(module.__name__)
     else:
@@ -13820,7 +13920,7 @@ def set_module_options(options: dict[str, Any], module: Any = None):
     """
 
     if isinstance(module, Module):
-        module_object = module
+        module_object = module._canonical_module or module
     else:
         if module is None:
             module_name = _get_caller_module_name(stack_level=2)

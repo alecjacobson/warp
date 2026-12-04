@@ -567,7 +567,8 @@ static bool generate_pch(
     const char** extra_flags,
     int optimization_level,
     bool verbose,
-    int block_dim
+    int block_dim,
+    const std::string& policy_defines
 )
 {
     if (verbose) {
@@ -592,7 +593,7 @@ static bool generate_pch(
     // available in our embedded Clang — matching codegen.py's module headers.
     // WP_TILE_BLOCK_DIM must match the value used by the module to avoid
     // template instantiation mismatches in tile.h.
-    std::string pch_src = "#define WP_TILE_BLOCK_DIM " + std::to_string(block_dim)
+    std::string pch_src = policy_defines + "#define WP_TILE_BLOCK_DIM " + std::to_string(block_dim)
         + "\n"
           "#define WP_NO_CRT\n"
           "#include \"builtin.h\"\n";
@@ -730,119 +731,104 @@ WP_API int wp_compile_cpp(
     const char** clang_flags = compiler_flags.clang_flags.data();
     const int effective_optimization_level = get_effective_optimization_level(debug, optimization_level);
 
-    // Compile each policy before linking IR. Internalize inline library definitions
-    // so LLVM cannot coalesce helpers compiled with different rounding policies.
+    // Compile and optimize each policy independently, including its header AST.
+    // A PCH must use the same frontend flags and tile-storage linkage as its unit.
     auto llvm_context = std::make_unique<llvm::LLVMContext>();
     std::unique_ptr<llvm::Module> module;
-    if (num_fp_scopes) {
-        for (int scope_index = -1; scope_index < num_fp_scopes; ++scope_index) {
-            const bool scope_fuse_fp = scope_index < 0 ? fuse_fp : (fp_scopes[scope_index] & 1) != 0;
-            std::string scoped_source;
+    for (int scope_index = -1; scope_index < num_fp_scopes; ++scope_index) {
+        const bool scope_fuse_fp = scope_index < 0 ? fuse_fp : (fp_scopes[scope_index] & 1) != 0;
+        std::vector<const char*> scope_flags;
+        for (const char** flag = clang_flags; *flag; ++flag)
+            scope_flags.push_back(*flag);
+        // Apply after caller flags so fuse_fp=False also overrides -ffp-contract=fast.
+        if (!scope_fuse_fp)
+            scope_flags.push_back("-ffp-contract=off");
+        scope_flags.push_back(nullptr);
+
+        std::string policy_defines;
+        std::string policy_key;
+        std::string scoped_source;
+        if (num_fp_scopes) {
+            const char* root_define = strstr(cpp_src, "#define WP_FP_ROOT_SCOPE ");
+            if (!root_define) {
+                std::cerr << "Warp: Missing root floating-point policy" << std::endl;
+                return -1;
+            }
+            const int root_scope = atoi(root_define + strlen("#define WP_FP_ROOT_SCOPE "));
+            const int scope = scope_index < 0 ? root_scope : fp_scopes[scope_index];
+            policy_defines = "#define WP_FP_SCOPE " + std::to_string(scope) + "\n#define WP_FP_ROOT_SCOPE "
+                + std::to_string(root_scope) + "\n";
+            policy_key = "_scope" + std::to_string(scope) + "_root" + std::to_string(root_scope);
             if (scope_index >= 0)
-                scoped_source = "#define WP_FP_SCOPE " + std::to_string(fp_scopes[scope_index]) + "\n#line 1\n";
-            scoped_source += cpp_src;
-            std::vector<const char*> scope_flags;
-            for (const char** flag = clang_flags; *flag; ++flag)
-                scope_flags.push_back(*flag);
-            if (!scope_fuse_fp)
-                scope_flags.push_back("-ffp-contract=off");
-            scope_flags.push_back(nullptr);
-            auto scope_module = source_to_llvm(
+                scoped_source = "#define WP_FP_SCOPE " + std::to_string(scope) + "\n#line 1\n";
+        }
+        scoped_source += cpp_src;
+
+        std::string pch_path_str;
+        const char* pch_path = nullptr;
+        if (use_precompiled_headers && pch_dir) {
+            // Keep the original caller flags in the key, including LLVM options,
+            // and distinguish the frontend contraction setting and policy macros.
+            const std::string compiler_flags_hash = hash_compiler_flags(extra_flags);
+            pch_path_str = std::string(pch_dir) + "/builtin_bd" + std::to_string(block_dim) + (verify_fp ? "_vfp" : "")
+                + (debug ? "_dbg" : "") + (tiles_in_stack_memory ? "_tis" : "") + "_o"
+                + std::to_string(effective_optimization_level) + policy_key + (scope_fuse_fp ? "" : "_nocontract")
+                + "_f" + compiler_flags_hash + ".pch";
+            FILE* file = fopen(pch_path_str.c_str(), "rb");
+            if (file) {
+                fclose(file);
+                if (verbose)
+                    std::cout << "Warp: Using existing precompiled header: " << pch_path_str << std::endl;
+            } else if (!generate_pch(
+                           include_dir, pch_path_str, debug, verify_fp, tiles_in_stack_memory, scope_flags.data(),
+                           effective_optimization_level, verbose, block_dim, policy_defines
+                       )) {
+                std::cerr << "Warp: PCH generation failed, compiling without precompiled headers" << std::endl;
+                remove(pch_path_str.c_str());
+                pch_path_str.clear();
+            }
+            if (!pch_path_str.empty())
+                pch_path = pch_path_str.c_str();
+        }
+
+        auto scope_module = source_to_llvm(
+            false, input_file, scoped_source.c_str(), include_dir, 0, nullptr, debug, verify_fp, *llvm_context,
+            tiles_in_stack_memory, scope_flags.data(), effective_optimization_level, pch_path
+        );
+        if (!scope_module && pch_path) {
+            std::cerr << "Warp: Compilation with PCH failed, retrying without precompiled headers" << std::endl;
+            if (remove(pch_path_str.c_str()) != 0)
+                std::cerr << "Warp: Failed to remove stale PCH file: " << pch_path_str << std::endl;
+            scope_module = source_to_llvm(
                 false, input_file, scoped_source.c_str(), include_dir, 0, nullptr, debug, verify_fp, *llvm_context,
                 tiles_in_stack_memory, scope_flags.data(), effective_optimization_level, nullptr
             );
-            if (!scope_module)
-                return -1;
+        }
+        if (!scope_module)
+            return -1;
+        if (num_fp_scopes) {
+            // Keep inline library definitions from different policies distinct.
             for (auto& function : *scope_module) {
                 if (!function.isDeclaration() && function.isDiscardableIfUnused()) {
                     function.setLinkage(llvm::GlobalValue::InternalLinkage);
                     function.setComdat(nullptr);
                 }
             }
-            if (!module)
-                module = std::move(scope_module);
-            else {
-                // LLVM's default error handler exits the process on a link conflict.
-                // Override it only during linking, retaining normal compiler diagnostics.
-                llvm_context->setDiagnosticHandlerCallBack([](const llvm::DiagnosticInfo* diagnostic, void*) {
-                    llvm::DiagnosticPrinterRawOStream printer(llvm::errs());
-                    diagnostic->print(printer);
-                    llvm::errs() << '\n';
-                });
-                const bool link_failed = llvm::Linker::linkModules(*module, std::move(scope_module));
-                llvm_context->setDiagnosticHandlerCallBack(nullptr);
-                if (link_failed)
-                    return -1;
-            }
         }
-    }
-
-    // Determine PCH path if requested.
-    // Each block_dim value gets its own PCH file because tile.h templates
-    // are instantiated with WP_TILE_BLOCK_DIM baked into the PCH.
-    std::string pch_path_str;
-    const char* pch_path = nullptr;
-    if (!num_fp_scopes && use_precompiled_headers && pch_dir) {
-        // Keep fixed, bounded PCH inputs readable in the filename. Hash the
-        // compiler flag sequence because it is ordered, variable-length, and may
-        // contain characters unsuitable for filenames. Any new input that can
-        // change PCH contents or compatibility must be represented here, either
-        // directly or by a separately named digest.
-        const std::string compiler_flags_hash = hash_compiler_flags(extra_flags);
-        pch_path_str = std::string(pch_dir) + "/builtin_bd" + std::to_string(block_dim) + (verify_fp ? "_vfp" : "")
-            + (debug ? "_dbg" : "") + (tiles_in_stack_memory ? "_tis" : "") + "_o"
-            + std::to_string(effective_optimization_level) + "_f" + compiler_flags_hash + ".pch";
-
-        // Check if the PCH file already exists
-        FILE* f = fopen(pch_path_str.c_str(), "rb");
-        if (f) {
-            fclose(f);
-            if (verbose) {
-                std::cout << "Warp: Using existing precompiled header: " << pch_path_str << std::endl;
-            }
-        } else {
-            // Generate the PCH file
-            if (!generate_pch(
-                    include_dir, pch_path_str, debug, verify_fp, tiles_in_stack_memory, clang_flags,
-                    effective_optimization_level, verbose, block_dim
-                )) {
-                std::cerr << "Warp: PCH generation failed, compiling without precompiled headers" << std::endl;
-                remove(pch_path_str.c_str());
-                pch_path_str.clear();
-            }
+        if (!module)
+            module = std::move(scope_module);
+        else {
+            // LLVM's default handler exits the process on a link conflict.
+            llvm_context->setDiagnosticHandlerCallBack([](const llvm::DiagnosticInfo* diagnostic, void*) {
+                llvm::DiagnosticPrinterRawOStream printer(llvm::errs());
+                diagnostic->print(printer);
+                llvm::errs() << '\n';
+            });
+            const bool link_failed = llvm::Linker::linkModules(*module, std::move(scope_module));
+            llvm_context->setDiagnosticHandlerCallBack(nullptr);
+            if (link_failed)
+                return -1;
         }
-
-        if (!pch_path_str.empty()) {
-            pch_path = pch_path_str.c_str();
-        }
-    }
-
-    // Use a unique_ptr so we can replace the context on fallback retry.
-    // The LLVMContext must outlive the module through codegen.
-    if (!num_fp_scopes)
-        module = source_to_llvm(
-            false, input_file, cpp_src, include_dir, 0, nullptr, debug, verify_fp, *llvm_context, tiles_in_stack_memory,
-            clang_flags, effective_optimization_level, pch_path
-        );
-
-    // Fallback: if compilation failed with PCH, retry without it
-    if (!module && pch_path) {
-        std::cerr << "Warp: Compilation with PCH failed, retrying without precompiled headers" << std::endl;
-        // Delete the stale PCH so subsequent calls don't hit it again
-        if (remove(pch_path_str.c_str()) != 0) {
-            std::cerr << "Warp: Failed to remove stale PCH file: " << pch_path_str << std::endl;
-        }
-
-        // Need a fresh LLVMContext for the retry
-        llvm_context = std::make_unique<llvm::LLVMContext>();
-        module = source_to_llvm(
-            false, input_file, cpp_src, include_dir, 0, nullptr, debug, verify_fp, *llvm_context, tiles_in_stack_memory,
-            clang_flags, effective_optimization_level, nullptr
-        );
-    }
-
-    if (!module) {
-        return -1;
     }
 
     std::string error;

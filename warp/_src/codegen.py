@@ -3617,7 +3617,10 @@ class Adjoint:
             adj.builder is not None
             and adj.builder.target is not None
             and hasattr(adj, "fp_options")
-            and (func.lto_dispatch_func is not None or getattr(func, "_external_builtin_contract", None) is not None)
+            and (
+                (adj.builder.target == "cuda" and func.lto_dispatch_func is not None)
+                or getattr(func, "_external_builtin_contract", None) is not None
+            )
         ):
             raise WarpCodegenError(
                 f"Function-local floating-point options cannot override separately compiled builtin '{func.key}'"
@@ -8841,7 +8844,9 @@ def codegen_func(
 
     if external:
         if template_params:
-            raise WarpCodegenError("Function-local floating-point options do not support tile parameters")
+            raise WarpCodegenError(
+                f"Function '{adj.fun_name}': function-local floating-point policy boundaries do not support tile parameters"
+            )
         forward_template = forward_template.replace("static ", "")
         reverse_template = reverse_template.replace("static ", "")
     if declarations_only:

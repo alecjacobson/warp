@@ -39,7 +39,11 @@ the hash, and specializations retain the original source locations.
 Policy specialization is deferred until the module is used, so declaring a unique
 kernel does not require later function definitions to exist yet. A provisional
 declaration hash cannot deduplicate kernels whose specialized static expressions
-have not been evaluated. Compiled artifacts still share the final content cache.
+have not been evaluated. Provisional modules remain visible to preloading, then
+share a canonical module and executable once their content hashes are resolved.
+Matching declared options retain registration-time deduplication and do not
+require policy analysis. Deferred statics in imported helpers are resolved before
+choosing the output format and architecture.
 Backend-specific restrictions are checked when building that backend; neutral
 hash analysis does not reject a policy that the CPU ignores.
 
@@ -58,6 +62,9 @@ internalized before linking, preventing inline helpers compiled under different
 policies from being coalesced. No cross-unit IR optimization is run after linking.
 CPU `fast_math` is ignored and does not create a separate policy unit. CPU tile
 operations in a helper share the tile-storage pointer initialized by the kernel.
+Each policy can reuse a precompiled header keyed by its frontend flags and
+tile-storage linkage. Strict module settings also disable frontend contraction
+when the caller supplies `-ffp-contract=fast`.
 
 ### CUDA
 
@@ -87,8 +94,12 @@ Modules without policy boundaries retain the existing target-architecture select
 
 ### Current restrictions
 
-Mixed-policy modules reject native snippets and tile parameters. A scoped body
-cannot override a separately compiled external or LTO builtin. These combinations
+Tile parameters cannot cross a policy boundary; calls within one policy remain
+supported. Native snippets inherit their caller's policy. Mixed-policy modules
+reject nonempty `extra_cpu_preamble` or `extra_cuda_preamble` on the corresponding
+target because arbitrary definitions cannot be repeated in separate units.
+A scoped body cannot override a separately compiled external builtin or CUDA LTO
+builtin. CPU tile matrix multiplication is compiled with the helper. These combinations
 need explicit implementations before their arithmetic can satisfy the same
 contract. CUDA device linking currently uses the nvJitLink support in builds with
 MathDx enabled. Unsupported builds fail compilation with a linking-support
