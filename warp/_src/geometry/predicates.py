@@ -695,6 +695,38 @@ def insphere_slow_expansion(a: wp.vec3, b: wp.vec3, c: wp.vec3, d: wp.vec3, q: w
 
 
 @_public_predicate
+def insphere_slow_expansion_cooperative(a: wp.vec3, b: wp.vec3, c: wp.vec3, d: wp.vec3, q: wp.vec3) -> wp.int32:
+    """Expand one insphere determinant per tiled block and return its exact sign in every lane.
+
+    Every lane must reach the call with the same five finite binary32 sites.
+    The call goes directly to expansion and uses the same sign convention as
+    ``insphere``, including zero for a tie. The sign is nondifferentiable.
+
+    .. testcode::
+
+        import warp.geometry as geo
+
+        @wp.kernel
+        def resolve(sites: wp.array2d[wp.vec3], pending: wp.array[int], signs: wp.array[int]):
+            block, lane = wp.tid()
+            i = pending[block]
+            sign = geo.insphere_slow_expansion_cooperative(
+                sites[i, 0], sites[i, 1], sites[i, 2], sites[i, 3], sites[i, 4]
+            )
+            if lane == 0:
+                signs[i] = sign
+
+        sites = wp.array([[[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1], [1, 1, 1]]], dtype=wp.vec3)
+        pending = wp.array([0], dtype=int)
+        signs = wp.full(1, 2, dtype=int)
+        wp.launch_tiled(resolve, dim=1, inputs=[sites, pending, signs], block_dim=32)
+        assert signs.numpy()[0] == 0
+    """
+    lane = wp.untile(wp.tile_scan_inclusive(wp.tile(int(1)))) - 1
+    return _insphere.slow_cooperative(_pack_insphere(a, b, c, d, q), lane)
+
+
+@_public_predicate
 def insphere_with_estimate(a: wp.vec3, b: wp.vec3, c: wp.vec3, d: wp.vec3, q: wp.vec3) -> PredicateEstimate:
     """Return the exact sign and a signed FP64 estimate in original determinant units.
 
