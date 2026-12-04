@@ -268,6 +268,40 @@ def launch_split(enqueue, retry, sites, weights, out, queue, count, device):
     wp.launch(retry, dim=queue.shape[0], inputs=args, device=device)
 
 
+def make_split_cooperative(name, enqueue, sites, weights, out, queue, count, device):
+    Sites, Weights = sites.dtype, weights.dtype
+    expand = getattr(geo, name + "_slow_expansion_cooperative")
+    weighted = name.endswith("_weighted")
+    # Match the number of independent workers in the native split comparison.
+    workers = min(512 if name == "orient2d" else 256, len(out))
+
+    @wp.kernel(module="unique", enable_backward=False)
+    def retry(
+        sites: wp.array[Sites],
+        weights: wp.array[Weights],
+        out: wp.array[int],
+        queue: wp.array[int],
+        count: wp.array[int],
+    ):
+        block, lane = wp.tid()
+        for slot in range(block, count[0], wp.static(workers)):
+            i = queue[slot]
+            if wp.static(weighted):
+                sign = expand(*sites[i], *weights[i])
+            else:
+                sign = expand(*sites[i])
+            if lane == 0:
+                out[i] = sign
+
+    def run(width):
+        args = [sites, weights, out, queue, count]
+        count.zero_()
+        wp.launch(enqueue, len(out), inputs=args, device=device)
+        wp.launch_tiled(retry, dim=workers, block_dim=width, inputs=args, device=device)
+
+    return run
+
+
 def benchmark(name, kernels, n, hard, clustered, device, repeats, graph, shape, block_dim, verify):
     Sites, Weights, scalar, fused, enqueue, retry = kernels
     points, weights = inputs(name, n, hard, clustered, shape, wp.dtype_to_numpy(Sites._wp_scalar_type_))
@@ -282,6 +316,7 @@ def benchmark(name, kernels, n, hard, clustered, device, repeats, graph, shape, 
             fused, dim=math.ceil(n / width), block_dim=width, inputs=[sites, w, out], device=device
         ),
         "split": partial(launch_split, enqueue, retry, sites, w, out, queue, count, device),
+        "split_cooperative": partial(make_split_cooperative(name, enqueue, sites, w, out, queue, count, device), width),
     }
     expected = None
     for key, op in ops.items():

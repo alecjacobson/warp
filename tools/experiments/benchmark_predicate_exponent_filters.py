@@ -18,7 +18,7 @@ import warp as wp
 import warp.geometry as geo
 from tools.experiments.benchmark_predicates import FAMILIES, inputs, time_operations
 from warp._src.geometry import predicates
-from warp._src.geometry._predicate_math import _magnitude_high_word, _widen
+from warp._src.geometry._predicate_math import _magnitude_high_word, _orient3d_exponent_certificate, _widen
 from warp.tests.geometry._predicate_reference import rational_determinant
 from warp.tests.geometry.test_predicates import _cases
 
@@ -113,7 +113,10 @@ def make_kernels(name, dtype, certificate, mode, options):
         p, w = sites[i], weights[i]
         quick = int(0)
         if wp.static(mode == "public"):
-            answers[i] = public(*p)
+            if wp.static(weighted):
+                answers[i] = public(*p, *w)
+            else:
+                answers[i] = public(*p)
             return
         if wp.static(mode != "baseline"):
             if wp.static(weighted):
@@ -230,6 +233,116 @@ def expected_signs(name, p, w):
     )
 
 
+def power_edge_sweep(device, repeats, verify):
+    """Check local regularity before and after changing site weights on a fixed mesh."""
+    from scipy.spatial import ConvexHull  # noqa: PLC0415
+
+    rng = np.random.default_rng(862)
+    p = rng.uniform(size=(4096, 2)).astype(np.float32)
+    w = (rng.normal(size=len(p)) / len(p)).astype(np.float32)
+    # Build connectivity from the original FP32 bits in FP64 on the host.
+    wide = p.astype(np.float64)
+    hull = ConvexHull(np.column_stack((wide, (wide * wide).sum(axis=1) - w)))
+    tri = hull.simplices[hull.equations[:, -2] < 0].copy()
+    x, y = wide[tri[:, 1]] - wide[tri[:, 0]], wide[tri[:, 2]] - wide[tri[:, 0]]
+    cw = x[:, 0] * y[:, 1] < x[:, 1] * y[:, 0]
+    tri[cw] = tri[cw][:, [1, 0, 2]]
+    # Visit each interior edge once. Record the neighboring triangle's opposite site.
+    adjacent = np.full_like(tri, -1)
+    owners = {}
+    for i, face in enumerate(tri):
+        for side in range(3):
+            edge = tuple(sorted((face[(side + 1) % 3], face[(side + 2) % 3])))
+            if edge in owners:
+                row, col = owners.pop(edge)
+                adjacent[row, col] = face[side]
+            else:
+                owners[edge] = (i, side)
+
+    @wp.func
+    def previous(a: wp.vec2, b: wp.vec2, c: wp.vec2, q: wp.vec2, wa: float, wb: float, wc: float, wq: float):
+        return predicates._incircle_weighted.sign(predicates._pack_incircle_weighted(a, b, c, q, wa, wb, wc, wq))
+
+    def make_sweep(predicate):
+        @wp.kernel(module="unique", enable_backward=False)
+        def sweep(
+            sites: wp.array[wp.vec2],
+            weights: wp.array[float],
+            triangles: wp.array[wp.vec3i],
+            opposite: wp.array[wp.vec3i],
+            illegal: wp.array[int],
+        ):
+            t = wp.tid()
+            face = triangles[t]
+            a, b, c = face[0], face[1], face[2]
+            mask = int(0)
+            for k in range(3):
+                q = opposite[t][k]
+                if q >= 0:
+                    if (
+                        predicate(
+                            sites[a], sites[b], sites[c], sites[q], weights[a], weights[b], weights[c], weights[q]
+                        )
+                        > 0
+                    ):
+                        mask |= 1 << k
+            illegal[t] = mask
+
+        return sweep
+
+    kernels = {"previous": make_sweep(previous), "public": make_sweep(geo.incircle_weighted)}
+    vertices = wp.array(p, dtype=wp.vec2, device=device)
+    triangles = wp.array(tri, dtype=wp.vec3i, device=device)
+    opposite = wp.array(adjacent, dtype=wp.vec3i, device=device)
+    out = wp.empty(len(tri), dtype=int, device=device)
+    perturbed = w.copy()
+    perturbed[::8] += np.float32(4.0 / len(p))
+    for state, weight in (("regular", w), ("updated", perturbed)):
+        oracle = np.zeros(len(tri), dtype=np.int32)
+        if verify:
+            for i, k in zip(*np.nonzero(adjacent >= 0), strict=True):
+                ids = [*tri[i], adjacent[i, k]]
+                if rational_determinant(p[ids], weight[ids], True) > 0:
+                    oracle[i] |= 1 << k
+        args = [vertices, wp.array(weight, device=device), triangles, opposite, out]
+        ops = {}
+        for label, kernel in kernels.items():
+            launch = partial(wp.launch, kernel, len(tri), args, device=device)
+            launch()
+            actual = out.numpy()
+            if verify or state == "regular":
+                np.testing.assert_array_equal(actual, oracle)
+            if label == "previous":
+                reference = actual
+            else:
+                np.testing.assert_array_equal(actual, reference)
+            if device.is_cuda:
+                with wp.ScopedCapture(device=device) as cap:
+                    launch()
+                ops[label] = partial(wp.capture_launch, cap.graph)
+            else:
+                ops[label] = launch
+            ops[label]()
+            wp.synchronize_device(device)
+        illegal = sum(int(mask).bit_count() for mask in reference)
+        if state == "updated" and illegal == 0:
+            raise AssertionError("Expected the weight update to invalidate edges")
+        ms, ratios = time_operations(ops, "previous", device, repeats, shuffle=True, variant_over_baseline=True)
+        print(
+            json.dumps(
+                {
+                    "state": state,
+                    "triangles": len(tri),
+                    "edges": int((adjacent >= 0).sum()),
+                    "illegal": illegal,
+                    "oracle": verify,
+                    "ms": ms,
+                    "ratio": ratios,
+                }
+            )
+        )
+
+
 def edge_flip(device, repeats):
     from warp._src.geometry import delaunay  # noqa: PLC0415
     from warp.tests.geometry.test_delaunay import _grid_mesh  # noqa: PLC0415
@@ -299,10 +412,17 @@ def bench(name, dtype, device, args):
     Weights = wp.types.vector(rows, dtype)
     np_dtype = wp.dtype_to_numpy(dtype)
     candidates = {"wide": make_certificate(name, dtype, wp.float64)}
-    if dtype == wp.float32:
+    if name == "orient3d" and dtype == wp.float64:
+
+        @wp.func
+        def existing_certificate(p: Sites):
+            return _orient3d_exponent_certificate(*p, predicates._orient3d_f64.approx(p))
+
+        candidates["wide"] = existing_certificate
+    elif dtype == wp.float32:
         candidates["native"] = make_certificate(name, dtype, wp.float32)
     public_candidate = None
-    if name.startswith("orient") or (name == "incircle" and dtype == wp.float32):
+    if name.startswith("orient") or (name in ("incircle", "incircle_weighted") and dtype == wp.float32):
         public_candidate = "native" if dtype == wp.float32 else "wide"
     options = {"fast_math": False, "fuse_fp": True}
     if args.verify:
@@ -413,19 +533,24 @@ def main():
     )
     parser.add_argument("--verify", action="store_true")
     parser.add_argument("--edge-flip", action="store_true", help="Benchmark complete FP32 Delaunay edge-flip calls")
+    parser.add_argument(
+        "--power-edges", action="store_true", help="Benchmark an indexed FP32 regular-triangulation legality sweep"
+    )
     args = parser.parse_args()
     if args.count < 2 or args.repeats < 2:
         parser.error("count and repeats must be at least two")
     device = wp.get_device(args.device)
     if device.is_cuda and int(wp.print_diagnostics()["nvrtc"].split(".")[0]) < 13:
         parser.error("Use NVRTC 13 or newer")
+    if args.power_edges:
+        power_edge_sweep(device, args.repeats, args.verify)
+        return
     if args.edge_flip:
         edge_flip(device, args.repeats)
         return
     for name in args.families:
         for dtype in args.dtypes:
-            if (name, dtype) != ("orient3d", "float64"):
-                bench(name, getattr(wp, dtype), device, args)
+            bench(name, getattr(wp, dtype), device, args)
 
 
 if __name__ == "__main__":

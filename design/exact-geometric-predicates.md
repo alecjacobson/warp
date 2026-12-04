@@ -409,6 +409,8 @@ For each alternative, the goal is to **demonstrate a concrete robustness gap for
 
 ### Measurements
 
+The [CUDA 13.2 timing refresh](exact-predicate-timings.md) reports the current implementation across both input precisions, CPU and CUDA, execution schedules, native alternatives and application callers. The measurements below record the earlier implementation stages.
+
 The 84 CPU and CUDA unit tests exercise all four combinations of caller `fast_math` and `fuse_fp`. An additional 2,049 cases per family used uniformly sampled finite binary32 bit patterns, with every fifth query repeated. Scalar, forced expansion and cooperative results agreed with independent rational determinants on both devices for all 12,294 inputs. On the 67-case per-family regression corpus, the largest observed relative error of a nonzero `_with_estimate` result was `1.18e-10` (incircle). The sign was exact throughout. The physical-volume adapter `-orient3d_with_estimate(...).estimate / 6` agreed with Warpower on an ordinary tetrahedron, the nearly flat signed fixtures and exact zero. Each `_approx` gradient also matched the polynomial derivative on an integer-coordinate fixture. [Regression tests](../warp/tests/geometry/test_predicates.py) · [Rational oracle](../warp/tests/geometry/_predicate_reference.py)
 
 **Batch setup.** Timings use 8,192 calls unless specified. Ordinary sites and weights come from a seeded Gaussian generator. A 1% mixture replaces 82 scattered calls. `rotated` uses randomly translated and power-of-two-scaled lattice circles or spheres, and coplanar or collinear sites for orientation. `residual` displaces a planar or spherical query by `±2^-149` to demand opposite nonzero signs. `box` exercises the alternative lift on rectangular and cuboid corners. Measurements include the launch or host-call boundary, reductions to a sign, queue reset and scatter where applicable. Buffers are reused. CUDA times include stream completion. Runs alternate after warmup. The confidence intervals are percentile bootstraps of paired median time ratios. The GPU is an RTX PRO 6000 Blackwell Server Edition MIG 1g.24gb, SM 120, with driver 13.2. Warp used NVRTC 13.2 for the [Nick Leaf comparison](#native-cuda-benchmark-with-nick-leaf) and NVRTC 12.9 for the other CUDA tables. CPU runs use a single thread on an AMD EPYC 9B45 in a four-CPU-quota cgroup. During the pinned native CPU comparison the cgroup recorded 0 throttled periods and 0.0 ms of throttled CPU time.
@@ -745,42 +747,11 @@ gpu_run exclusive uv run -m tools.experiments.benchmark_orient3d_exponents --dev
 
 #### Which other scalar signs benefit from an exponent test?
 
-Use a native-precision first stage for scalar `orient2d` and `orient3d` in both precisions, and for scalar FP32 `incircle`. Keep FP64 `incircle`, both `incircle_weighted` overloads and all `insphere*` overloads on their existing filters. FP32 `incircle_weighted` is the strongest remaining candidate for a caller benchmark. The timing tradeoff for sphere queries depends on how often the caller approaches cosphericity. A useful next experiment would share the rounded determinant and differences with the retry, especially for FP64 lifted calls. Estimates need a magnitude, the split filter reports invalid inputs and can certify ties, and collective scheduling depends on the retry rate. The measurements here cover scalar signs.
+Use a native-precision first stage for scalar `orient2d` and `orient3d` in both precisions and for scalar FP32 `incircle` and `incircle_weighted`. FP64 circle tests and both precisions of the sphere tests retain their existing filters. The [timing refresh](exact-predicate-timings.md) includes the weighted public entry point in a regular-triangulation edge-legality sweep. The timing tradeoff for sphere queries depends on how often the caller approaches cosphericity. A useful next experiment would share the rounded determinant and differences with the retry, especially for FP64 lifted calls. Estimates need a magnitude, the split filter reports invalid inputs and can certify ties, and collective scheduling depends on the retry rate. The measurements here cover scalar signs.
 
-**Measurement.** Compare each complete call with the scalar implementation before its exponent test, including the full cost of every retry. Each ratio is the median of three fresh-process medians over 21 paired rounds in shuffled order. Each CUDA sample replays eight launches in a graph. The CPU runs one launch on an AMD EPYC 9B45 core. Both use the default `fast_math=False, fuse_fp=True`. Mesh batches contain 8,192 queries. Orientations use individual simplices. Circle and sphere tests use a simplex and its neighbor's opposite vertex. Weighted queries use adjacent lower-hull facets from a regular triangulation with random power weights on the scale of squared site spacing. The 1,024-item tie batches contain collinear or coplanar inputs and rotated, translated integer shells. The residual batches replace 1% of 8,192 Gaussian queries with scattered nonzero near-ties.
+The [per-family comparison](exact-predicate-timings.md#exponent-tests-by-family) measures the full cost of retries on Delaunay and regular triangulations, Gaussian sites, scaled inputs, exact ties, and scattered nonzero residuals. For FP32 circles, the indexed [power-diagram validation pass](exact-predicate-timings.md#weighted-power-circle-result) and the [unweighted Delaunay flip loop](exact-predicate-timings.md#application-timings) also exercise the public calls inside a caller kernel. Widening first can help FP32 spheres on ordinary neighbors, but adds work when many queries are cospherical. A common weight cancels exactly. Independent weights can push the native first stage outside its range and require a retry even on well-conditioned sites.
 
-The table reports **candidate time / previous exact time**. Each cell gives **GPU / CPU**. The GPU was an RTX PRO 6000 Blackwell MIG 1g.24gb running NVRTC 13.2. The CPU cgroup allowed four cores and recorded zero additional throttling during the timed runs. Native uses input precision for the exponent test. Widened converts FP32 sites and weights to FP64 before subtraction. The last column uses native arithmetic.
-
-| Scalar | Precision | Mesh neighbors, native | Mesh neighbors, widened | All ties, native |
-| --- | --- | ---: | ---: | ---: |
-| `orient2d` | FP32 | 0.65 / 0.48 | 0.87 / 0.71 | 1.01 / 0.98 |
-| `orient2d` | FP64 | 0.86 / 0.66 | — | 0.92 / 0.98 |
-| `orient3d` | FP32 | 0.74 / 0.35 | 0.81 / 0.47 | 1.00 / 0.99 |
-| `incircle` | FP32 | 0.77 / 0.40 | 0.82 / 0.61 | 1.02 / 1.06 |
-| `incircle` | FP64 | 0.74 / 0.48 | — | 1.09 / 1.08 |
-| `incircle_weighted` | FP32 | 0.75 / 0.49 | 0.82 / 0.66 | 1.02 / 1.22 |
-| `incircle_weighted` | FP64 | 0.72 / 0.45 | — | 1.10 / 1.06 |
-| `insphere` | FP32 | 1.02 / 0.51 | 0.83 / 0.51 | 1.02 / 1.08 |
-| `insphere` | FP64 | 0.73 / 0.44 | — | 1.14 / 1.12 |
-| `insphere_weighted` | FP32 | 1.02 / 0.57 | 0.82 / 0.59 | 1.01 / 1.11 |
-| `insphere_weighted` | FP64 | 0.71 / 0.42 | — | 1.15 / 1.09 |
-
-**Orientations.** Native FP32 certified all 8,192 triangles and 8,191 of 8,192 tetrahedra in these meshes. On GPU, putting a 1% scattered nonzero residual into the Gaussian batches gave ratios of 0.94 for orient2d and 0.91 for orient3d. Rescaling coordinates by `2^48` put both outside their native FP32 windows and cost 11% and 8% respectively on CPU. The FP64 orient2d ratios at `2^160`, outside its window, were 1.00 on GPU and 1.01 on CPU. The separate [FP64 orient3d study](#does-the-fp64-orientation-exponent-test-generalize) includes ffHull-independent callers.
-
-**Circles.** In the complete FP32 `delaunay_edge_flip` call, a 64 × 64 jittered grid took 87.41 µs before and 68.62 µs after on GPU, and 961.73 µs before and 751.53 µs after on CPU. Both returned the same 2,026 flips and identical triangle indices. On the regular grid both performed zero flips, with GPU time falling from 50.53 to 46.86 µs. Each timed call restores the initial 8,192 triangles, constructs adjacency and runs to convergence. Independent circle queries are a less favorable workload when every query is cocircular, as the table shows. For weighted FP32, scaling independent weights by `2^80` made the native test decline every item and added 23% on CPU. Giving all sites the same `2^80` weight restored ordinary acceptance.
-
-**Spheres.** The widened FP32 test certified every mesh neighbor. Native arithmetic certified 92% of unweighted and 89% of weighted neighbors. On the all-tie GPU batches the widened path cost 31% extra for insphere and 33% for weighted insphere. At 1% scattered residuals the widened FP32 ratios were 1.01 for both, and the FP64 ratios were 1.00 for both. A caller that performs repeated near-cospherical tests can therefore see a different outcome from a mesh sweep even at a high acceptance rate.
-
-**Correctness.** Each timed candidate matched the previous exact implementation on every item. A separate run checked the signs accepted by each exponent test against rational determinants of the stored coordinates and weights, under all four caller flag combinations on CPU and CUDA. It also checked every completed sign from the four modified scalar overloads. The cases include cancellation on each side of a threshold, scale-window edges, subnormals, extreme finite bit patterns, ties, and large affine weights perturbed by one ulp. The public orientation and incircle tests exercise both the shortcut and fallback in the usual CPU/CUDA test suite. [Reproducible benchmark and oracle checks](../tools/experiments/benchmark_predicate_exponent_filters.py)
-
-```bash
-# Repeat the two timing commands in three fresh processes per device.
-for dev in cuda:0 cpu; do
-    gpu_run shared uv run --with scipy -m tools.experiments.benchmark_predicate_exponent_filters --device "$dev" --verify
-    gpu_run exclusive taskset -c 17 uv run --with scipy -m tools.experiments.benchmark_predicate_exponent_filters --device "$dev" --mesh
-    gpu_run exclusive taskset -c 17 uv run --with scipy -m tools.experiments.benchmark_predicate_exponent_filters --device "$dev" --edge-flip
-done
-```
+Correctness checks use exact rational determinants of the stored sites and weights under all four caller flag combinations on CPU and CUDA. They include cancellation on both sides of a threshold, scale-window edges, extreme finite bit patterns, subnormals and large affine weights perturbed by one ulp. The [benchmark and reproduction commands](exact-predicate-timings.md#method-and-reproduction) cover the scalar, split and cooperative paths.
 
 **Bound.** In dimensions `d = 2, 3`, let `A = floor(log2 M) + 1` for the largest absolute rounded coordinate difference. For power tests also find `J` from the largest absolute **weight difference** in the same way, omitting it if all weights agree. The integer test accepts a nonzero rounded determinant when its exponent is at least `B − p`. The table gives an upper bound `2^B` on the scale of each polynomial.
 
@@ -789,6 +760,8 @@ done
 | Orientation | `d A` |
 | Circle or sphere | `(d + 2) A + ceil(log2 d)` |
 | Weighted circle or sphere | `d A + max(2 A, J) + ceil(log2(d + 1))` |
+
+The public FP32 weighted-circle shortcut requires `−10 ≤ A ≤ 10` and `J ≤ 20`. Its determinant threshold is `2^(2 A + max(2 A, J) + 2 − 16)`. When either range check or the magnitude test fails, it passes the original four sites and weights to the previous exact path.
 
 The lifted row contains a sum of `d` squared differences and, for a power test, one subtracted weight difference. Adding a common weight cancels exactly. Weights proportional to a coordinate can be large while the exact determinant stays small, so a bound using only spatial exponents would be unsafe.
 
