@@ -265,6 +265,20 @@ def test_flip_single_edge(test, device):
     test.assertEqual(len(edges[(2, 3)]), 2)
 
 
+def test_flip_across_cocircularity(test, device):
+    """One binary32 step across the circumcircle changes the diagonal."""
+    tiny = np.nextafter(np.float32(0), np.float32(1))
+    for x, flips in ((-tiny, 0), (0.0, 0), (tiny, 1)):
+        points = np.array([[0, 0], [1, 0], [1, 1], [x, 1]], dtype=np.float32)
+        positions = wp.array(points, dtype=wp.vec2, device=device)
+        indices = wp.array([[0, 1, 2], [0, 2, 3]], dtype=int, device=device)
+        test.assertEqual(_flip(positions, indices), flips)
+        out = indices.numpy()
+        _assert_valid_mesh(test, points, out)
+        diagonal = (1, 3) if flips else (0, 2)
+        test.assertEqual(len(_edge_map(out)[diagonal]), 2)
+
+
 def _is_delaunay(points, tris, tol=1e-9):
     for _edge, incident in _edge_map(tris).items():
         if len(incident) != 2:
@@ -584,6 +598,7 @@ add_function_test(
     devices=devices,
 )
 add_function_test(TestDelaunay, "test_flip_single_edge", test_flip_single_edge, devices=devices)
+add_function_test(TestDelaunay, "test_flip_across_cocircularity", test_flip_across_cocircularity, devices=devices)
 add_function_test(TestDelaunay, "test_flip_grid", test_flip_grid, devices=devices)
 add_function_test(TestDelaunay, "test_flip_grid_large", test_flip_grid_large, devices=devices)
 add_function_test(

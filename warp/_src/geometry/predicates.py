@@ -1,0 +1,970 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Geometric predicates on finite binary32 sites and additive power weights."""
+
+import warp as wp
+from warp._src.context import register_api_function
+from warp._src.geometry._predicate_math import PredicateEstimate, PredicateFilterResult, _make_operations
+
+
+def _public_predicate(func):
+    predicate = wp.func(func)
+    differentiable = func.__name__.endswith("_approx")
+    predicate.is_differentiable = differentiable
+    register_api_function(predicate, module="warp.geometry", python_callable=False, differentiable=differentiable)
+    return predicate
+
+
+_orient2d = _make_operations("orient2d", 2, lifted=False, weighted=False)
+
+
+@wp.func
+def _pack_orient2d(a: wp.vec2, b: wp.vec2, c: wp.vec2):
+    return wp.matrix_from_rows(a, b, c)
+
+
+@_public_predicate
+def orient2d(a: wp.vec2, b: wp.vec2, c: wp.vec2) -> wp.int32:
+    """Return +1 for counterclockwise order, -1 for clockwise order, and zero for collinearity.
+
+    All sites must be finite binary32 values.
+    The sign is nondifferentiable.
+
+    .. testcode::
+
+        import warp.geometry as geo
+
+        a = wp.array([[0.0, 0.0]], dtype=wp.vec2)
+        b = wp.vec2(1.0, 0.0)
+        c = wp.vec2(0.0, 1.0)
+        result = wp.map(geo.orient2d, a, b, c).numpy()
+        assert result[0] == 1
+    """
+    return _orient2d.sign(_pack_orient2d(a, b, c))
+
+
+@_public_predicate
+def orient2d_approx(a: wp.vec2, b: wp.vec2, c: wp.vec2) -> wp.float32:
+    """Return an approximate signed determinant in input precision. Its sign can be wrong near a tie.
+
+    All sites must be finite binary32 values.
+
+    .. testcode::
+
+        import warp.geometry as geo
+
+        a = wp.array([[0.0, 0.0]], dtype=wp.vec2)
+        b = wp.vec2(1.0, 0.0)
+        c = wp.vec2(0.0, 1.0)
+        result = wp.map(geo.orient2d_approx, a, b, c).numpy()
+        assert result[0] > 0
+    """
+    return _orient2d.approx(_pack_orient2d(a, b, c))
+
+
+@_public_predicate
+def orient2d_fast_filter(a: wp.vec2, b: wp.vec2, c: wp.vec2) -> PredicateFilterResult:
+    """Return a certified sign, an uncertain status requesting expansion, or an invalid-input status.
+
+    Nonfinite sites produce PredicateStatus.INVALID.
+
+    .. testcode::
+
+        import warp.geometry as geo
+
+        a = wp.array([[0.0, 0.0]], dtype=wp.vec2)
+        b = wp.vec2(1.0, 0.0)
+        c = wp.vec2(0.0, 1.0)
+        result = wp.map(geo.orient2d_fast_filter, a, b, c).numpy()
+        assert result["status"][0] == geo.PredicateStatus.CERTIFIED
+        assert result["sign"][0] == 1
+    """
+    return _orient2d.fast_filter(_pack_orient2d(a, b, c))
+
+
+@_public_predicate
+def orient2d_slow_expansion(a: wp.vec2, b: wp.vec2, c: wp.vec2) -> wp.int32:
+    """Evaluate the radix expansion directly and return its exact sign, including zero.
+
+    All sites must be finite binary32 values.
+
+    .. testcode::
+
+        import warp.geometry as geo
+
+        a = wp.array([[0.0, 0.0]], dtype=wp.vec2)
+        b = wp.vec2(1.0, 0.0)
+        c = wp.vec2(0.0, 1.0)
+        result = wp.map(geo.orient2d_slow_expansion, a, b, c).numpy()
+        assert result[0] == 1
+    """
+    return _orient2d.slow(_pack_orient2d(a, b, c)).sign
+
+
+@_public_predicate
+def orient2d_with_estimate(a: wp.vec2, b: wp.vec2, c: wp.vec2) -> PredicateEstimate:
+    """Return the exact sign and a signed FP64 estimate in original determinant units.
+
+    All sites must be finite binary32 values.
+    Both fields are nondifferentiable.
+
+    .. testcode::
+
+        import warp.geometry as geo
+
+        a = wp.array([[0.0, 0.0]], dtype=wp.vec2)
+        b = wp.vec2(1.0, 0.0)
+        c = wp.vec2(0.0, 1.0)
+        result = wp.map(geo.orient2d_with_estimate, a, b, c).numpy()
+        assert result["sign"][0] == 1
+    """
+    return _orient2d.estimate(_pack_orient2d(a, b, c))
+
+
+@_public_predicate
+def orient2d_cooperative(a: wp.vec2, b: wp.vec2, c: wp.vec2, active: bool) -> wp.int32:
+    """Collectively return the exact sign for each active lane in a tiled launch.
+
+    All sites must be finite binary32 values. All block lanes must participate, including inactive padding.
+    Inactive lanes return zero.
+
+    .. testcode::
+
+        import warp.geometry as geo
+
+        @wp.kernel
+        def classify(out: wp.array[int]):
+            block, lane = wp.tid()
+            a = wp.vec2(0.0)
+            b = wp.vec2(1.0, 0.0)
+            c = wp.vec2(0.0, 1.0)
+            sign = geo.orient2d_cooperative(a, b, c, lane == 0)
+            if lane == 0:
+                out[block] = sign
+
+        out = wp.empty(1, dtype=int)
+        wp.launch_tiled(classify, dim=1, inputs=[out], block_dim=32)
+        assert out.numpy()[0] == 1
+    """
+    return _orient2d.cooperative(_pack_orient2d(a, b, c), active)
+
+
+_orient3d = _make_operations("orient3d", 3, lifted=False, weighted=False)
+
+
+@wp.func
+def _pack_orient3d(a: wp.vec3, b: wp.vec3, c: wp.vec3, d: wp.vec3):
+    return wp.matrix_from_rows(a, b, c, d)
+
+
+@_public_predicate
+def orient3d(a: wp.vec3, b: wp.vec3, c: wp.vec3, d: wp.vec3) -> wp.int32:
+    """Return the exact sign of the determinant of the rows a-d, b-d and c-d.
+
+    All sites must be finite binary32 values.
+    The sign is nondifferentiable.
+
+    .. testcode::
+
+        import warp.geometry as geo
+
+        a = wp.array([[0.0, 0.0, 0.0]], dtype=wp.vec3)
+        b = wp.vec3(1.0, 0.0, 0.0)
+        c = wp.vec3(0.0, 1.0, 0.0)
+        d = wp.vec3(0.0, 0.0, 1.0)
+        result = wp.map(geo.orient3d, a, b, c, d).numpy()
+        assert result[0] == -1
+    """
+    return _orient3d.sign(_pack_orient3d(a, b, c, d))
+
+
+@_public_predicate
+def orient3d_approx(a: wp.vec3, b: wp.vec3, c: wp.vec3, d: wp.vec3) -> wp.float32:
+    """Return an approximate signed determinant in input precision. Its sign can be wrong near a tie.
+
+    All sites must be finite binary32 values.
+
+    .. testcode::
+
+        import warp.geometry as geo
+
+        a = wp.array([[0.0, 0.0, 0.0]], dtype=wp.vec3)
+        b = wp.vec3(1.0, 0.0, 0.0)
+        c = wp.vec3(0.0, 1.0, 0.0)
+        d = wp.vec3(0.0, 0.0, 1.0)
+        result = wp.map(geo.orient3d_approx, a, b, c, d).numpy()
+        assert result[0] < 0
+    """
+    return _orient3d.approx(_pack_orient3d(a, b, c, d))
+
+
+@_public_predicate
+def orient3d_fast_filter(a: wp.vec3, b: wp.vec3, c: wp.vec3, d: wp.vec3) -> PredicateFilterResult:
+    """Return a certified sign, an uncertain status requesting expansion, or an invalid-input status.
+
+    Nonfinite sites produce PredicateStatus.INVALID.
+
+    .. testcode::
+
+        import warp.geometry as geo
+
+        a = wp.array([[0.0, 0.0, 0.0]], dtype=wp.vec3)
+        b = wp.vec3(1.0, 0.0, 0.0)
+        c = wp.vec3(0.0, 1.0, 0.0)
+        d = wp.vec3(0.0, 0.0, 1.0)
+        result = wp.map(geo.orient3d_fast_filter, a, b, c, d).numpy()
+        assert result["status"][0] == geo.PredicateStatus.CERTIFIED
+        assert result["sign"][0] == -1
+    """
+    return _orient3d.fast_filter(_pack_orient3d(a, b, c, d))
+
+
+@_public_predicate
+def orient3d_slow_expansion(a: wp.vec3, b: wp.vec3, c: wp.vec3, d: wp.vec3) -> wp.int32:
+    """Evaluate the radix expansion directly and return its exact sign, including zero.
+
+    All sites must be finite binary32 values.
+
+    .. testcode::
+
+        import warp.geometry as geo
+
+        a = wp.array([[0.0, 0.0, 0.0]], dtype=wp.vec3)
+        b = wp.vec3(1.0, 0.0, 0.0)
+        c = wp.vec3(0.0, 1.0, 0.0)
+        d = wp.vec3(0.0, 0.0, 1.0)
+        result = wp.map(geo.orient3d_slow_expansion, a, b, c, d).numpy()
+        assert result[0] == -1
+    """
+    return _orient3d.slow(_pack_orient3d(a, b, c, d)).sign
+
+
+@_public_predicate
+def orient3d_with_estimate(a: wp.vec3, b: wp.vec3, c: wp.vec3, d: wp.vec3) -> PredicateEstimate:
+    """Return the exact sign and a signed FP64 estimate in original determinant units.
+
+    All sites must be finite binary32 values.
+    Both fields are nondifferentiable.
+
+    .. testcode::
+
+        import warp.geometry as geo
+
+        a = wp.array([[0.0, 0.0, 0.0]], dtype=wp.vec3)
+        b = wp.vec3(1.0, 0.0, 0.0)
+        c = wp.vec3(0.0, 1.0, 0.0)
+        d = wp.vec3(0.0, 0.0, 1.0)
+        result = wp.map(geo.orient3d_with_estimate, a, b, c, d).numpy()
+        assert result["sign"][0] == -1
+    """
+    return _orient3d.estimate(_pack_orient3d(a, b, c, d))
+
+
+@_public_predicate
+def orient3d_cooperative(a: wp.vec3, b: wp.vec3, c: wp.vec3, d: wp.vec3, active: bool) -> wp.int32:
+    """Collectively return the exact sign for each active lane in a tiled launch.
+
+    All sites must be finite binary32 values. All block lanes must participate, including inactive padding.
+    Inactive lanes return zero.
+
+    .. testcode::
+
+        import warp.geometry as geo
+
+        @wp.kernel
+        def classify(out: wp.array[int]):
+            block, lane = wp.tid()
+            a = wp.vec3(0.0)
+            b = wp.vec3(1.0, 0.0, 0.0)
+            c = wp.vec3(0.0, 1.0, 0.0)
+            d = wp.vec3(0.0, 0.0, 1.0)
+            sign = geo.orient3d_cooperative(a, b, c, d, lane == 0)
+            if lane == 0:
+                out[block] = sign
+
+        out = wp.empty(1, dtype=int)
+        wp.launch_tiled(classify, dim=1, inputs=[out], block_dim=32)
+        assert out.numpy()[0] == -1
+    """
+    return _orient3d.cooperative(_pack_orient3d(a, b, c, d), active)
+
+
+_incircle = _make_operations("incircle", 2, lifted=True, weighted=False)
+
+
+@wp.func
+def _pack_incircle(a: wp.vec2, b: wp.vec2, c: wp.vec2, q: wp.vec2):
+    return wp.matrix_from_rows(a, b, c, q)
+
+
+@_public_predicate
+def incircle(a: wp.vec2, b: wp.vec2, c: wp.vec2, q: wp.vec2) -> wp.int32:
+    """Return the oriented circumcircle sign, positive inside for counterclockwise abc.
+
+    All sites must be finite binary32 values.
+    The sign is nondifferentiable.
+
+    .. testcode::
+
+        import warp.geometry as geo
+
+        a = wp.array([[0.0, 0.0]], dtype=wp.vec2)
+        b = wp.vec2(1.0, 0.0)
+        c = wp.vec2(0.0, 1.0)
+        q = wp.vec2(0.25)
+        result = wp.map(geo.incircle, a, b, c, q).numpy()
+        assert result[0] == 1
+    """
+    return _incircle.sign(_pack_incircle(a, b, c, q))
+
+
+@_public_predicate
+def incircle_approx(a: wp.vec2, b: wp.vec2, c: wp.vec2, q: wp.vec2) -> wp.float32:
+    """Return an approximate signed determinant in input precision. Its sign can be wrong near a tie.
+
+    All sites must be finite binary32 values.
+
+    .. testcode::
+
+        import warp.geometry as geo
+
+        a = wp.array([[0.0, 0.0]], dtype=wp.vec2)
+        b = wp.vec2(1.0, 0.0)
+        c = wp.vec2(0.0, 1.0)
+        q = wp.vec2(0.25)
+        result = wp.map(geo.incircle_approx, a, b, c, q).numpy()
+        assert result[0] > 0
+    """
+    return _incircle.approx(_pack_incircle(a, b, c, q))
+
+
+@_public_predicate
+def incircle_fast_filter(a: wp.vec2, b: wp.vec2, c: wp.vec2, q: wp.vec2) -> PredicateFilterResult:
+    """Return a certified sign, an uncertain status requesting expansion, or an invalid-input status.
+
+    Nonfinite sites produce PredicateStatus.INVALID.
+
+    .. testcode::
+
+        import warp.geometry as geo
+
+        a = wp.array([[0.0, 0.0]], dtype=wp.vec2)
+        b = wp.vec2(1.0, 0.0)
+        c = wp.vec2(0.0, 1.0)
+        q = wp.vec2(0.25)
+        result = wp.map(geo.incircle_fast_filter, a, b, c, q).numpy()
+        assert result["status"][0] == geo.PredicateStatus.CERTIFIED
+        assert result["sign"][0] == 1
+    """
+    return _incircle.fast_filter(_pack_incircle(a, b, c, q))
+
+
+@_public_predicate
+def incircle_slow_expansion(a: wp.vec2, b: wp.vec2, c: wp.vec2, q: wp.vec2) -> wp.int32:
+    """Evaluate the radix expansion directly and return its exact sign, including zero.
+
+    All sites must be finite binary32 values.
+
+    .. testcode::
+
+        import warp.geometry as geo
+
+        a = wp.array([[0.0, 0.0]], dtype=wp.vec2)
+        b = wp.vec2(1.0, 0.0)
+        c = wp.vec2(0.0, 1.0)
+        q = wp.vec2(0.25)
+        result = wp.map(geo.incircle_slow_expansion, a, b, c, q).numpy()
+        assert result[0] == 1
+    """
+    return _incircle.slow(_pack_incircle(a, b, c, q)).sign
+
+
+@_public_predicate
+def incircle_with_estimate(a: wp.vec2, b: wp.vec2, c: wp.vec2, q: wp.vec2) -> PredicateEstimate:
+    """Return the exact sign and a signed FP64 estimate in original determinant units.
+
+    All sites must be finite binary32 values.
+    Both fields are nondifferentiable.
+
+    .. testcode::
+
+        import warp.geometry as geo
+
+        a = wp.array([[0.0, 0.0]], dtype=wp.vec2)
+        b = wp.vec2(1.0, 0.0)
+        c = wp.vec2(0.0, 1.0)
+        q = wp.vec2(0.25)
+        result = wp.map(geo.incircle_with_estimate, a, b, c, q).numpy()
+        assert result["sign"][0] == 1
+    """
+    return _incircle.estimate(_pack_incircle(a, b, c, q))
+
+
+@_public_predicate
+def incircle_cooperative(a: wp.vec2, b: wp.vec2, c: wp.vec2, q: wp.vec2, active: bool) -> wp.int32:
+    """Collectively return the exact sign for each active lane in a tiled launch.
+
+    All sites must be finite binary32 values. All block lanes must participate, including inactive padding.
+    Inactive lanes return zero.
+
+    .. testcode::
+
+        import warp.geometry as geo
+
+        @wp.kernel
+        def classify(out: wp.array[int]):
+            block, lane = wp.tid()
+            a = wp.vec2(0.0)
+            b = wp.vec2(1.0, 0.0)
+            c = wp.vec2(0.0, 1.0)
+            q = wp.vec2(0.25)
+            sign = geo.incircle_cooperative(a, b, c, q, lane == 0)
+            if lane == 0:
+                out[block] = sign
+
+        out = wp.empty(1, dtype=int)
+        wp.launch_tiled(classify, dim=1, inputs=[out], block_dim=32)
+        assert out.numpy()[0] == 1
+    """
+    return _incircle.cooperative(_pack_incircle(a, b, c, q), active)
+
+
+_incircle_weighted = _make_operations("incircle_weighted", 2, lifted=True, weighted=True)
+
+
+@wp.func
+def _pack_incircle_weighted(
+    a: wp.vec2, b: wp.vec2, c: wp.vec2, q: wp.vec2, wa: wp.float32, wb: wp.float32, wc: wp.float32, wq: wp.float32
+):
+    return wp.matrix_from_rows(
+        wp.vec3(a[0], a[1], wa), wp.vec3(b[0], b[1], wb), wp.vec3(c[0], c[1], wc), wp.vec3(q[0], q[1], wq)
+    )
+
+
+@_public_predicate
+def incircle_weighted(
+    a: wp.vec2, b: wp.vec2, c: wp.vec2, q: wp.vec2, wa: wp.float32, wb: wp.float32, wc: wp.float32, wq: wp.float32
+) -> wp.int32:
+    """Return the oriented power-circle sign, positive inside for counterclockwise abc.
+
+    All sites and squared-distance weights must be finite binary32 values.
+    The sign is nondifferentiable.
+
+    .. testcode::
+
+        import warp.geometry as geo
+
+        a = wp.array([[0.0, 0.0]], dtype=wp.vec2)
+        b = wp.vec2(1.0, 0.0)
+        c = wp.vec2(0.0, 1.0)
+        q = wp.vec2(0.25)
+        result = wp.map(geo.incircle_weighted, a, b, c, q, 0.0, 0.0, 0.0, 0.0).numpy()
+        assert result[0] == 1
+    """
+    return _incircle_weighted.sign(_pack_incircle_weighted(a, b, c, q, wa, wb, wc, wq))
+
+
+@_public_predicate
+def incircle_weighted_approx(
+    a: wp.vec2, b: wp.vec2, c: wp.vec2, q: wp.vec2, wa: wp.float32, wb: wp.float32, wc: wp.float32, wq: wp.float32
+) -> wp.float32:
+    """Return an approximate signed determinant in input precision. Its sign can be wrong near a tie.
+
+    All sites and squared-distance weights must be finite binary32 values.
+
+    .. testcode::
+
+        import warp.geometry as geo
+
+        a = wp.array([[0.0, 0.0]], dtype=wp.vec2)
+        b = wp.vec2(1.0, 0.0)
+        c = wp.vec2(0.0, 1.0)
+        q = wp.vec2(0.25)
+        result = wp.map(geo.incircle_weighted_approx, a, b, c, q, 0.0, 0.0, 0.0, 0.0).numpy()
+        assert result[0] > 0
+    """
+    return _incircle_weighted.approx(_pack_incircle_weighted(a, b, c, q, wa, wb, wc, wq))
+
+
+@_public_predicate
+def incircle_weighted_fast_filter(
+    a: wp.vec2, b: wp.vec2, c: wp.vec2, q: wp.vec2, wa: wp.float32, wb: wp.float32, wc: wp.float32, wq: wp.float32
+) -> PredicateFilterResult:
+    """Return a certified sign, an uncertain status requesting expansion, or an invalid-input status.
+
+    Nonfinite sites or weights produce PredicateStatus.INVALID.
+
+    .. testcode::
+
+        import warp.geometry as geo
+
+        a = wp.array([[0.0, 0.0]], dtype=wp.vec2)
+        b = wp.vec2(1.0, 0.0)
+        c = wp.vec2(0.0, 1.0)
+        q = wp.vec2(0.25)
+        result = wp.map(geo.incircle_weighted_fast_filter, a, b, c, q, 0.0, 0.0, 0.0, 0.0).numpy()
+        assert result["status"][0] == geo.PredicateStatus.CERTIFIED
+        assert result["sign"][0] == 1
+    """
+    return _incircle_weighted.fast_filter(_pack_incircle_weighted(a, b, c, q, wa, wb, wc, wq))
+
+
+@_public_predicate
+def incircle_weighted_slow_expansion(
+    a: wp.vec2, b: wp.vec2, c: wp.vec2, q: wp.vec2, wa: wp.float32, wb: wp.float32, wc: wp.float32, wq: wp.float32
+) -> wp.int32:
+    """Evaluate the radix expansion directly and return its exact sign, including zero.
+
+    All sites and squared-distance weights must be finite binary32 values.
+
+    .. testcode::
+
+        import warp.geometry as geo
+
+        a = wp.array([[0.0, 0.0]], dtype=wp.vec2)
+        b = wp.vec2(1.0, 0.0)
+        c = wp.vec2(0.0, 1.0)
+        q = wp.vec2(0.25)
+        result = wp.map(geo.incircle_weighted_slow_expansion, a, b, c, q, 0.0, 0.0, 0.0, 0.0).numpy()
+        assert result[0] == 1
+    """
+    return _incircle_weighted.slow(_pack_incircle_weighted(a, b, c, q, wa, wb, wc, wq)).sign
+
+
+@_public_predicate
+def incircle_weighted_with_estimate(
+    a: wp.vec2, b: wp.vec2, c: wp.vec2, q: wp.vec2, wa: wp.float32, wb: wp.float32, wc: wp.float32, wq: wp.float32
+) -> PredicateEstimate:
+    """Return the exact sign and a signed FP64 estimate in original determinant units.
+
+    All sites and squared-distance weights must be finite binary32 values.
+    Both fields are nondifferentiable.
+
+    .. testcode::
+
+        import warp.geometry as geo
+
+        a = wp.array([[0.0, 0.0]], dtype=wp.vec2)
+        b = wp.vec2(1.0, 0.0)
+        c = wp.vec2(0.0, 1.0)
+        q = wp.vec2(0.25)
+        result = wp.map(geo.incircle_weighted_with_estimate, a, b, c, q, 0.0, 0.0, 0.0, 0.0).numpy()
+        assert result["sign"][0] == 1
+    """
+    return _incircle_weighted.estimate(_pack_incircle_weighted(a, b, c, q, wa, wb, wc, wq))
+
+
+@_public_predicate
+def incircle_weighted_cooperative(
+    a: wp.vec2,
+    b: wp.vec2,
+    c: wp.vec2,
+    q: wp.vec2,
+    wa: wp.float32,
+    wb: wp.float32,
+    wc: wp.float32,
+    wq: wp.float32,
+    active: bool,
+) -> wp.int32:
+    """Collectively return the exact sign for each active lane in a tiled launch.
+
+    All sites and squared-distance weights must be finite binary32 values. All block lanes must participate, including inactive padding.
+    Inactive lanes return zero.
+
+    .. testcode::
+
+        import warp.geometry as geo
+
+        @wp.kernel
+        def classify(out: wp.array[int]):
+            block, lane = wp.tid()
+            a = wp.vec2(0.0)
+            b = wp.vec2(1.0, 0.0)
+            c = wp.vec2(0.0, 1.0)
+            q = wp.vec2(0.25)
+            sign = geo.incircle_weighted_cooperative(a, b, c, q, 0.0, 0.0, 0.0, 0.0, lane == 0)
+            if lane == 0:
+                out[block] = sign
+
+        out = wp.empty(1, dtype=int)
+        wp.launch_tiled(classify, dim=1, inputs=[out], block_dim=32)
+        assert out.numpy()[0] == 1
+    """
+    return _incircle_weighted.cooperative(_pack_incircle_weighted(a, b, c, q, wa, wb, wc, wq), active)
+
+
+_insphere = _make_operations("insphere", 3, lifted=True, weighted=False)
+
+
+@wp.func
+def _pack_insphere(a: wp.vec3, b: wp.vec3, c: wp.vec3, d: wp.vec3, q: wp.vec3):
+    return wp.matrix_from_rows(a, b, c, d, q)
+
+
+@_public_predicate
+def insphere(a: wp.vec3, b: wp.vec3, c: wp.vec3, d: wp.vec3, q: wp.vec3) -> wp.int32:
+    """Return the oriented circumsphere sign, positive inside for positive orient3d(a, b, c, d).
+
+    All sites must be finite binary32 values.
+    The sign is nondifferentiable.
+
+    .. testcode::
+
+        import warp.geometry as geo
+
+        a = wp.array([[0.0, 0.0, 0.0]], dtype=wp.vec3)
+        b = wp.vec3(1.0, 0.0, 0.0)
+        c = wp.vec3(0.0, 1.0, 0.0)
+        d = wp.vec3(0.0, 0.0, 1.0)
+        q = wp.vec3(0.25)
+        result = wp.map(geo.insphere, a, b, c, d, q).numpy()
+        assert result[0] == -1
+    """
+    return _insphere.sign(_pack_insphere(a, b, c, d, q))
+
+
+@_public_predicate
+def insphere_approx(a: wp.vec3, b: wp.vec3, c: wp.vec3, d: wp.vec3, q: wp.vec3) -> wp.float32:
+    """Return an approximate signed determinant in input precision. Its sign can be wrong near a tie.
+
+    All sites must be finite binary32 values.
+
+    .. testcode::
+
+        import warp.geometry as geo
+
+        a = wp.array([[0.0, 0.0, 0.0]], dtype=wp.vec3)
+        b = wp.vec3(1.0, 0.0, 0.0)
+        c = wp.vec3(0.0, 1.0, 0.0)
+        d = wp.vec3(0.0, 0.0, 1.0)
+        q = wp.vec3(0.25)
+        result = wp.map(geo.insphere_approx, a, b, c, d, q).numpy()
+        assert result[0] < 0
+    """
+    return _insphere.approx(_pack_insphere(a, b, c, d, q))
+
+
+@_public_predicate
+def insphere_fast_filter(a: wp.vec3, b: wp.vec3, c: wp.vec3, d: wp.vec3, q: wp.vec3) -> PredicateFilterResult:
+    """Return a certified sign, an uncertain status requesting expansion, or an invalid-input status.
+
+    Nonfinite sites produce PredicateStatus.INVALID.
+
+    .. testcode::
+
+        import warp.geometry as geo
+
+        a = wp.array([[0.0, 0.0, 0.0]], dtype=wp.vec3)
+        b = wp.vec3(1.0, 0.0, 0.0)
+        c = wp.vec3(0.0, 1.0, 0.0)
+        d = wp.vec3(0.0, 0.0, 1.0)
+        q = wp.vec3(0.25)
+        result = wp.map(geo.insphere_fast_filter, a, b, c, d, q).numpy()
+        assert result["status"][0] == geo.PredicateStatus.CERTIFIED
+        assert result["sign"][0] == -1
+    """
+    return _insphere.fast_filter(_pack_insphere(a, b, c, d, q))
+
+
+@_public_predicate
+def insphere_slow_expansion(a: wp.vec3, b: wp.vec3, c: wp.vec3, d: wp.vec3, q: wp.vec3) -> wp.int32:
+    """Evaluate the radix expansion directly and return its exact sign, including zero.
+
+    All sites must be finite binary32 values.
+
+    .. testcode::
+
+        import warp.geometry as geo
+
+        a = wp.array([[0.0, 0.0, 0.0]], dtype=wp.vec3)
+        b = wp.vec3(1.0, 0.0, 0.0)
+        c = wp.vec3(0.0, 1.0, 0.0)
+        d = wp.vec3(0.0, 0.0, 1.0)
+        q = wp.vec3(0.25)
+        result = wp.map(geo.insphere_slow_expansion, a, b, c, d, q).numpy()
+        assert result[0] == -1
+    """
+    return _insphere.slow(_pack_insphere(a, b, c, d, q)).sign
+
+
+@_public_predicate
+def insphere_with_estimate(a: wp.vec3, b: wp.vec3, c: wp.vec3, d: wp.vec3, q: wp.vec3) -> PredicateEstimate:
+    """Return the exact sign and a signed FP64 estimate in original determinant units.
+
+    All sites must be finite binary32 values.
+    Both fields are nondifferentiable.
+
+    .. testcode::
+
+        import warp.geometry as geo
+
+        a = wp.array([[0.0, 0.0, 0.0]], dtype=wp.vec3)
+        b = wp.vec3(1.0, 0.0, 0.0)
+        c = wp.vec3(0.0, 1.0, 0.0)
+        d = wp.vec3(0.0, 0.0, 1.0)
+        q = wp.vec3(0.25)
+        result = wp.map(geo.insphere_with_estimate, a, b, c, d, q).numpy()
+        assert result["sign"][0] == -1
+    """
+    return _insphere.estimate(_pack_insphere(a, b, c, d, q))
+
+
+@_public_predicate
+def insphere_cooperative(a: wp.vec3, b: wp.vec3, c: wp.vec3, d: wp.vec3, q: wp.vec3, active: bool) -> wp.int32:
+    """Collectively return the exact sign for each active lane in a tiled launch.
+
+    All sites must be finite binary32 values. All block lanes must participate, including inactive padding.
+    Inactive lanes return zero.
+
+    .. testcode::
+
+        import warp.geometry as geo
+
+        @wp.kernel
+        def classify(out: wp.array[int]):
+            block, lane = wp.tid()
+            a = wp.vec3(0.0)
+            b = wp.vec3(1.0, 0.0, 0.0)
+            c = wp.vec3(0.0, 1.0, 0.0)
+            d = wp.vec3(0.0, 0.0, 1.0)
+            q = wp.vec3(0.25)
+            sign = geo.insphere_cooperative(a, b, c, d, q, lane == 0)
+            if lane == 0:
+                out[block] = sign
+
+        out = wp.empty(1, dtype=int)
+        wp.launch_tiled(classify, dim=1, inputs=[out], block_dim=32)
+        assert out.numpy()[0] == -1
+    """
+    return _insphere.cooperative(_pack_insphere(a, b, c, d, q), active)
+
+
+_insphere_weighted = _make_operations("insphere_weighted", 3, lifted=True, weighted=True)
+
+
+@wp.func
+def _pack_insphere_weighted(
+    a: wp.vec3,
+    b: wp.vec3,
+    c: wp.vec3,
+    d: wp.vec3,
+    q: wp.vec3,
+    wa: wp.float32,
+    wb: wp.float32,
+    wc: wp.float32,
+    wd: wp.float32,
+    wq: wp.float32,
+):
+    return wp.matrix_from_rows(
+        wp.vec4(a[0], a[1], a[2], wa),
+        wp.vec4(b[0], b[1], b[2], wb),
+        wp.vec4(c[0], c[1], c[2], wc),
+        wp.vec4(d[0], d[1], d[2], wd),
+        wp.vec4(q[0], q[1], q[2], wq),
+    )
+
+
+@_public_predicate
+def insphere_weighted(
+    a: wp.vec3,
+    b: wp.vec3,
+    c: wp.vec3,
+    d: wp.vec3,
+    q: wp.vec3,
+    wa: wp.float32,
+    wb: wp.float32,
+    wc: wp.float32,
+    wd: wp.float32,
+    wq: wp.float32,
+) -> wp.int32:
+    """Return the oriented power-sphere sign, positive inside for positive orient3d(a, b, c, d).
+
+    All sites and squared-distance weights must be finite binary32 values.
+    The sign is nondifferentiable.
+
+    .. testcode::
+
+        import warp.geometry as geo
+
+        a = wp.array([[0.0, 0.0, 0.0]], dtype=wp.vec3)
+        b = wp.vec3(1.0, 0.0, 0.0)
+        c = wp.vec3(0.0, 1.0, 0.0)
+        d = wp.vec3(0.0, 0.0, 1.0)
+        q = wp.vec3(0.25)
+        result = wp.map(geo.insphere_weighted, a, b, c, d, q, 0.0, 0.0, 0.0, 0.0, 0.0).numpy()
+        assert result[0] == -1
+    """
+    return _insphere_weighted.sign(_pack_insphere_weighted(a, b, c, d, q, wa, wb, wc, wd, wq))
+
+
+@_public_predicate
+def insphere_weighted_approx(
+    a: wp.vec3,
+    b: wp.vec3,
+    c: wp.vec3,
+    d: wp.vec3,
+    q: wp.vec3,
+    wa: wp.float32,
+    wb: wp.float32,
+    wc: wp.float32,
+    wd: wp.float32,
+    wq: wp.float32,
+) -> wp.float32:
+    """Return an approximate signed determinant in input precision. Its sign can be wrong near a tie.
+
+    All sites and squared-distance weights must be finite binary32 values.
+
+    .. testcode::
+
+        import warp.geometry as geo
+
+        a = wp.array([[0.0, 0.0, 0.0]], dtype=wp.vec3)
+        b = wp.vec3(1.0, 0.0, 0.0)
+        c = wp.vec3(0.0, 1.0, 0.0)
+        d = wp.vec3(0.0, 0.0, 1.0)
+        q = wp.vec3(0.25)
+        result = wp.map(geo.insphere_weighted_approx, a, b, c, d, q, 0.0, 0.0, 0.0, 0.0, 0.0).numpy()
+        assert result[0] < 0
+    """
+    return _insphere_weighted.approx(_pack_insphere_weighted(a, b, c, d, q, wa, wb, wc, wd, wq))
+
+
+@_public_predicate
+def insphere_weighted_fast_filter(
+    a: wp.vec3,
+    b: wp.vec3,
+    c: wp.vec3,
+    d: wp.vec3,
+    q: wp.vec3,
+    wa: wp.float32,
+    wb: wp.float32,
+    wc: wp.float32,
+    wd: wp.float32,
+    wq: wp.float32,
+) -> PredicateFilterResult:
+    """Return a certified sign, an uncertain status requesting expansion, or an invalid-input status.
+
+    Nonfinite sites or weights produce PredicateStatus.INVALID.
+
+    .. testcode::
+
+        import warp.geometry as geo
+
+        a = wp.array([[0.0, 0.0, 0.0]], dtype=wp.vec3)
+        b = wp.vec3(1.0, 0.0, 0.0)
+        c = wp.vec3(0.0, 1.0, 0.0)
+        d = wp.vec3(0.0, 0.0, 1.0)
+        q = wp.vec3(0.25)
+        result = wp.map(geo.insphere_weighted_fast_filter, a, b, c, d, q, 0.0, 0.0, 0.0, 0.0, 0.0).numpy()
+        assert result["status"][0] == geo.PredicateStatus.CERTIFIED
+        assert result["sign"][0] == -1
+    """
+    return _insphere_weighted.fast_filter(_pack_insphere_weighted(a, b, c, d, q, wa, wb, wc, wd, wq))
+
+
+@_public_predicate
+def insphere_weighted_slow_expansion(
+    a: wp.vec3,
+    b: wp.vec3,
+    c: wp.vec3,
+    d: wp.vec3,
+    q: wp.vec3,
+    wa: wp.float32,
+    wb: wp.float32,
+    wc: wp.float32,
+    wd: wp.float32,
+    wq: wp.float32,
+) -> wp.int32:
+    """Evaluate the radix expansion directly and return its exact sign, including zero.
+
+    All sites and squared-distance weights must be finite binary32 values.
+
+    .. testcode::
+
+        import warp.geometry as geo
+
+        a = wp.array([[0.0, 0.0, 0.0]], dtype=wp.vec3)
+        b = wp.vec3(1.0, 0.0, 0.0)
+        c = wp.vec3(0.0, 1.0, 0.0)
+        d = wp.vec3(0.0, 0.0, 1.0)
+        q = wp.vec3(0.25)
+        result = wp.map(geo.insphere_weighted_slow_expansion, a, b, c, d, q, 0.0, 0.0, 0.0, 0.0, 0.0).numpy()
+        assert result[0] == -1
+    """
+    return _insphere_weighted.slow(_pack_insphere_weighted(a, b, c, d, q, wa, wb, wc, wd, wq)).sign
+
+
+@_public_predicate
+def insphere_weighted_with_estimate(
+    a: wp.vec3,
+    b: wp.vec3,
+    c: wp.vec3,
+    d: wp.vec3,
+    q: wp.vec3,
+    wa: wp.float32,
+    wb: wp.float32,
+    wc: wp.float32,
+    wd: wp.float32,
+    wq: wp.float32,
+) -> PredicateEstimate:
+    """Return the exact sign and a signed FP64 estimate in original determinant units.
+
+    All sites and squared-distance weights must be finite binary32 values.
+    Both fields are nondifferentiable.
+
+    .. testcode::
+
+        import warp.geometry as geo
+
+        a = wp.array([[0.0, 0.0, 0.0]], dtype=wp.vec3)
+        b = wp.vec3(1.0, 0.0, 0.0)
+        c = wp.vec3(0.0, 1.0, 0.0)
+        d = wp.vec3(0.0, 0.0, 1.0)
+        q = wp.vec3(0.25)
+        result = wp.map(geo.insphere_weighted_with_estimate, a, b, c, d, q, 0.0, 0.0, 0.0, 0.0, 0.0).numpy()
+        assert result["sign"][0] == -1
+    """
+    return _insphere_weighted.estimate(_pack_insphere_weighted(a, b, c, d, q, wa, wb, wc, wd, wq))
+
+
+@_public_predicate
+def insphere_weighted_cooperative(
+    a: wp.vec3,
+    b: wp.vec3,
+    c: wp.vec3,
+    d: wp.vec3,
+    q: wp.vec3,
+    wa: wp.float32,
+    wb: wp.float32,
+    wc: wp.float32,
+    wd: wp.float32,
+    wq: wp.float32,
+    active: bool,
+) -> wp.int32:
+    """Collectively return the exact sign for each active lane in a tiled launch.
+
+    All sites and squared-distance weights must be finite binary32 values. All block lanes must participate, including inactive padding.
+    Inactive lanes return zero.
+
+    .. testcode::
+
+        import warp.geometry as geo
+
+        @wp.kernel
+        def classify(out: wp.array[int]):
+            block, lane = wp.tid()
+            a = wp.vec3(0.0)
+            b = wp.vec3(1.0, 0.0, 0.0)
+            c = wp.vec3(0.0, 1.0, 0.0)
+            d = wp.vec3(0.0, 0.0, 1.0)
+            q = wp.vec3(0.25)
+            sign = geo.insphere_weighted_cooperative(a, b, c, d, q, 0.0, 0.0, 0.0, 0.0, 0.0, lane == 0)
+            if lane == 0:
+                out[block] = sign
+
+        out = wp.empty(1, dtype=int)
+        wp.launch_tiled(classify, dim=1, inputs=[out], block_dim=32)
+        assert out.numpy()[0] == -1
+    """
+    return _insphere_weighted.cooperative(_pack_insphere_weighted(a, b, c, d, q, wa, wb, wc, wd, wq), active)

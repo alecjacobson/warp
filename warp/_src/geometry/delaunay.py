@@ -31,6 +31,7 @@ import numpy as np
 
 import warp as wp
 from warp._src.geometry.marching_cubes import IsoSurfaceMarchingCubes
+from warp._src.geometry.predicates import incircle
 from warp._src.types import type_repr, types_equal
 from warp._src.utils import array_scan
 
@@ -67,35 +68,13 @@ def signed_area(a: wp.vec2, b: wp.vec2, c: wp.vec2) -> float:
 
 
 @wp.func
-def _in_circle_det(a: wp.vec2, b: wp.vec2, c: wp.vec2, d: wp.vec2) -> float:
-    """Return the in-circle determinant for the circumcircle of triangle ``abc`` and point ``d``.
-
-    For a counterclockwise triangle ``abc``, the result is positive when ``d``
-    lies strictly inside the circumcircle, zero when the four points are
-    cocircular, and negative when ``d`` lies outside.
-    """
-    ad = a - d
-    bd = b - d
-    cd = c - d
-    ad2 = wp.dot(ad, ad)
-    bd2 = wp.dot(bd, bd)
-    cd2 = wp.dot(cd, cd)
-    return (
-        ad[0] * (bd[1] * cd2 - cd[1] * bd2)
-        - ad[1] * (bd[0] * cd2 - cd[0] * bd2)
-        + ad2 * (bd[0] * cd[1] - bd[1] * cd[0])
-    )
-
-
-@wp.func
 def in_circle(a: wp.vec2, b: wp.vec2, c: wp.vec2, d: wp.vec2) -> bool:
     """Return ``True`` if point ``d`` lies inside the circumcircle of triangle ``abc``.
 
-    The triangle ``abc`` is assumed to be counterclockwise. This uses the
-    standard floating-point in-circle determinant, which is accurate for
-    well-conditioned configurations but is not an exact geometric predicate.
+    The triangle ``abc`` is assumed to be counterclockwise. For finite sites
+    the decision is exact, and a cocircular query leaves the diagonal in place.
     """
-    return _in_circle_det(a, b, c, d) > 0.0
+    return incircle(a, b, c, d) > 0
 
 
 # ---------------------------------------------------------------------------
@@ -522,7 +501,7 @@ class _DelaunayFlipper(_EdgeFlipper):
 
         # Delaunay test: flip only if the opposite apex is inside the circumcircle.
         # Triangle (c, a, b) is counterclockwise, matching the input winding.
-        if _in_circle_det(pc, pa, pb, pd) <= 0.0:
+        if not in_circle(pc, pa, pb, pd):
             return False
 
         # Reject flips that would create degenerate triangles in a reference config.

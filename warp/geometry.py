@@ -22,6 +22,21 @@ that launch kernels over a whole mesh or grid. The kernel API includes Warp
 functions, such as :func:`swept_volume_sdf`, that evaluate a single point and may
 be called from your own :func:`warp.kernel` definitions and other Warp functions.
 
+Geometric predicates accept finite binary32 sites (``wp.vec2`` or ``wp.vec3``).
+Power predicates take one additional ``wp.float32`` weight per site, in the
+same order and in squared-distance units. Exact signs are -1, 0 and +1.
+A zero preserves a tie for the caller's boundary or perturbation rule.
+Multiply a circle or sphere sign by the orientation sign for a winding-independent
+inside test on a nonsingular base.
+
+Scalar calls can occur in divergent control flow. Use ``_with_estimate`` for
+a signed FP64 magnitude in determinant units and ``_approx`` for an ordinary
+FP32 determinant. Only a certified ``_fast_filter`` result carries a usable
+sign. Retry uncertain cases with ``_slow_expansion`` on the original operands.
+For ``_cooperative``, every lane of a tiled block must reach the call, including
+padding. Pass ``active=False`` for lanes without inputs. Exact calls accept
+either caller setting for ``fast_math`` and ``fuse_fp``.
+
 Usage:
     This module must be explicitly imported::
 
@@ -65,3 +80,47 @@ from warp._src.geometry.intersect import intersect_tri_tri as intersect_tri_tri
 from warp._src.geometry.intersect import intersect_tri_tri_self as intersect_tri_tri_self
 from warp._src.geometry import super_fibonacci as super_fibonacci
 from warp._src.geometry import swept_volume_sdf as swept_volume_sdf
+
+from warp._src.geometry._predicate_math import (
+    PredicateEstimate as PredicateEstimate,
+    PredicateFilterResult as PredicateFilterResult,
+    PredicateStatus as PredicateStatus,
+)
+from warp._src.geometry.predicates import (
+    incircle as incircle,
+    incircle_approx as incircle_approx,
+    incircle_cooperative as incircle_cooperative,
+    incircle_fast_filter as incircle_fast_filter,
+    incircle_slow_expansion as incircle_slow_expansion,
+    incircle_weighted as incircle_weighted,
+    incircle_weighted_approx as incircle_weighted_approx,
+    incircle_weighted_cooperative as incircle_weighted_cooperative,
+    incircle_weighted_fast_filter as incircle_weighted_fast_filter,
+    incircle_weighted_slow_expansion as incircle_weighted_slow_expansion,
+    incircle_weighted_with_estimate as incircle_weighted_with_estimate,
+    incircle_with_estimate as incircle_with_estimate,
+    insphere as insphere,
+    insphere_approx as insphere_approx,
+    insphere_cooperative as insphere_cooperative,
+    insphere_fast_filter as insphere_fast_filter,
+    insphere_slow_expansion as insphere_slow_expansion,
+    insphere_weighted as insphere_weighted,
+    insphere_weighted_approx as insphere_weighted_approx,
+    insphere_weighted_cooperative as insphere_weighted_cooperative,
+    insphere_weighted_fast_filter as insphere_weighted_fast_filter,
+    insphere_weighted_slow_expansion as insphere_weighted_slow_expansion,
+    insphere_weighted_with_estimate as insphere_weighted_with_estimate,
+    insphere_with_estimate as insphere_with_estimate,
+    orient2d as orient2d,
+    orient2d_approx as orient2d_approx,
+    orient2d_cooperative as orient2d_cooperative,
+    orient2d_fast_filter as orient2d_fast_filter,
+    orient2d_slow_expansion as orient2d_slow_expansion,
+    orient2d_with_estimate as orient2d_with_estimate,
+    orient3d as orient3d,
+    orient3d_approx as orient3d_approx,
+    orient3d_cooperative as orient3d_cooperative,
+    orient3d_fast_filter as orient3d_fast_filter,
+    orient3d_slow_expansion as orient3d_slow_expansion,
+    orient3d_with_estimate as orient3d_with_estimate,
+)
