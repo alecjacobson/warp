@@ -375,7 +375,7 @@ For each alternative, the goal is to **demonstrate a concrete robustness gap for
 
 The 84 CPU and CUDA unit tests exercise all four combinations of caller `fast_math` and `fuse_fp`. An additional 2,049 cases per family used uniformly sampled finite binary32 bit patterns, with every fifth query repeated. Scalar, forced expansion and cooperative results agreed with independent rational determinants on both devices for all 12,294 inputs. On the 67-case per-family regression corpus, the largest observed relative error of a nonzero `_with_estimate` result was `1.18e-10` (incircle). The sign was exact throughout. The physical-volume adapter `-orient3d_with_estimate(...).estimate / 6` agreed with Warpower on an ordinary tetrahedron, the nearly flat signed fixtures and exact zero. Each `_approx` gradient also matched the polynomial derivative on an integer-coordinate fixture. [Regression tests](../warp/tests/geometry/test_predicates.py) · [Rational oracle](../warp/tests/geometry/_predicate_reference.py)
 
-**Batch setup.** Timings use 8,192 calls unless specified. Ordinary sites and weights come from a seeded Gaussian generator. A 1% mixture replaces 82 scattered calls. `rotated` uses randomly translated and power-of-two-scaled lattice circles or spheres, and coplanar or collinear sites for orientation. `residual` displaces a planar or spherical query by `±2^-149` to demand opposite nonzero signs. `box` exercises the alternative lift on rectangular and cuboid corners. Measurements include the launch or host-call boundary, reductions to a sign, queue reset and scatter where applicable. Buffers are reused. CUDA times include stream completion. Runs alternate after warmup. The confidence intervals are percentile bootstraps of paired median time ratios. The GPU is an RTX PRO 6000 Blackwell Server Edition MIG 1g.24gb, SM 120, with Warp NVRTC 12.9 and driver 13.2. CPU runs use a single thread on an AMD EPYC 9B45 in a four-CPU-quota cgroup. During the pinned native CPU comparison the cgroup recorded 0 throttled periods and 0.0 ms of throttled CPU time.
+**Batch setup.** Timings use 8,192 calls unless specified. Ordinary sites and weights come from a seeded Gaussian generator. A 1% mixture replaces 82 scattered calls. `rotated` uses randomly translated and power-of-two-scaled lattice circles or spheres, and coplanar or collinear sites for orientation. `residual` displaces a planar or spherical query by `±2^-149` to demand opposite nonzero signs. `box` exercises the alternative lift on rectangular and cuboid corners. Measurements include the launch or host-call boundary, reductions to a sign, queue reset and scatter where applicable. Buffers are reused. CUDA times include stream completion. Runs alternate after warmup. The confidence intervals are percentile bootstraps of paired median time ratios. The GPU is an RTX PRO 6000 Blackwell Server Edition MIG 1g.24gb, SM 120, with driver 13.2. Warp used NVRTC 13.2 for the [Nick Leaf comparison](#native-cuda-benchmark-with-nick-leaf) and NVRTC 12.9 for the other CUDA tables. CPU runs use a single thread on an AMD EPYC 9B45 in a four-CPU-quota cgroup. During the pinned native CPU comparison the cgroup recorded 0 throttled periods and 0.0 ms of throttled CPU time.
 
 #### Caller compiler-flag timings
 
@@ -434,7 +434,7 @@ The following medians are microseconds for the same 8,192 inputs with 82 scatter
 | insphere | 326.5 | 146.7 | 380.9 | 3 | 2.22 [2.19, 2.25] |
 | insphere_weighted | 424.2 | 134.3 | 501.5 | 2 | 3.15 [3.10, 3.20] |
 
-For unweighted insphere with 82 scattered residuals, increasing the cooperative group from 32 to 64 lanes reduced batch time from 146.7 to 113.8 µs. The scalar call took 325.1 µs in the 64-lane comparison, giving a paired speedup of 2.85× (95% interval 2.78–2.87). Nick's native split driver completed the same distribution in 65.1 µs including layout conversion.
+For unweighted insphere with 82 scattered residuals, increasing the cooperative group from 32 to 64 lanes reduced batch time from 146.7 to 113.8 µs. The scalar call took 325.1 µs in the 64-lane comparison, giving a paired speedup of 2.85× (95% interval 2.78–2.87). The [matched CUDA 13.2 comparison](#native-cuda-benchmark-with-nick-leaf) below times the same distribution against Nick’s split driver.
 
 With ordinary weighted-sphere inputs the filter accepted all 8,192 calls. Scalar and cooperative took 22.1 and 22.4 µs. With all calls difficult they took 3.15 and 3.00 ms. The lattice certificate accepted all the injected circle/sphere ties in the rotated dataset. On a captured 65,536-call weighted-sphere batch with 655 scattered residuals, scalar, cooperative and split took 2.08, 0.359 and 2.38 ms. Clustering the same 655 difficult calls raised the maximum retries per group from 3 to 32 and cooperative time to 1.53 ms. The scalar/cooperative ratio fell from 5.89 [5.67, 6.10] to 1.53 [1.53, 1.53].
 
@@ -442,33 +442,35 @@ For weighted sphere the driver reports 122 registers per thread for both the 256
 
 #### Native CUDA benchmark with Nick Leaf
 
-On 8,192 unweighted `insphere` calls with 82 scattered nonzero residuals, **Nick’s split driver was 1.79× faster than Warp’s 64-lane cooperative call and 5.11× faster than scalar Warp**. The driver starts with the same resident FP32 sites, packs them into FP64 columns, resets its queue, filters, expands and writes int32 signs. All four paths matched the rational oracle on every input. These are warm, individually launched operations with stream completion, in 31 randomized paired rounds on the Blackwell MIG device above. The last column divides paired Warp time by Nick’s time.
+With **NVRTC 13.2 for Warp and NVCC 13.2.78 for Nick**, Nick’s split driver was **1.38× faster than 64-lane cooperative Warp and 3.92× faster than scalar Warp** on 8,192 unweighted `insphere` calls. Both started with the same resident FP32 sites. Nick’s timing includes packing FP64 columns, resetting the queue, filtering, expanding the 82 scattered nonzero residuals, and writing int32 signs. All four implementations matched an independent rational determinant on every input.
+
+Each of 31 paired rounds timed all four warmed implementations in randomized order, including stream completion. Times are median microseconds per batch. The speedup is the median paired Warp time divided by Nick’s time. Both compilers targeted `sm_120`. Warp used its default caller options and a fresh kernel cache. Native implicit contraction was disabled as required by Nick’s headers. The GPU was reserved exclusively, and the four-core CPU cgroup recorded zero throttling during the matched run.
 
 | Implementation | Median µs per 8,192 calls | Nick’s speedup (95% interval) |
 | --- | ---: | ---: |
-| Nick Leaf, split CUDA driver | 63.7 | baseline |
-| Warp scalar | 325.7 | 5.11× (5.07–5.14) |
-| Warp cooperative, 32 lanes | 145.2 | 2.28× (2.27–2.30) |
-| Warp cooperative, 64 lanes | 113.7 | 1.79× (1.78–1.80) |
+| Nick Leaf, split CUDA driver | 81.7 | baseline |
+| Warp scalar | 320.0 | 3.92× (3.88–3.95) |
+| Warp cooperative, 32 lanes | 145.4 | 1.78× (1.77–1.79) |
+| Warp cooperative, 64 lanes | 113.1 | 1.38× (1.37–1.39) |
 
-The native compiler version matters here. The table uses NVCC 13.4.92 targeting `sm_120`, with implicit contraction disabled as required by the native headers. Rebuilding the same adapter with NVCC 12.9.86 gave 83.2 µs for Nick’s driver and a 1.37× paired speedup over 64-lane Warp (95% interval 1.36–1.38). Warp used its embedded NVRTC 12.9 and default caller options in both comparisons. Both runs used a four-core CPU quota with zero throttling.
+**Effect of the native compiler.** With Warp fixed at NVRTC 13.2, rebuilding Nick’s driver with NVCC 13.4.92 reduced its median time to 63.9 µs. In that run 64-lane Warp took 113.4 µs and scalar Warp took 321.7 µs. Nick’s paired speedups were 1.77× (95% interval 1.75–1.79) and 5.02× (4.97–5.05) respectively. All 8,192 signs again matched the oracle. The CPU cgroup recorded one throttled period, totaling 0.077 ms over the run.
 
-Run the head-to-head from the Warp checkout with Nick’s `sewchuck-bench-cleanup` sources. The runner builds the adapter in a temporary directory and prints the NVCC version, the number of queued cases, timings and paired intervals. Use `--nvcc /path/to/nvcc` to select the native compiler. [Benchmark runner](../tools/experiments/compare_mesh_insphere.py) · [CUDA adapter](../tools/experiments/mesh_insphere_split.cu)
+Run the head-to-head from the Warp checkout with Nick’s `sewchuck-bench-cleanup` sources. The runner builds the adapter in a temporary directory and reports both compiler versions, the number of queued cases, timings and paired intervals. [Benchmark runner](../tools/experiments/compare_mesh_insphere.py) · [CUDA adapter](../tools/experiments/mesh_insphere_split.cu)
 
 ```sh
-uv run -m tools.experiments.compare_mesh_insphere --mesh-experiments /path/to/mesh-experiments --verify
+uv run -m tools.experiments.compare_mesh_insphere --mesh-experiments /path/to/mesh-experiments --nvcc /path/to/cuda-13.2/bin/nvcc --verify
 ```
 
-**Four-predicate comparison.** Median microseconds, 1% residuals, 15 paired runs. The first five timing columns start with the same FP32 array-of-structures data. Split and fused include conversion to the driver's FP64 structure-of-arrays layout and conversion back to integer signs. The prepacked column times the split path with the converted inputs resident. The native scalar callable used 1,024 grid-stride workers with one global workspace each. The drivers used 32 blocks, with fused group widths 2, 8, 8 and 16 and split fallback widths 2, 4, 4 and 4 in row order. Scalar, fused and split native signs matched the 67 rational regression inputs per family on CUDA.
+**Four-predicate comparison with both compilers at 13.2.** Median microseconds per 8,192 calls with 1% scattered residuals, 15 randomized paired rounds. The first five timing columns start with the same FP32 array-of-structures data. Native fused and split include conversion to FP64 columns and conversion back to integer signs. The prepacked column uses resident FP64 columns. Warp’s collective uses 32 lanes. The native scalar callable used 1,024 grid-stride workers, each with a global workspace. The native drivers used 32 blocks, with fused group widths 2, 8, 8 and 16 and split fallback widths 2, 4, 4 and 4 in row order. Every implementation matched the rational oracle on each timed input. Nick’s scalar, fused and split drivers also passed the 67-case regression corpus per predicate.
 
-| Predicate | Warp scalar | Warp collective | Native scalar | Native fused | Native split | Native split prepacked | Native split / Warp scalar [95% interval] |
+| Predicate | Warp scalar | Warp collective | Native scalar | Native fused | Native split | Native split prepacked | Warp scalar / native split (95% interval) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
-| orient2d | 19.4 | 21.7 | 54.8 | 56.6 | 25.9 | 21.2 | 1.30 [1.28, 1.34] |
-| orient3d | 27.5 | 26.3 | 139.2 | 84.8 | 34.4 | 29.1 | 1.24 [1.24, 1.25] |
-| incircle | 39.2 | 34.2 | 207.9 | 95.3 | 37.4 | 32.8 | 0.93 [0.91, 0.96] |
-| insphere | 325.9 | 146.9 | 634.6 | 198.3 | 65.1 | 59.9 | 0.20 [0.20, 0.20] |
+| orient2d | 19.0 | 20.7 | 76.1 | 72.0 | 27.9 | 23.6 | 0.68× (0.66–0.81) |
+| orient3d | 27.8 | 25.8 | 200.4 | 110.6 | 39.8 | 34.7 | 0.70× (0.69–0.71) |
+| incircle | 40.7 | 35.3 | 296.8 | 133.0 | 46.0 | 41.1 | 0.90× (0.87–0.92) |
+| insphere | 321.4 | 145.4 | 887.3 | 272.9 | 82.4 | 76.9 | 3.92× (3.86–3.95) |
 
-The winner changes with the input. On the rotated sphere ties, scalar Warp took 27.1 µs against 36.6 µs for the native split path (30.9 µs prepacked). On the nonzero residuals the native split path took 65.1 µs against 146.9 µs for the Warp collective. The native fallback remains the performance target for that workload.
+The winner changes with the input. Replacing the 82 nonzero `insphere` residuals with rotated lattice ties gave 27.3 µs for scalar Warp and 43.1 µs for Nick’s split path (37.6 µs prepacked). Scalar Warp was 1.58× faster on these ties (95% paired interval 1.50–1.61). Warp’s filter can certify them as exact zeros. The four-predicate and rotated-tie runs recorded zero CPU throttling.
 
 #### Warpower CUDA comparisons
 

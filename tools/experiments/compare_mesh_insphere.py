@@ -23,7 +23,7 @@ import warp as wp
 from tools.experiments.benchmark_predicates import inputs, make_kernels, time_operations, verify_signs
 
 
-def benchmark(args, device, native, nvcc_version):
+def benchmark(args, device, native, nvcc_version, nvrtc_version):
     Sites, Weights, scalar, cooperative, _, _ = make_kernels("insphere")
     points, weights = inputs("insphere", args.count, args.hard, shape=args.shape)
     sites = wp.array(points, dtype=Sites, device=device)
@@ -77,6 +77,7 @@ def benchmark(args, device, native, nvcc_version):
         json.dumps(
             {
                 "device": device.name,
+                "nvrtc_version": nvrtc_version,
                 "nvcc_version": nvcc_version,
                 "calls": args.count,
                 "hard": args.hard,
@@ -131,7 +132,7 @@ def main():
             check=True,
         )
         version = subprocess.check_output([args.nvcc, "--version"], text=True).strip()
-        benchmark(args, device, ctypes.CDLL(str(library)), version)
+        benchmark(args, device, ctypes.CDLL(str(library)), version, wp.print_diagnostics()["nvrtc"])
 
 
 if __name__ == "__main__":
