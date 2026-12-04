@@ -146,7 +146,22 @@ def _cases(dim, lifted, weighted, dtype=np.float32):
                 boundary.extend((square, square[[1, 0, 2, 3]]))
         sites = np.concatenate((sites, boundary))
         weights = np.pad(weights, ((0, len(boundary)), (0, 0)))
-    return sites, weights
+    # A squared displacement smaller than half an ulp at one can disappear
+    # from a rounded product or lift. Swapping two defining sites reverses
+    # the sign, and an affine power weight preserves the lifted sign.
+    step = 2.0 ** (-13 if dtype == np.float32 else -27)
+    if lifted:
+        case = np.vstack((np.eye(dim), -np.eye(dim)[:2])).astype(dtype)
+        case[-1, 0] = step
+    else:
+        case = np.vstack((np.eye(dim), np.zeros(dim))).astype(dtype)
+        case[:2, :2] = [[1 + step, 1], [1, 1 - step]]
+    swapped = case.copy()
+    swapped[[0, 1]] = case[[1, 0]]
+    extra = np.stack((case, swapped))
+    sites = np.concatenate((sites, extra))
+    powers = extra[:, :, 0] if weighted else np.zeros(extra.shape[:2], dtype=dtype)
+    return sites, np.concatenate((weights, powers))
 
 
 def _check_family(test, device, predicate, dim, lifted, weighted, fast_math, fuse_fp, dtype):
