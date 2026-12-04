@@ -37,23 +37,24 @@ ffHull's implemented `o3d_sign` applies a Shewchuk-style permanent bound, then g
 The proposed `warp.geometry` API is listed below using separate `*_with_estimate` functions as a provisional spelling. Whether to request the estimate by function name or by parameter is open. The examples below describe the result in either case.
 
 ```text
-orient2d                  incircle                  incircle_weighted
-orient2d_approx           incircle_approx           incircle_weighted_approx
-orient2d_with_estimate    incircle_with_estimate    incircle_weighted_with_estimate
-orient2d_cooperative      incircle_cooperative      incircle_weighted_cooperative
-orient2d_fast_filter      incircle_fast_filter      incircle_weighted_fast_filter
-orient2d_slow_expansion   incircle_slow_expansion   incircle_weighted_slow_expansion
+orient2d                              incircle                              incircle_weighted
+orient2d_approx                       incircle_approx                       incircle_weighted_approx
+orient2d_with_estimate                incircle_with_estimate                incircle_weighted_with_estimate
+orient2d_cooperative                  incircle_cooperative                  incircle_weighted_cooperative
+orient2d_fast_filter                  incircle_fast_filter                  incircle_weighted_fast_filter
+orient2d_slow_expansion               incircle_slow_expansion               incircle_weighted_slow_expansion
+orient2d_slow_expansion_cooperative   incircle_slow_expansion_cooperative   incircle_weighted_slow_expansion_cooperative
 
-orient3d                  insphere                  insphere_weighted
-orient3d_approx           insphere_approx           insphere_weighted_approx
-orient3d_with_estimate    insphere_with_estimate    insphere_weighted_with_estimate
-orient3d_cooperative      insphere_cooperative      insphere_weighted_cooperative
-orient3d_fast_filter      insphere_fast_filter      insphere_weighted_fast_filter
-orient3d_slow_expansion   insphere_slow_expansion   insphere_weighted_slow_expansion
-                          insphere_slow_expansion_cooperative
+orient3d                              insphere                              insphere_weighted
+orient3d_approx                       insphere_approx                       insphere_weighted_approx
+orient3d_with_estimate                insphere_with_estimate                insphere_weighted_with_estimate
+orient3d_cooperative                  insphere_cooperative                  insphere_weighted_cooperative
+orient3d_fast_filter                  insphere_fast_filter                  insphere_weighted_fast_filter
+orient3d_slow_expansion               insphere_slow_expansion               insphere_weighted_slow_expansion
+orient3d_slow_expansion_cooperative   insphere_slow_expansion_cooperative   insphere_weighted_slow_expansion_cooperative
 ```
 
-The first prototype would accept finite `wp.vec2` or `wp.vec3` sites and `wp.float32` weights. Matching `wp.vec2d` / `wp.vec3d` and `wp.float64` overloads would need their own range guarantees. The six scalar calls below return a nondifferentiable `wp.int32` sign (−1, 0 or +1) and can run in divergent control flow. Zero means the determinant of the stored inputs is exactly zero. Each variant takes the same sites and weights in the same order. The filtered cooperative calls take a trailing `active` flag. With `insphere_slow_expansion_cooperative`, the entire block supplies one common query and every lane gets its sign.
+The first prototype would accept finite `wp.vec2` or `wp.vec3` sites and `wp.float32` weights. Matching `wp.vec2d` / `wp.vec3d` and `wp.float64` overloads would need their own range guarantees. The six scalar calls below return a nondifferentiable `wp.int32` sign (−1, 0 or +1) and can run in divergent control flow. Zero means the determinant of the stored inputs is exactly zero. Each variant takes the same sites and weights in the same order. The filtered cooperative calls take a trailing `active` flag. With each `*_slow_expansion_cooperative` call, the entire block supplies one common query and every lane gets its sign.
 
 | Scalar call | Meaning of a positive result |
 | --- | --- |
@@ -171,9 +172,9 @@ The second launch uses the capacity `n` so the count stays on device. Only the f
 
 For a large batch, compare the per-item atomic above with reserving a single contiguous queue range per block. A scan of the retry flags gives each pending lane its offset within that range. For traversal callers, the queue entry can instead identify a whole query. If a predicate is uncertain, stop before publishing a hit or changing topology, then replay that query from its original inputs. This preserves decisions that depend on earlier predicate results.
 
-### Cooperative expansion of a queued sphere
+### Cooperative expansion of a queued predicate
 
-A caller that already has a queue of uncertain spheres can hand one sphere at a time to a whole block. `insphere_slow_expansion_cooperative(a, b, c, d, q) -> wp.int32` skips filtering. All lanes call it together with identical finite FP32 sites, and all receive the same exact sign. The caller can also force expansion on any finite sphere query. The helper takes no queue, worker ID, active mask or caller-owned scratch.
+All six families can resolve a compacted queue with one query per block at a time. For example, `insphere_slow_expansion_cooperative(a, b, c, d, q) -> wp.int32` skips filtering. All lanes call it together with identical finite FP32 sites, and all receive the same exact sign. The caller can also force expansion on any finite sphere query. The helper takes no queue, worker ID, active mask or caller-owned scratch.
 
 ```python
 @wp.kernel
@@ -193,7 +194,7 @@ workers = 256
 wp.launch_tiled(resolve_spheres, dim=workers, block_dim=64, inputs=[sites, signs, pending, count, workers])
 ```
 
-The loop bounds are uniform across each block, including when its queue is empty. Worker count and block width are launch choices. The embedded `insphere_cooperative` still takes one query per lane, elects a pending owner, and broadcasts its sites. Both paths call the same underlying expansion on one common query. The slow-only public entry point is available for unweighted `insphere`. [Retry benchmark](#cooperative-retries-on-the-split-queue)
+The loop bounds are uniform across each block, including when its queue is empty. Worker count and block width are launch choices. The embedded `insphere_cooperative` still takes one query per lane, elects a pending owner, and broadcasts its sites. Both paths call the same underlying expansion on one common query. For a weighted query, every lane supplies the same original sites and the same weights. [Retry benchmark](#cooperative-retries-on-the-split-queue)
 
 ### Cooperative call inside a tiled kernel
 
@@ -256,7 +257,7 @@ Keep the slow helper's contract narrower than the public collective's. The helpe
 
 ## Implemented arithmetic
 
-All six families provide the six common call forms in the [API list](#proposed-api). Unweighted `insphere` also provides direct block-cooperative expansion. The implementation uses separate `_with_estimate` functions. Filtered cooperative calls return each active lane's sign, with zero for padding. FP64 input overloads and a cooperative estimate remain open. The exact path works under either caller setting for `fast_math` and `fuse_fp` using pure Warp operations. Function-local compiler options remain a separate [upstream proposal][func-fp-issue]. [Device arithmetic](../warp/_src/geometry/_predicate_math.py) · [Public wrappers](../warp/_src/geometry/predicates.py)
+All six families provide the seven call forms in the [API list](#proposed-api), including direct block-cooperative expansion. The implementation uses separate `_with_estimate` functions. Filtered cooperative calls return each active lane's sign, with zero for padding. FP64 input overloads and a cooperative estimate remain open. The exact path works under either caller setting for `fast_math` and `fuse_fp` using pure Warp operations. Function-local compiler options remain a separate [upstream proposal][func-fp-issue]. [Device arithmetic](../warp/_src/geometry/_predicate_math.py) · [Public wrappers](../warp/_src/geometry/predicates.py)
 
 **Filter.** Test the original binary32 exponent bits for nonfinite coordinates and weights. Widen each finite operand before subtraction, reconstructing subnormals from their bits to survive caller flush-to-zero. Evaluate the translated determinant in binary64. Let `M` be the largest absolute coordinate difference. For orientation in dimension `d` use `S = M^d`. For power tests multiply this by `d M² + max |w_i-w_q|`. When the first filter is uncertain on a lifted determinant, choose an original coordinate `h_k` on each axis and replace the squared lift by `sum((p_k-q_k)(p_k-h_k)) - (w_p-w_q)`. This adds a linear combination of coordinate columns to the lift, preserving both determinant sign and magnitude. For this evaluation the lift factor in `S` is the maximum sum of absolute products and absolute weight difference in any row. This can certify every corner of an axis-aligned box with common weights.
 

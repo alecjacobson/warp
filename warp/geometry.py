@@ -34,7 +34,7 @@ a signed FP64 magnitude in determinant units and ``_approx`` for an ordinary
 FP32 determinant. Only a certified ``_fast_filter`` result carries a usable
 sign. Retry uncertain cases with ``_slow_expansion`` on the original operands.
 For the filtered ``_cooperative`` calls, every lane supplies its own query
-or passes ``active=False`` for padding. With ``insphere_slow_expansion_cooperative``,
+or passes ``active=False`` for padding. With ``*_slow_expansion_cooperative``,
 all lanes supply the same query and receive the same exact sign. Exact calls accept
 either caller setting for ``fast_math`` and ``fuse_fp``.
 
@@ -93,11 +93,13 @@ from warp._src.geometry.predicates import (
     incircle_cooperative as incircle_cooperative,
     incircle_fast_filter as incircle_fast_filter,
     incircle_slow_expansion as incircle_slow_expansion,
+    incircle_slow_expansion_cooperative as incircle_slow_expansion_cooperative,
     incircle_weighted as incircle_weighted,
     incircle_weighted_approx as incircle_weighted_approx,
     incircle_weighted_cooperative as incircle_weighted_cooperative,
     incircle_weighted_fast_filter as incircle_weighted_fast_filter,
     incircle_weighted_slow_expansion as incircle_weighted_slow_expansion,
+    incircle_weighted_slow_expansion_cooperative as incircle_weighted_slow_expansion_cooperative,
     incircle_weighted_with_estimate as incircle_weighted_with_estimate,
     incircle_with_estimate as incircle_with_estimate,
     insphere as insphere,
@@ -111,6 +113,7 @@ from warp._src.geometry.predicates import (
     insphere_weighted_cooperative as insphere_weighted_cooperative,
     insphere_weighted_fast_filter as insphere_weighted_fast_filter,
     insphere_weighted_slow_expansion as insphere_weighted_slow_expansion,
+    insphere_weighted_slow_expansion_cooperative as insphere_weighted_slow_expansion_cooperative,
     insphere_weighted_with_estimate as insphere_weighted_with_estimate,
     insphere_with_estimate as insphere_with_estimate,
     orient2d as orient2d,
@@ -118,11 +121,13 @@ from warp._src.geometry.predicates import (
     orient2d_cooperative as orient2d_cooperative,
     orient2d_fast_filter as orient2d_fast_filter,
     orient2d_slow_expansion as orient2d_slow_expansion,
+    orient2d_slow_expansion_cooperative as orient2d_slow_expansion_cooperative,
     orient2d_with_estimate as orient2d_with_estimate,
     orient3d as orient3d,
     orient3d_approx as orient3d_approx,
     orient3d_cooperative as orient3d_cooperative,
     orient3d_fast_filter as orient3d_fast_filter,
     orient3d_slow_expansion as orient3d_slow_expansion,
+    orient3d_slow_expansion_cooperative as orient3d_slow_expansion_cooperative,
     orient3d_with_estimate as orient3d_with_estimate,
 )

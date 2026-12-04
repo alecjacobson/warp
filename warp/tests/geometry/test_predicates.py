@@ -178,34 +178,30 @@ class TestGeometryPredicates(unittest.TestCase):
     pass
 
 
-@wp.kernel
-def _expand_spheres(sites: wp.array2d[wp.vec3], signs: wp.array2d[int]):
-    block, lane = wp.tid()
-    for i in range(block, sites.shape[0], 2):
-        signs[i, lane] = geo.insphere_slow_expansion_cooperative(
-            sites[i, 0], sites[i, 1], sites[i, 2], sites[i, 3], sites[i, 4]
-        )
+def _check_slow_cooperative(test, device, predicate, dim, lifted, weighted):
+    """Each block repeatedly reuses its workspace and broadcasts each exact sign to every lane."""
+    count = dim + 1 + lifted
+    Points = wp.types.matrix((count, dim), wp.float32)
+    Weights = wp.types.vector(count, wp.float32)
+    expand = getattr(geo, predicate + "_slow_expansion_cooperative")
 
+    @wp.kernel(module="unique", enable_backward=False)
+    def resolve(sites: wp.array[Points], weights: wp.array[Weights], signs: wp.array2d[int]):
+        block, lane = wp.tid()
+        for i in range(block, sites.shape[0], 2):
+            if wp.static(weighted):
+                signs[i, lane] = expand(*sites[i], *weights[i])
+            else:
+                signs[i, lane] = expand(*sites[i])
 
-def test_insphere_slow_expansion_cooperative(test, device):
-    """Every lane sees the exact sign, including when two blocks repeatedly reuse their shared workspace."""
-    points, weights = _cases(3, lifted=True, weighted=False)
-    determinants = [rational_determinant(p, w, True) for p, w in zip(points, weights, strict=True)]
+    points, powers = _cases(dim, lifted, weighted)
+    determinants = [rational_determinant(p, w, lifted) for p, w in zip(points, powers, strict=True)]
     expected = [(d > 0) - (d < 0) for d in determinants]
     width = 64 if device.is_cuda else 8
-    sites = wp.array(points, dtype=wp.vec3, device=device)
+    inputs = [wp.array(points, dtype=Points, device=device), wp.array(powers, dtype=Weights, device=device)]
     signs = wp.full((len(points), width), 2, dtype=int, device=device)
-    wp.launch_tiled(_expand_spheres, dim=2, block_dim=width, inputs=[sites, signs], device=device)
+    wp.launch_tiled(resolve, dim=2, block_dim=width, inputs=inputs, outputs=[signs], device=device)
     np.testing.assert_array_equal(signs.numpy(), np.repeat(np.asarray(expected)[:, None], width, axis=1))
-
-
-add_function_test(
-    TestGeometryPredicates,
-    "test_insphere_slow_expansion_cooperative",
-    test_insphere_slow_expansion_cooperative,
-    devices=get_test_devices(),
-    enable_cpu_blocks=True,
-)
 
 
 @wp.kernel
@@ -237,6 +233,17 @@ for _name, _dim, _lifted, _weighted in (
     ("insphere", 3, True, False),
     ("insphere_weighted", 3, True, True),
 ):
+    add_function_test(
+        TestGeometryPredicates,
+        f"test_{_name}_slow_expansion_cooperative",
+        _check_slow_cooperative,
+        devices=get_test_devices(),
+        enable_cpu_blocks=True,
+        predicate=_name,
+        dim=_dim,
+        lifted=_lifted,
+        weighted=_weighted,
+    )
     for _fast, _fuse in ((False, True), (True, False), (True, True), (False, False)):
         add_function_test(
             TestGeometryPredicates,

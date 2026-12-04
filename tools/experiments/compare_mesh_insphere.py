@@ -23,20 +23,6 @@ import warp as wp
 import warp.geometry as geo
 from tools.experiments.benchmark_predicates import inputs, launch_split, make_kernels, time_operations, verify_signs
 
-_SphereSites = wp.types.matrix((5, 3), wp.float32)
-
-
-@wp.kernel(module="unique", enable_backward=False)
-def retry_inspheres(
-    sites: wp.array[_SphereSites], out: wp.array[int], queue: wp.array[int], count: wp.array[int], workers: int
-):
-    block, lane = wp.tid()
-    for slot in range(block, count[0], workers):
-        i = queue[slot]
-        sign = geo.insphere_slow_expansion_cooperative(*sites[i])
-        if lane == 0:
-            out[i] = sign
-
 
 def benchmark(args, device, native, nvcc_version, nvrtc_version):
     Sites, Weights, scalar, cooperative, enqueue, retry = make_kernels(args.predicate)
@@ -84,23 +70,28 @@ def benchmark(args, device, native, nvcc_version, nvrtc_version):
             wp.launch_tiled, cooperative, dim=math.ceil(args.count / width), block_dim=width, **common
         )
 
-    if args.predicate == "insphere":
-        # Nick's sphere driver also has 256 independent queue workers (8 subgroups x 32 blocks).
-        workers = min(256, args.count)
+    expand = getattr(geo, args.predicate + "_slow_expansion_cooperative")
+    # Match the number of independent queue workers in the native launch.
+    workers = min(512 if args.predicate == "orient2d" else 256, args.count)
 
-        def split_cooperative(width):
-            warp_count.zero_()
-            wp.launch(enqueue, dim=args.count, inputs=[sites, powers, out, warp_queue, warp_count], device=device)
-            wp.launch_tiled(
-                retry_inspheres,
-                dim=workers,
-                block_dim=width,
-                inputs=[sites, out, warp_queue, warp_count, workers],
-                device=device,
-            )
+    @wp.kernel(module="unique", enable_backward=False)
+    def retry_cooperative(sites: wp.array[Sites], out: wp.array[int], queue: wp.array[int], count: wp.array[int]):
+        block, lane = wp.tid()
+        for slot in range(block, count[0], wp.static(workers)):
+            i = queue[slot]
+            sign = expand(*sites[i])
+            if lane == 0:
+                out[i] = sign
 
-        for width in (4, 32, 64):
-            ops[f"warp_split_cooperative_{width}"] = partial(split_cooperative, width)
+    def split_cooperative(width):
+        warp_count.zero_()
+        wp.launch(enqueue, dim=args.count, inputs=[sites, powers, out, warp_queue, warp_count], device=device)
+        wp.launch_tiled(
+            retry_cooperative, dim=workers, block_dim=width, inputs=[sites, out, warp_queue, warp_count], device=device
+        )
+
+    for width in (4, 32, 64):
+        ops[f"warp_split_cooperative_{width}"] = partial(split_cooperative, width)
 
     ops["warp_scalar"]()
     expected = out.numpy()
