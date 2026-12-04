@@ -1,0 +1,88 @@
+<!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+
+# Add topology-based normal signing [GH-1836]
+
+## Context
+
+The existing `mesh_query_point_sign_normal()` accumulates pseudonormals using a geometric tolerance. Nearby faces that do not meet at the closest feature can contribute, causing incorrect signs. This adds an opt-in query that selects incident faces through mesh topology and preserves the closest feature during the nearest-point search.
+
+Related issue: [NVIDIA/warp#1836](https://github.com/NVIDIA/warp/issues/1836). Robustness cases and reference results come from [pseudonormal-tests](https://github.com/alecjacobson/pseudonormal-tests).
+
+## What does this change?
+
+Construct the mesh with adjacency support, then use the new query inside a Warp kernel:
+
+```python
+mesh = wp.Mesh(points, indices, support_sign_normal_with_topology=True)
+
+# Inside a Warp kernel, with mesh.id passed as mesh_id:
+query = wp.mesh_query_point_sign_normal_with_topology(mesh_id, position, max_dist)
+```
+
+- Build and retain adjacency with `wp.geometry.tri_tri_adjacency` at mesh construction; refresh it on refit, including in-place index changes. Retained adjacency costs 12 bytes per triangle.
+- Carry the closest face, Cartesian point, and barycentric coordinates with exact feature zeros through the native BVH traversal. Accumulate only the incident faces of the selected face, edge, or vertex, without a geometric epsilon.
+- Compute unit normals and vertex corner angles on demand in the pure, inlined Warp function `wp.geometry.mesh_pseudonormal_test(points, indices, triangle_neighbors, face, bary, offset)`. The native query invokes it as a statically known callable; it is also usable without a `Mesh`.
+- Preserve existing query APIs and propagate barycentric derivatives with respect to the query point. Sign and feature selection are discrete. Include the callback implementation in the kernel cache key.
+
+## Validation
+
+### Robustness and regression coverage
+
+Evaluated all **4,963 solid, vertex- and edge-manifold Thingi10K meshes**, with **10,000 saved query points per mesh: 49,630,000 samples**. Inputs are rounded once to FP32. The numerical reference is the saved rounded winding classification. Scoring excludes points whose original double-precision distance is at most `1e-5 * bounding_box_diagonal`, consistently across methods.
+
+| Method | Wrong finite signs | Undefined normals | Wrong sign or undefined normal |
+| --- | ---: | ---: | ---: |
+| Existing `sign_normal` | 12,016 | Not separately reported | 12,016 |
+| libigl FP32 with closest-feature transport | 73 | 90 | 163 |
+| `sign_normal_with_topology` | 79 | 5 | 84 |
+
+This provides comparable finite-sign robustness to libigl FP32 and substantially fewer failures than the existing normal query. It does not eliminate FP32 errors: the 84 failures span 19 models, and 63 occur on samples the old query classified correctly. Undefined pseudonormals return `result=False` instead of a valid sign. Without the surface-distance cutoff, the new query has 111 failures.
+
+A focused regression reproduces a sign error in the existing query and passes with topology signing. The final array API reproduced the same full-corpus accuracy, including identical saved failure samples. A separate regression verifies that changing only the pseudonormal callback invalidates cached kernels; removing the dependency binding makes that test return the stale sign.
+
+### Complete corpus timing
+
+Per-mesh timing coverage includes all **4,963 meshes and 49.63 million queries per method**. The following totals are sums of query intervals, excluding mesh construction and transfers:
+
+| Method | Measurement | Summed query time | Time relative to topology |
+| --- | --- | ---: | ---: |
+| `sign_normal_with_topology` | Fresh full-corpus run | 2.316759 s | 1.000× |
+| `sign_normal` | Cached control | 3.312964 s | 1.430× |
+| `sign_parity` | Cached control, one ray | 3.044009 s | 1.314× |
+
+Topology is faster on **4,958/4,963 meshes versus normal** and **4,936/4,963 versus parity**. Median per-mesh speedup ratios are **1.670×** and **1.421×**, respectively; these differ from the ratios of summed times because the latter weight meshes by query cost.
+
+The full-corpus run was measured at [`c688f0b11`](https://github.com/alecjacobson/warp/commit/c688f0b119fcf657204ab2a71a006e790a87b19f), before the core function switched to array arguments. The final implementation at [`d829c104a`](https://github.com/alecjacobson/warp/commit/d829c104a6da92acbb414ceb5238ef96069657ee) received a separate full-corpus accuracy run and an eight-mesh timing comparison: seven nontrivial cases changed by −1.73% to +0.75%, largely tracking unchanged controls. The final array API has not received another full-corpus timing run.
+
+Timing protocol matches the historical controls: one launch per mesh, measured with `perf_counter` around launch and device synchronization. Both paths write distance, sign, face, closest position, and validity into five separate arrays. Compilation, input loading, conversion, transfers, mesh construction, output allocation, and validation are excluded. Meshes enable winding support to match the controls, with topology support additionally enabled for the new query. Query radius is twice the original bounding-box diagonal.
+
+Only topology was freshly timed across the corpus; normal and parity results were reused from `pseudonormal-tests/results/pr2586-warp-cutoff-1e-5-4963`. Measurements therefore span different times and Warp revisions. These are comparisons to historical controls, with no confidence interval claimed. They are distinct from the earlier repeated CUDA-event/graph measurements on eight meshes, which found topology 1.21–1.75× faster than normal and 1.18–1.52× faster than parity on seven nontrivial cases; parity was slightly faster on the tetrahedron.
+
+### Related-code audit and other checks
+
+- Initial implementation: all 84 CPU/CUDA geometry tests passed across mesh queries, mesh operations, and triangle adjacency. Final array API: all 15 focused tests passed. Coverage includes face/edge/vertex selection, closed and boundary fans, thin and collapsed faces, strict query radii, missing adjacency, undefined normals, empty meshes, gradients, and captured refits with index and position edits.
+- CPU/CUDA builds, both public API examples on both devices, 27 runtime-guide doctests, and pre-commit checks passed. The documentation build completed with 1,238 warnings, including missing generated geometry stubs and unresolved references; it was not warning-free.
+- Related APIs retain their existing behavior. Ordinary graph capture/replay works. APIC graph serialization explicitly rejects meshes with topology support.
+- Performance measurements use focused benchmarks, not new ASV coverage. Hardware: NVIDIA RTX PRO 6000 Blackwell MIG 2g.48gb, 94 SMs, Linux x86-64, CUDA toolkit 12.9.1, driver 595.58. No performance claim is made for CPU or other GPU architectures.
+- The full-corpus timing process held the machine-wide cooperative exclusive GPU lock. GPU process visibility is restricted in this MIG environment, so hardware-wide isolation cannot be established. CPU quota was four cores; throttling counters did not advance during the run.
+
+## Costs and remaining limitations
+
+Triangles must be consistently oriented and vertex- and edge-manifold, sharing indices at shared vertices. Closed, non-self-intersecting surfaces are required for inside/outside classification; open surfaces provide an oriented local side. Topology selection does not make the FP32 closest-point calculation exact, and the remaining finite sign failures have not all been individually diagnosed.
+
+Adjacency rebuilds even for position-only refits. On the 2.45-million-triangle mesh in the separate construction benchmark, retained adjacency is 29.4 MB; median build time increased from 4.211 to 5.379 ms and refit from 0.927 to 2.530 ms. Temporary construction storage adds to the retained footprint. The full-corpus run's winding-enabled setup had unexplained outliers, up to 2.591 s per mesh; those are outside the query timing totals.
+
+APIC serialization support, broader GPU performance validation, and diagnosis of residual FP32 failures remain outside this change. The measured improvement over parity is useful but does not establish a large speedup for every workload.
+
+Implementation details and the focused benchmark commands are in [the design report](design/sign-normal-with-topology.md). Full-corpus CSVs, source hashes, environment records, and the matching runner are retained locally under `outputs/sign-normal-topology/full-timing-topology-only/`; those raw artifacts are Git-ignored and are not included in this branch.
+
+## Checklist
+
+- [x] Changes address the topology-based signing problem described above.
+- [x] Tests cover changed behavior, error paths, and edge cases on CPU and CUDA.
+- [ ] Performance has been validated on additional GPU architectures; measurements currently cover one Blackwell MIG device.
+- [x] Public API documentation, examples, and a design report are included.
+- [x] The user-facing change is recorded in `changelog/1836.added.md`.
+
+Drafted by Codex.
