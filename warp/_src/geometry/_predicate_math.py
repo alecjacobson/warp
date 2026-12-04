@@ -122,12 +122,12 @@ def _magnitude_high_word(value: wp.float64):
     return wp.int32(wp.cast(value, wp.uint64) >> wp.uint64(32)) & 0x7FFFFFFF
 
 
-def _make_exponent_sign(name, dim, dtype, operations, *, lifted=False):
-    """First-stage sign test for unweighted determinants in the input precision."""
+def _make_exponent_sign(name, dim, dtype, operations, *, lifted=False, weighted=False):
+    """First-stage sign test in the input precision, including additive power weights."""
     order = dim + int(lifted)
     degree = dim + 2 * int(lifted)
-    lift_bits = (dim - 1).bit_length() if lifted else 0
-    Points = wp.types.matrix((order + 1, dim), dtype)
+    lift_bits = (dim + int(weighted) - 1).bit_length() if lifted else 0
+    Points = wp.types.matrix((order + 1, dim + int(weighted)), dtype)
     narrow = dtype == wp.float32
     shift, bias = (23, 127) if narrow else (20, 1023)
     limit = (40 if narrow else 256) // degree
@@ -144,16 +144,29 @@ def _make_exponent_sign(name, dim, dtype, operations, *, lifted=False):
     @wp.func(name=f"_{name}_exponent_sign_{dtype.__name__}")
     def sign(points: Points):
         largest = int(0)
+        largest_weight = int(0)
         for i in range(wp.static(order)):
             for j in range(wp.static(dim)):
                 largest = wp.max(largest, magnitude(points[i, j] - points[wp.static(order), j]))
+            if wp.static(weighted):
+                largest_weight = wp.max(
+                    largest_weight, magnitude(points[i, wp.static(dim)] - points[wp.static(order), wp.static(dim)])
+                )
         # M < 2^a. Bounding |degree*a| leaves headroom for intermediate
         # products and for absolute errors from underflow.
         a = (largest >> wp.static(shift)) - wp.static(bias - 1)
-        if a >= wp.static(-limit) and a <= wp.static(limit):
+        in_range = a >= wp.static(-limit) and a <= wp.static(limit)
+        threshold = wp.static(degree) * a + wp.static(lift_bits - margin)
+        if wp.static(weighted):
+            # A lifted row contains squared differences and a weight difference.
+            # Enlarge its scale if weights dominate; a common weight cancels.
+            j_weight = (largest_weight >> wp.static(shift)) - wp.static(bias - 1)
+            threshold += wp.max(0, j_weight - 2 * a)
+            in_range = in_range and j_weight <= wp.static(2 * limit)
+        if in_range:
             value = operations.approx(points)
             exponent = (magnitude(value) >> wp.static(shift)) - wp.static(bias)
-            if exponent >= wp.static(degree) * a + wp.static(lift_bits - margin):
+            if exponent >= threshold:
                 return wp.where(value > dtype(0.0), 1, -1)
         return operations.sign(points)
 

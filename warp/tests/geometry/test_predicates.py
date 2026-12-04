@@ -120,6 +120,21 @@ def _cases(dim, lifted, weighted, dtype=np.float32):
                 boundary.extend((simplex, simplex[[1, 0, *range(2, dim + 1)]]))
         sites = np.concatenate((sites, boundary))
         weights = np.pad(weights, ((0, len(boundary)), (0, 0)))
+    elif dtype == np.float32 and dim == 2 and weighted:
+        # Four cocircular sites with affine weights still tie. Near 2^20 the
+        # rounded lift can produce a nonzero sign above a spatial-only bound.
+        circle = np.array([[1, 2], [-2, 1], [-1, -2], [2, -1]], dtype=dtype) / 16
+        extra_weights = []
+        for e in (20, 21, 22, 80):
+            w = np.ldexp(circle[:, 0], e)
+            for end in (-np.inf, w[-1], np.inf):
+                case = w.copy()
+                case[-1] = np.nextafter(case[-1], dtype(end))
+                extra_weights.append(case)
+        # A common weight cancels; opposite maximum weights overflow FP32 subtraction.
+        extra_weights.extend((np.full(4, 2.0**80, dtype=dtype), np.sign(circle[:, 0]) * np.finfo(dtype).max))
+        sites = np.concatenate((sites, np.repeat(circle[None], len(extra_weights), axis=0)))
+        weights = np.concatenate((weights, extra_weights))
     elif dtype == np.float32 and dim == 2 and not weighted:
         # For this square the determinant magnitude is y*(y-1).
         # With 1 < y < 2, the native certificate's threshold is 2^-11.
