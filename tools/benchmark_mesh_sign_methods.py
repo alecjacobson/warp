@@ -47,6 +47,8 @@ def make_query_kernel(method):
             query = wp.mesh_query_point_sign_normal(mesh, points[index], radius)
         elif wp.static(method == "parity_const"):
             query = wp.mesh_query_point_sign_parity(mesh, points[index], radius)
+        elif wp.static(method == "topology"):
+            query = wp.mesh_query_point_sign_normal_with_topology(mesh, points[index], radius)
         else:
             query = wp.mesh_query_point_no_sign(mesh, points[index], radius)
         valid[index] = int(query.result)
@@ -66,7 +68,8 @@ def make_query_kernel(method):
 
 
 QUERY_KERNELS = {
-    name: make_query_kernel(name) for name in ("normal", "parity", "unsigned", "normal_const", "parity_const")
+    name: make_query_kernel(name)
+    for name in ("normal", "parity", "unsigned", "normal_const", "parity_const", "topology")
 }
 
 
@@ -320,7 +323,10 @@ def main():
         "--query-sets", nargs="+", choices=("uniform", "surface", "inside", "outside"), default=["uniform"]
     )
     parser.add_argument(
-        "--methods", nargs="+", choices=(*QUERY_KERNELS, "normal_zero", "parity3"), default=["normal", "parity"]
+        "--methods",
+        nargs="+",
+        choices=(*QUERY_KERNELS, "normal_zero", "parity3"),
+        default=["normal_const", "parity_const", "topology"],
     )
     args = parser.parse_args()
     if args.rounds < 4 or args.rounds % 2:
@@ -339,7 +345,12 @@ def main():
         ).stdout.strip(),
         "source_sha256": {
             str(path.relative_to(root)): hashlib.sha256(path.read_bytes()).hexdigest()
-            for path in (Path(__file__).resolve(), root / "warp/native/mesh.h", root / "warp/_src/types.py")
+            for path in (
+                Path(__file__).resolve(),
+                root / "warp/native/mesh.h",
+                root / "warp/_src/types.py",
+                root / "warp/_src/geometry/pseudonormal.py",
+            )
         },
         "gpu": device.name,
         "architecture": device.arch,
@@ -368,11 +379,13 @@ def main():
             )
             identifier = int(metadata["file_id"]) if args.mode == "corpus" else 12345
             rng = np.random.default_rng(np.random.SeedSequence([args.seed, identifier]))
+            timing_rng = np.random.default_rng(np.random.SeedSequence([args.seed, identifier, 1]))
             mesh = wp.Mesh(
                 wp.array(vertices, dtype=wp.vec3, device=device),
                 wp.array(faces.ravel(), dtype=int, device=device),
                 bvh_constructor=args.constructor,
                 support_winding_number=args.winding,
+                support_sign_normal_with_topology="topology" in args.methods,
             )
             for query_set in args.query_sets:
                 if query_set == "surface":
@@ -391,7 +404,7 @@ def main():
                         continue
                     if len(points) != args.samples:
                         points = points[rng.integers(len(points), size=args.samples)]
-                result = measure(mesh, points, 2 * bbd, args, rng)
+                result = measure(mesh, points, 2 * bbd, args, timing_rng)
                 record = {
                     **metadata,
                     "query_set": query_set,

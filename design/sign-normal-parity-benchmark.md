@@ -1,144 +1,166 @@
-# Normal versus parity signing: paired GPU benchmark
+# Normal, parity, and topology signing: paired GPU benchmark
 
-Measured on 2026-12-04, on branch `ajacobson/sign-normal-with-topology` at `7ff5eae4f` plus the benchmark tools in this change. Native query implementations were unchanged.
+Measured on 2026-12-04, on branch `ajacobson/sign-normal-with-topology` at `5c1b37879` plus the benchmark-tool changes in this update. The native queries and the array-based pure Warp pseudonormal implementation are unchanged.
 
 ## Findings
 
-The surprising ordering survives a fresh, paired benchmark: over all 4,963 meshes, `sign_normal` takes **4.4% longer in aggregate** than default one-ray `sign_parity` (2.8934 versus 2.7706 seconds summed across mesh medians). Parity wins on **3,619/4,963 meshes (72.9%)**; the median per-mesh normal/parity ratio is **1.080**. An independent, stratified 128-mesh repeat preserves the winner on every mesh.
+With all three methods measured together, **topology signing is 1.403× faster than normal and 1.344× faster than one-ray parity in aggregate**. It is the fastest of the three on **4,956/4,963 meshes**. The normal/parity ordering remains workload-dependent: normal takes 4.4% longer in aggregate on the primary bounding-box queries.
 
-Query location changes the ordering. On the same 128 meshes, normal used 22.0% less aggregate query time near the surface, while parity won for the original bounding-box queries. There is no reliable triangle-count threshold that selects the faster method across shapes.
+Parity wins on six four-triangle meshes and one 452-triangle mesh with three connected components (ID 170134). The tetrahedron differences are at most 8.6%, or 0.49 microseconds per 10,000-query batch. On mesh 170134, topology takes 7.5% longer than parity, a difference of 4.81 microseconds. Topology is faster than the existing normal query on every mesh.
 
-![Paired normal/parity timings across the corpus, query locations, mesh resolutions, and separated slabs](sign-normal-parity-benchmark.svg)
+| Method | Summed query time | Time / topology time |
+| --- | --- | --- |
+| `sign_normal` | 2.895165 s | 1.403× |
+| `sign_parity` (one ray) | 2.772287 s | 1.344× |
+| `sign_normal_with_topology` | 2.063143 s | 1.000× |
 
-All ratios in the figure are **normal time / one-ray parity time**. Above one favors parity; below one favors normal. Panel A shows counts of meshes per hexagon and size-bin medians. Panel B shows medians, interquartile boxes, and 1.5-IQR whiskers, with outliers omitted from that panel only. Panels C and D report repeated timing medians for controlled geometry.
+![Paired timings for all three signing methods across the corpus, query locations, resolutions, and separated slabs](sign-normal-parity-benchmark.svg)
+
+Figure ratios use **method time / one-ray parity time**. Below one favors the plotted method; above one favors parity. Panels A and B show mesh counts per hexagon and size-bin medians. Panel C compares normal (orange) and topology (green) on the same query cohorts; boxes show interquartile ranges and 1.5-IQR whiskers, with outliers omitted from that panel only. Panels D–F use solid lines for bounding-box samples and dashed lines for near-surface samples. Parity is the dotted reference at one throughout.
 
 ## Measurement protocol
 
-- Full corpus: all 4,963 retained solid, non-self-intersecting, vertex- and edge-manifold Thingi10K meshes, with their original 10,000 uniformly sampled bounding-box queries. Points and vertices are converted once to FP32 at the original scale. No meshes are selected using their timing results.
-- Both methods run in the same process on the same `wp.Mesh`, BVH, points, query radius, and stream. Each writes the same five arrays: distance, sign, face index, closest point, and validity. Mesh creation, file reads, JIT compilation, transfers, validation, and refitting are excluded from query time.
-- Primary queries use the public defaults compiled into the kernel: normal epsilon `1e-3`, parity one ray and perturbation scale `0.1`. The query radius is twice the bounding-box diagonal. CUDA block size is 256. The primary mesh uses the CUDA default LBVH with four primitives per leaf and no winding-number storage.
-- Each method receives three warmup launches and a warmed calibration graph. A timed graph repeats a query 4–256 times, targeting at least approximately 2 ms for the fastest method, subject to those limits. Every reported sample is a CUDA-event measurement divided by the graph's launch count.
-- Eight timing rounds are organized into four pairs. Within each pair, method order is randomized and then reversed. In the two-method primary comparison, each method therefore runs equally often first and second. The controlled synthetic sweeps use twelve rounds. Repeated launches share resident inputs; these are warmed throughput measurements, not first-call latency or cold-cache measurements.
-- Per-mesh results are medians across timing rounds. The aggregate ratio divides the sums of per-mesh median times; the median ratio gives each mesh equal weight. Individual query points are not treated as independent timing replicates.
-- A second campaign uses one seeded random mesh from each of 128 equal-count strata sorted by triangle count. Its uniform-query measurements independently repeat identical FP32 inputs with a new timing-order seed. It also tests near-surface, inside-only, and outside-only queries on those same meshes.
-- Near-surface queries sample triangle area uniformly and offset half the points to each side by `1e-4 * bounding_box_diagonal`. Inside/outside cohorts use the saved winding reference and sample with replacement to keep each batch at 10,000 points. All 128 meshes have both cohorts.
+- Full corpus: all 4,963 retained solid, non-self-intersecting, vertex- and edge-manifold Thingi10K meshes, with their original 10,000 uniformly sampled bounding-box queries. Vertices and query points are converted once to FP32 at the original scale. Mesh selection is independent of timing results.
+- All three methods run in the same process on the same `wp.Mesh`, BVH, points, query radius, and stream. Each writes the same five arrays: distance, sign, face index, closest point, and validity. The mesh enables `support_sign_normal_with_topology=True`, so topology is constructed once and shared across all queries. Mesh and adjacency construction, input loading, JIT compilation, transfers, validation, and refitting are excluded from query time.
+- Normal uses its public default epsilon `1e-3`; parity uses its public defaults of one ray and perturbation scale `0.1`, compiled into the query kernel. Topology uses the public `wp.mesh_query_point_sign_normal_with_topology` wrapper and its array-taking pure Warp pseudonormal function. Query radius is twice the bounding-box diagonal, block size is 256, and the primary mesh uses CUDA's default LBVH with four primitives per leaf and winding storage disabled.
+- Each method receives three warmup launches and a warmed calibration graph. A timed graph repeats a query 4–256 times, targeting approximately 2 ms or more for the fastest method, subject to those limits. Each sample is a CUDA-event measurement divided by the graph's launch count.
+- Twelve timing rounds form six pairs. Each pair randomizes method order and then reverses it, balancing earlier versus later execution. Repeated launches share resident inputs; these are warmed throughput measurements, not first-call latency or cold-cache measurements.
+- Per-mesh results are medians across rounds. Aggregate ratios divide sums of per-mesh median times; median ratios give each mesh equal weight. Query points are not treated as independent timing replicates.
+- The independent repeat and query-location campaign uses the same previously selected 128 meshes: one seeded random mesh from each equal-count stratum sorted by triangle count. Its bounding-box inputs are identical to the primary run, verified by FP32 hashes. Timing order uses a different seed.
+- The cohort and synthetic campaigns additionally time unsigned queries, zero-epsilon normal queries, and three-ray parity. Automatic graph lengths can therefore differ from the primary comparison, because calibration uses the fastest included method.
+- Near-surface queries sample triangle area uniformly and offset half the points to each side by `1e-4 * bounding_box_diagonal`. Inside/outside cohorts use saved winding-reference classifications and sample with replacement to keep each batch at 10,000 queries. All 128 meshes have both cohorts.
+- Query generation and timing order use separate random generators, so adding methods or changing timing rounds cannot change generated queries. This change means that some generated cohorts differ from the earlier two-method study; the retained full-corpus bounding-box inputs are identical. All three methods within each new case receive exactly the same inputs.
 
-The eight-mesh pilot additionally compares runtime-valued query parameters with compile-time defaults. Runtime ray counts can cost more than a compile-time one-ray specialization, especially on small meshes. The primary comparison uses the default specialization for both methods; the historical full-corpus controls passed parameters at runtime.
+All methods are freshly timed in this campaign. The earlier two-method study and historical topology measurements are retained separately; none are substituted into the new comparisons.
 
 ## Full corpus and resolution
 
-| Triangles | Meshes | Aggregate normal / parity | Median mesh ratio | Meshes favoring parity |
-| --- | ---: | ---: | ---: | ---: |
-| Fewer than 100 | 239 | 1.165 | 1.174 | 204 |
-| 100–999 | 1,355 | 1.217 | 1.200 | 1,229 |
-| 1,000–9,999 | 2,129 | 1.060 | 1.071 | 1,479 |
-| 10,000–99,999 | 1,035 | 1.009 | 1.009 | 569 |
-| 100,000 or more | 205 | 1.034 | 1.036 | 138 |
+| Triangles | Meshes | Normal / parity | Normal / topology | Parity / topology |
+| --- | --- | --- | --- | --- |
+| <100 | 239 | 1.165 | 1.771 | 1.520 |
+| 100–999 | 1355 | 1.216 | 1.819 | 1.496 |
+| 1,000–9,999 | 2129 | 1.060 | 1.525 | 1.439 |
+| 10,000–99,999 | 1035 | 1.009 | 1.328 | 1.315 |
+| ≥100,000 | 205 | 1.034 | 1.279 | 1.237 |
 
-Larger real meshes tend to make this comparison closer, but the relationship is not monotonic. Triangle count has a Spearman correlation of −0.471 with the time ratio. Component count (−0.089) and genus (−0.005) have little marginal association; mean dihedral angle (+0.421) and median triangle aspect ratio (+0.264) have stronger associations. These are observational correlations across different shapes, not isolated causes. The controlled cube sweep below shows that increasing resolution on one fixed shape can move the ratio in the opposite direction.
+Each ratio above uses summed median times within its triangle-count bin.
 
-Within the primary run, the median relative timing spread, `(p90 - p10) / median`, is 0.18%; its 95th percentile across mesh/method combinations is 0.41%. For 4,927 meshes, the middle 80% of paired timing ratios stay on the same side of one. These empirical ranges describe repeatability, not confidence intervals. The independent 128-mesh repeat keeps all 128 winners, with a median relative ratio change of +0.027% and a 95th-percentile absolute change of 2.36%.
+Triangle count has a Spearman correlation of -0.470 with normal/parity time and +0.418 with topology/parity time. For topology/parity, component count has correlation -0.003 and genus -0.060. These are marginal associations across different meshes, not isolated causal effects.
 
-Both methods return a valid closest-point result for all 49.63 million primary query points; every additional cohort and control also has zero invalid queries. This checks benchmark execution, not sign correctness, which is covered by the separate robustness study. All 21 synthetic meshes pass checks for positive triangle areas, two oppositely oriented faces per edge, expected Euler characteristic, and positive signed volume.
-
-These fresh measurements supersede the earlier cached-control estimate for this specific normal/parity comparison. The previous 8.8% aggregate slowdown came from single-launch host wall times, a fixed method order, winding-enabled meshes, runtime-valued parameters, and a different revision. The new experiment changes several of those conditions, so it does not assign the difference between the two estimates to one cause.
+There is no universal triangle-count threshold for the fastest method. The real-mesh comparison mixes shapes and tessellations; the controlled cube sweep below isolates resolution while preserving the surface.
 
 ## Query location
 
-The following rows use the same 128 selected meshes and 10,000 queries per mesh:
+Each row uses the same 128 selected meshes and 10,000 queries per mesh. Speedups divide the indicated control's summed median times by topology's summed median times:
 
-| Query distribution | Aggregate normal / parity | Median mesh ratio | Meshes favoring normal |
-| --- | ---: | ---: | ---: |
-| Original bounding-box uniform | 1.057 | 1.095 | 34 / 128 |
-| Near surface | 0.780 | 0.881 | 90 / 128 |
-| Inside only | 0.970 | 0.995 | 64 / 128 |
-| Outside only, within the bounding box | 1.075 | 1.111 | 37 / 128 |
+| Query distribution | Normal / parity | Normal / topology | Parity / topology | Topology fastest |
+| --- | --- | --- | --- | --- |
+| Bounding-box uniform | 1.058 | 1.435× | 1.356× | 128 / 128 |
+| Near surface | 0.776 | 1.627× | 2.097× | 128 / 128 |
+| Inside only | 0.966 | 1.433× | 1.482× | 128 / 128 |
+| Outside only | 1.081 | 1.472× | 1.361× | 128 / 128 |
 
-The speed advantage of parity in volume samples does not carry over to area-sampled near-surface queries in this experiment. This is a performance finding, not a change to either method's validity assumptions or numerical robustness.
+For near-surface queries, normal uses 22.4% less aggregate time than parity, while topology is 1.63× faster than normal and 2.10× faster than parity. Mesh cleanliness alone does not select the fastest query; query distribution matters.
 
-Three-ray parity is substantially more expensive than one-ray parity. On this 128-mesh sample, the median normal / three-ray-parity ratio is 0.687 for bounding-box queries and 0.361 near the surface. The default one-ray comparison must not be presented as a comparison against every parity configuration.
+Three-ray parity is included as a diagnostic in the cohort and synthetic campaigns. The primary comparison is explicitly against default one-ray parity, not every parity configuration. Epsilon-zero normal queries are also diagnostic; they can change signs and are not a correctness-preserving optimization.
 
 ## Controlled geometry
 
-### Resolution without changing the cube's shape
+The cube sweep subdivides six planar sides with shared indices and consistent orientation, preserving the exact unit-cube surface. It ranges from 12 to 786,432 triangles. Identical bounding-box coordinates are used at every resolution, verified by FP32 hashes. Near-surface points follow the same area distribution but their individual coordinates change with tessellation.
 
-The cube sweep subdivides its six planar sides, preserving shared vertex indices, orientation, and the exact same geometric surface. Every resolution uses identical bounding-box query coordinates, verified by FP32 input hashes. Triangle counts range from 12 to 786,432.
+The torus sweep ranges from 64 to 262,144 triangles, with major radius 1 and minor radius 0.35. Unlike the cube, increasing resolution improves the approximation to a curved surface.
 
-At 786,432 triangles, normal takes 0.878 ms and parity 0.395 ms per 10,000 volume queries: parity is 2.22 times faster. For near-surface queries on the same mesh, normal takes 0.0753 ms and parity 0.1380 ms: normal is 1.83 times faster. Surface samples follow the same area-uniform distribution at each resolution, but their individual coordinates change with tessellation.
+The slab sweep holds total triangle count at 49,152 and enclosed volume at 0.6 while increasing the number of disjoint closed slabs from 1 to 256. Slabs lie inside a unit cube along the x axis. Thickness, spacing, outer x extent, triangle aspect ratios, and per-slab tessellation change; this illustrates layout dependence, not the isolated effect of an abstract topological invariant. Volume queries use each configuration's own bounding box.
 
-The torus sweep ranges from 64 to 262,144 triangles. At the finest resolution, normal and parity take 4.573 and 4.399 ms on bounding-box queries, respectively. Near the surface they take 0.1065 and 0.5022 ms, making normal 4.71 times faster. Unlike the cube, the triangulated torus approximates a curved surface more closely as resolution increases.
+Milliseconds per 10,000 queries:
 
-### Complexity at fixed triangle count
+| Mesh | Queries | Normal | Parity | Topology |
+| --- | --- | --- | --- | --- |
+| Cube, 786,432 faces | BBox | 0.8779 | 0.3944 | 0.3161 |
+| Cube, 786,432 faces | Near surface | 0.0800 | 0.1514 | 0.0577 |
+| Torus, 262,144 faces | BBox | 4.5695 | 4.3945 | 3.6679 |
+| Torus, 262,144 faces | Near surface | 0.1093 | 0.5138 | 0.0874 |
+| 1 slab, 49,152 faces | BBox | 0.3900 | 0.2419 | 0.1884 |
+| 1 slab, 49,152 faces | Near surface | 0.0624 | 0.1159 | 0.0456 |
+| 256 slabs, 49,152 faces | BBox | 0.0574 | 1.2839 | 0.0364 |
+| 256 slabs, 49,152 faces | Near surface | 0.0470 | 1.3097 | 0.0352 |
 
-The slab sweep holds the total at 49,152 triangles while increasing the number of disjoint closed slabs from 1 to 256. The slabs lie within a unit cube and are arranged along the x axis, so rays can cross many of them. Total enclosed volume stays at 0.6. Their thickness, spacing, outer x extent, triangle aspect ratios, and per-slab tessellation change; this illustrates layout dependence rather than isolating one abstract topological invariant. Bounding-box samples follow each configuration's own bounding box.
+On the finest cube's volume queries, topology is 2.78× faster than normal and 1.25× faster than parity. At 256 slabs, it is 1.58× faster than normal and 35.31× faster than parity. The large slab speedup is specific to this arrangement; it is not a full-corpus expectation.
 
-For bounding-box queries, the normal/parity ratio falls from 1.61 with one slab to 0.0453 with 256 slabs. At the latter setting, normal takes 0.0580 ms and parity 1.2792 ms. Constant total triangle count plainly does not imply constant relative query cost.
+The geometry generators are unchanged from the two-method study, where all 21 meshes passed checks for positive triangle areas, two oppositely oriented faces per edge, expected Euler characteristic, and positive signed volume.
 
 ## Why the ordering changes
 
-The implementations do different work beyond their closest-point search. Normal signing computes distances with square roots, admits candidates within an epsilon-expanded distance, and classifies and accumulates normals for qualifying candidates encountered during traversal. Parity uses a strict squared-distance nearest search, then counts ray intersections. See [normal signing](../warp/native/mesh.h) and the parity traversal in the same file.
+Normal signing computes distances with square roots, admits candidates within an epsilon-expanded distance, and classifies and accumulates normals for qualifying candidates encountered during traversal. Parity uses a strict squared-distance nearest search and then counts ray intersections. Topology uses a strict closest-feature search and accumulates only the incident normals for that selected face, edge, or vertex. See [the native searches](../warp/native/mesh.h) and [the pure Warp pseudonormal function](../warp/_src/geometry/pseudonormal.py).
 
-For a planar surface and a query at distance `d`, a distance tolerance `delta` admits points roughly within a tangential radius satisfying `r² <= 2*d*delta + delta²`. With triangle spacing `h` and `delta` proportional to `epsilon*h`, the number of triangles in that region can grow approximately with `epsilon*d/h`. Refining a flat mesh can therefore increase normal-accumulation work even though its absolute epsilon shrinks. Moving queries close to the surface reduces that region. This is a geometric estimate of the tolerance region, not a measured count of visited BVH nodes.
+For a planar surface and a query at distance `d`, distance slack `delta` admits a tangential region approximately satisfying `r² <= 2*d*delta + delta²`. With triangle spacing `h` and `delta` proportional to `epsilon*h`, the number of triangles in that region can grow approximately with `epsilon*d/h`. Thus refining a flat surface can increase normal-accumulation work for distant queries even though its absolute epsilon shrinks. Topology avoids this tolerance region; nearby queries also reduce the region for the existing normal method.
 
-As a diagnostic, setting normal's epsilon to zero nearly halves its time on the finest cube's volume queries (0.878 to 0.449 ms), but changes the near-surface time much less (0.0753 to 0.0702 ms). This is consistent with the tolerance-region explanation. Epsilon also participates in feature classification, and setting it to zero changes signs on real meshes; it is not a proposed correctness-preserving optimization.
+Conversely, parity's extra traversal can dominate when rays cross many surfaces, while a nearby closest feature keeps both normal methods cheap. These are explanations supported by the controlled experiments; BVH traversal counts and occupancy were not instrumented, so the measurements do not isolate arithmetic, traversal, and memory costs.
 
-Conversely, parity's extra traversal can dominate when a ray crosses many surfaces, while a nearby closest point lets normal signing finish cheaply. This explains why near-surface and separated-slab workloads can favor normal so strongly. BVH traversal counts were not instrumented, so attribution among traversal, arithmetic, and memory costs remains an inference supported by the controlled experiments.
+## Sensitivity, repeatability, and validity
 
-## Sensitivity and limits
+The following controls use the same 32 meshes, every fourth member of the preselected 128-mesh sample. Compare with this matched baseline rather than the full corpus:
 
-These controls use the same 32 meshes, chosen as every fourth member of the stratified 128-mesh sample. Compare them with their matched baseline, not the full-corpus aggregate:
+| Configuration | Queries per mesh | Normal / parity | Normal / topology | Parity / topology |
+| --- | --- | --- | --- | --- |
+| LBVH baseline | 10,000 | 1.022 | 1.463× | 1.432× |
+| Winding storage enabled | 10,000 | 1.023 | 1.463× | 1.431× |
+| Larger batch, LBVH | 100,000 | 1.009 | 1.449× | 1.435× |
+| SAH construction | 10,000 | 1.067 | 1.493× | 1.399× |
 
-| Configuration | Queries per mesh | Aggregate normal / parity | Median mesh ratio |
-| --- | ---: | ---: | ---: |
-| Baseline: LBVH, winding storage disabled | 10,000 | 1.020 | 1.065 |
-| Winding storage enabled | 10,000 | 1.022 | 1.061 |
-| Larger query batch, LBVH | 100,000 | 1.002 | 1.105 |
-| SAH BVH construction | 10,000 | 1.066 | 1.112 |
+Topology's aggregate advantage persists in all three controls. The 100,000-query batches resample the saved 10,000 points with replacement. At block size 256 they launch 391 blocks instead of 40 on this 94-SM GPU, so increased parallelism is a plausible contributor to the batch-size effect. Their median relative timing spread for topology is 1.25%, with a 95th percentile of 2.70%.
 
-Winding storage changes little here. Increasing the batch size brings the aggregate close to a tie, while individual ratios move in both directions; the median mesh ratio remains above one. The larger batches resample the original 10,000 points with replacement. They also have more timing variation: the median relative spread is 1.32%, with a 95th percentile of 3.89%. At block size 256, 10,000 queries launch only 40 blocks on this 94-SM device, while 100,000 queries launch 391 blocks. Increased parallelism is a plausible contributor to the batch-size effect; occupancy was not profiled.
+For primary topology timings, the median relative spread `(p90 - p10) / median` is 0.21%; its 95th percentile across meshes is 0.44%. The middle 80% of paired timing ratios favor topology on 4,963 meshes versus normal and 4,956 versus parity. These empirical ranges describe repeatability, not confidence intervals.
 
-SAH reduces both methods' aggregate absolute times on this subset, but changes some individual ratios substantially: the 95th-percentile absolute relative ratio change is 29.9%. BVH construction is therefore another relevant workload choice.
+The independent 128-mesh repeat preserves the topology/normal winner on 128/128 meshes and the topology/parity winner on 128/128. The respective 95th-percentile absolute relative ratio changes are 1.96% and 2.07%.
 
-Hardware: NVIDIA RTX PRO 6000 Blackwell MIG 2g.48gb, 94 SMs; CUDA toolkit 12.9.1, driver 595.58. Every GPU campaign uses the machine-wide cooperative exclusive lock, including initialization, warmup, and cleanup, released between bounded batches. Activity checks inside each exclusive window found no visible competing process. MIG process visibility is restricted, so those checks cannot establish hardware-wide isolation.
+Out of 49.63 million primary queries per method, invalid-result counts are **normal: 0; parity: 0; topology: 5**. The additional cohorts and controls contain 0 invalid results across the three primary methods. Restricting the primary aggregate to the 4,962 meshes with all queries valid gives topology speedups of 1.403× versus normal and 1.344× versus parity. All five primary invalid results occur on mesh 423825, matching the earlier robustness study's count for that mesh.
 
-CPU quota is four cores (`cpu.max = 400000 100000`). Across the 41 non-pilot benchmark windows, cgroup counters advance by six throttled periods and 0.254 seconds of throttled time; six windows are affected. The measured processing loops total 701 seconds. These are container-wide counters, not benchmark-exclusive CPU attribution. Query times use GPU events and exclude CPU setup, but the cooperative GPU lock does not reserve CPU resources.
+Valid queries are not a proof of correct signs. The separate full-corpus robustness study remains applicable because the query implementations are unchanged. This timing study does not retest libigl or winding-reference accuracy. Topology explicitly returns an invalid result for undefined pseudonormals; such cases are retained in the timings and reported rather than silently excluded.
 
-The results cover one GPU configuration and fixed query radii. Small-radius contact queries, cold caches, other BVH leaf sizes, and other GPU architectures can change the ordering. The synthetic and query-location experiments show why a universal speed ranking would be misleading even before changing hardware. This experiment does not retime topology signing or mesh refitting.
+## Hardware and scope
+
+NVIDIA RTX PRO 6000 Blackwell MIG 2g.48gb, 94 SMs; CUDA toolkit 12.9.1, driver 595.58. Each GPU batch holds the machine-wide cooperative exclusive lock through initialization, warmup, timing, and cleanup, releasing it between bounded batches. Activity checks inside the exclusive windows found no visible competing process. MIG process visibility is restricted, so these checks cannot establish hardware-wide isolation.
+
+CPU quota is four cores (`cpu.max = 400000 100000`). Across 41 non-pilot windows, cgroup counters advance by 4 throttled periods and 0.098 seconds of throttled time. Processing loops total 1274 seconds. These are container-wide counters, not benchmark-exclusive CPU attribution. GPU-event query times exclude CPU setup; the cooperative GPU lock does not reserve CPU resources.
+
+These results cover one GPU configuration and fixed query radii. Small-radius contact queries, cold caches, other leaf sizes, and other GPU architectures can change the ordering. Adjacency allocation and construction are additional costs outside the query measurements. **Refit timings are not updated by this study.**
 
 ## Reproduction and retained data
 
-The measurement runner is [benchmark_mesh_sign_methods.py](../tools/benchmark_mesh_sign_methods.py); the analysis and plotting script is [analyze_mesh_sign_benchmark.py](../tools/analyze_mesh_sign_benchmark.py). Use an existing `pseudonormal-tests` corpus; no downloads are performed. Run each GPU command under an exclusive GPU allocation or the machine's GPU lock wrapper.
+Use [benchmark_mesh_sign_methods.py](../tools/benchmark_mesh_sign_methods.py) with an existing `pseudonormal-tests` corpus; it performs no downloads. Run GPU commands under an exclusive GPU allocation or the machine's lock wrapper. Use fresh output directories.
 
 ```bash
-# Repeat for offsets 0, 256, ..., 4864; use a fresh output directory per batch.
+# Repeat for offsets 0, 256, ..., 4864.
 uv run --no-sync tools/benchmark_mesh_sign_methods.py \
   --corpus /path/to/pseudonormal-tests \
-  --output outputs/sign-normal-topology/sign-comparison/full/batch-0000 \
-  --offset 0 --limit 256 --methods normal_const parity_const
+  --output outputs/sign-normal-topology/sign-comparison-three/full/batch-0000 \
+  --offset 0 --limit 256 --rounds 12 \
+  --methods normal_const parity_const topology
 
 uv run --no-sync tools/benchmark_mesh_sign_methods.py \
   --mode synthetic \
-  --output outputs/sign-normal-topology/sign-comparison/synthetic \
-  --methods normal_const parity_const unsigned normal_zero parity3 \
+  --output outputs/sign-normal-topology/sign-comparison-three/synthetic \
+  --methods normal_const parity_const unsigned normal_zero parity3 topology \
   --query-sets uniform surface --rounds 12
 
 uv run --no-sync tools/analyze_mesh_sign_benchmark.py \
-  --input outputs/sign-normal-topology/sign-comparison \
+  --input outputs/sign-normal-topology/sign-comparison-three \
   --metadata /path/to/pseudonormal-tests/results/full-4963/selected_metadata.csv \
   --figure design/sign-normal-parity-benchmark.svg \
   --summary-csv design/sign-normal-parity-per-mesh.csv \
   --sweep-csv design/sign-normal-parity-sweeps.csv
 ```
 
-The analysis command also requires the cohort and sensitivity campaigns described above. Their mesh IDs and all additional measurement medians are in [the sweep summary](sign-normal-parity-sweeps.csv), grouped by its `study` column. To reproduce those campaigns, pass the corresponding IDs with `--file-ids` and these options:
+The analysis also requires the cohort and sensitivity campaigns. Their IDs and medians are in [the sweep summary](sign-normal-parity-sweeps.csv), grouped by `study`. Pass the corresponding IDs via `--file-ids`, always use `--rounds 12`, and add:
 
-| Study | Batch size in meshes | Additional options |
+| Study | Meshes per batch | Additional options |
 | --- | ---: | --- |
-| `cohorts` | 16 | `--methods normal_const parity_const unsigned normal_zero parity3 --query-sets uniform surface inside outside --seed 20261205` |
-| `winding` | 8 | `--methods normal_const parity_const --winding --seed 20261206` |
-| `large_batch` | 8 | `--methods normal_const parity_const --samples 100000 --seed 20261206` |
-| `sah` | 8 | `--methods normal_const parity_const --constructor sah --seed 20261206` |
+| `cohorts` | 16 | `--methods normal_const parity_const unsigned normal_zero parity3 topology --query-sets uniform surface inside outside --seed 20261205` |
+| `winding` | 8 | `--methods normal_const parity_const topology --winding --seed 20261206` |
+| `large_batch` | 8 | `--methods normal_const parity_const topology --samples 100000 --seed 20261206` |
+| `sah` | 8 | `--methods normal_const parity_const topology --constructor sah --seed 20261206` |
 
-Use distinct directories under `<input>/<study>/batch-*`, with the same `--corpus` as the primary run. Each mesh seeds its random generator independently, so partitioning the selected IDs into batches does not change its generated queries. The initial stratified selection used NumPy's default random generator with seed 20261204; the checked-in IDs make repeating that selection unnecessary.
+Use `<input>/<study>/batch-*` output directories. Random generators are seeded per mesh, so partitioning IDs into batches does not change generated queries. The original selection used NumPy's default random generator with seed 20261204; the checked-in IDs make repeating that selection unnecessary.
 
-Complete arguments, source hashes, CPU counters, raw paired timing samples, and input hashes are retained under `outputs/sign-normal-topology/sign-comparison/`. Those raw files are Git-ignored. The [per-mesh summary](sign-normal-parity-per-mesh.csv), [sweep summary](sign-normal-parity-sweeps.csv), and [figure](sign-normal-parity-benchmark.svg) are included in the branch.
+Complete arguments, source hashes, CPU counters, raw paired timing samples, diagnostics, and input hashes are retained under `outputs/sign-normal-topology/sign-comparison-three/`. The earlier two-method campaign remains under `outputs/sign-normal-topology/sign-comparison/`. Raw artifacts are Git-ignored; the [per-mesh CSV](sign-normal-parity-per-mesh.csv), [sweep CSV](sign-normal-parity-sweeps.csv), and [figure](sign-normal-parity-benchmark.svg) are included in the branch.

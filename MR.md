@@ -139,31 +139,27 @@ This provides comparable finite-sign robustness to libigl FP32 and substantially
 
 A focused regression reproduces a sign error in the existing query and passes with topology signing. The final array API reproduced the same full-corpus accuracy, including identical saved failure samples. A separate regression verifies that changing only the pseudonormal callback invalidates cached kernels; removing the dependency binding makes that test return the stale sign.
 
-### Complete corpus topology timing against historical controls
+### Paired query timings across the complete corpus
 
-Per-mesh timing coverage includes all **4,963 meshes and 49.63 million queries per method**. The following totals are sums of query intervals, excluding mesh construction and transfers:
+All three methods are freshly measured on **4,963 meshes and 49.63 million query points per method**. Each case uses the same topology-enabled mesh, LBVH, FP32 query points, radius, stream, and five output arrays. Twelve CUDA-event timing rounds use warmed graphs and randomized/reversed method order. Public query defaults are compiled into the kernels; winding storage is disabled. Mesh and adjacency construction, transfers, compilation, validation, and refitting are excluded. The following totals sum per-mesh timing medians:
 
-| Method | Measurement | Summed query time | Time relative to topology |
-| --- | --- | ---: | ---: |
-| `sign_normal_with_topology` | Fresh full-corpus run | 2.316759 s | 1.000× |
-| `sign_normal` | Cached control | 3.312964 s | 1.430× |
-| `sign_parity` | Cached control, one ray | 3.044009 s | 1.314× |
+| Method | Summed query time | Time / topology time |
+| --- | --- | --- |
+| `sign_normal` | 2.895165 s | 1.403× |
+| `sign_parity` (one ray) | 2.772287 s | 1.344× |
+| `sign_normal_with_topology` | 2.063143 s | 1.000× |
 
-Topology is faster on **4,958/4,963 meshes versus normal** and **4,936/4,963 versus parity**. Median per-mesh speedup ratios are **1.670×** and **1.421×**, respectively; these differ from the ratios of summed times because the latter weight meshes by query cost.
+Topology is faster on **4,963/4,963 meshes versus normal** and **4,956/4,963 versus parity**, and fastest among all three on **4,956 meshes**. Median per-mesh speedups are **1.584×** and **1.447×**, respectively. These differ from ratios of summed times because the latter weight meshes by query cost.
 
-The full-corpus run was measured at [`c688f0b11`](https://github.com/alecjacobson/warp/commit/c688f0b119fcf657204ab2a71a006e790a87b19f), before the core function switched to array arguments. The final implementation at [`d829c104a`](https://github.com/alecjacobson/warp/commit/d829c104a6da92acbb414ceb5238ef96069657ee) received a separate full-corpus accuracy run and an eight-mesh timing comparison: seven nontrivial cases changed by −1.73% to +0.75%, largely tracking unchanged controls. The final array API has not received another full-corpus timing run.
+The seven parity wins comprise six tetrahedra and a 452-triangle mesh with three connected components. The latter takes 7.5% longer with topology, a difference of 4.81 microseconds per 10,000-query batch.
 
-Timing protocol matches the historical controls: one launch per mesh, measured with `perf_counter` around launch and device synchronization. Both paths write distance, sign, face, closest position, and validity into five separate arrays. Compilation, input loading, conversion, transfers, mesh construction, output allocation, and validation are excluded. Meshes enable winding support to match the controls, with topology support additionally enabled for the new query. Query radius is twice the original bounding-box diagonal.
+On the same stratified 128-mesh sample, near-surface queries give topology aggregate speedups of **1.63× versus normal** and **2.10× versus parity**. The controlled cube, torus, and fixed-triangle-count slab sweeps show dependence on resolution, query location, and surface layout. Topology's aggregate advantage persists in the 32-mesh controls with winding storage, 100,000-query batches, and SAH construction. The independent 128-mesh repeat preserves the topology/normal winner on 128 meshes and the topology/parity winner on 128.
 
-Only topology was freshly timed across the corpus; normal and parity results were reused from `pseudonormal-tests/results/pr2586-warp-cutoff-1e-5-4963`. Measurements therefore span different times and Warp revisions. These are comparisons to historical controls, with no confidence interval claimed. They are distinct from the earlier repeated CUDA-event/graph measurements on eight meshes, which found topology 1.21–1.75× faster than normal and 1.18–1.52× faster than parity on seven nontrivial cases; parity was slightly faster on the tetrahedron.
+Out of 49.63 million primary queries per method, invalid-result counts are **normal: 0; parity: 0; topology: 5**. The additional cohorts and controls contain 0 invalid results across the three primary methods. Restricting the primary aggregate to the 4,962 meshes with all queries valid gives topology speedups of 1.403× versus normal and 1.344× versus parity. All five primary invalid results occur on mesh 423825, matching the earlier robustness study's count for that mesh.
 
-### Fresh paired normal/parity comparison
+This campaign uses the final array-based query at `5c1b37879`, with benchmark-only changes. It supersedes the earlier topology comparison against cached controls and the two-method normal/parity study for this protocol. Historical measurements remain retained separately; they are not mixed into these totals. **Refit timings are not updated.**
 
-A separate benchmark at `7ff5eae4f` checks the surprising ordering of the two existing methods. It uses identical meshes and FP32 queries, public default parameters compiled into each kernel, warmed CUDA graphs, CUDA-event timing, and eight rounds in randomized/reversed method order. The primary mesh uses LBVH without winding storage. Across all **4,963 meshes**, summed per-mesh medians are **2.8934 s for normal** and **2.7706 s for one-ray parity**: normal takes **4.4% longer**, and parity wins on **3,619 meshes**. The median per-mesh ratio is **1.080**. An independent 128-mesh repeat preserves every winner.
-
-The ranking depends on the workload. On the same stratified 128 meshes, normal uses **22.0% less aggregate time near the surface**, winning on 90 meshes, while bounding-box samples favor parity on 94. A fixed-shape cube sweep reaches **2.22× faster parity** for volume queries at 786,432 triangles, but **1.83× faster normal** near its surface. A fixed-triangle-count slab sweep also reverses the ranking as surface layout changes. Triangle count or mesh cleanliness alone does not determine the faster method. A matched 32-mesh control with 100,000 queries per mesh brings the aggregate close to a tie; BVH construction also changes some individual ratios substantially.
-
-The [benchmark report](design/sign-normal-parity-benchmark.md) includes the [figure](design/sign-normal-parity-benchmark.svg), per-mesh data, methodology, repeatability, resolution and complexity sweeps, and batch/BVH controls. These fresh measurements supersede the historical normal/parity estimate for this protocol. They do **not** retime topology signing or refitting and must not be combined with the topology timing table above to calculate new speedups.
+The [benchmark report](design/sign-normal-parity-benchmark.md) includes the [six-panel figure](design/sign-normal-parity-benchmark.svg), per-mesh data, repeatability, validity, controlled sweeps, CPU counters, and reproduction commands.
 
 ### Related-code audit and other checks
 
@@ -172,7 +168,7 @@ The [benchmark report](design/sign-normal-parity-benchmark.md) includes the [fig
 - CPU/CUDA builds, both public API examples on both devices, and pre-commit checks passed. The earlier full documentation build completed with 1,238 warnings, including missing generated geometry stubs and unresolved references; it was not warning-free.
 - Related APIs retain their existing behavior. Ordinary graph capture/replay works. APIC graph serialization explicitly rejects meshes with topology support.
 - Performance measurements use focused benchmarks, not new ASV coverage. Hardware: NVIDIA RTX PRO 6000 Blackwell MIG 2g.48gb, 94 SMs, Linux x86-64, CUDA toolkit 12.9.1, driver 595.58. No performance claim is made for CPU or other GPU architectures.
-- The topology full-corpus timing process held the machine-wide cooperative exclusive GPU lock. GPU process visibility is restricted in this MIG environment, so hardware-wide isolation cannot be established. CPU quota was four cores; throttling counters did not advance during that run. The fresh normal/parity study used the same lock; its report records CPU throttling separately.
+- Each timing batch held the machine-wide cooperative exclusive GPU lock. GPU process visibility is restricted in this MIG environment, so hardware-wide isolation cannot be established. CPU quota and throttling are recorded in the benchmark report.
 
 ## Costs and remaining limitations
 
@@ -182,7 +178,7 @@ Position-only refits and points assignment reuse adjacency. The earlier construc
 
 APIC serialization support, broader GPU performance validation, and diagnosis of residual FP32 failures remain outside this change. The measured improvement over parity is useful but does not establish a large speedup for every workload.
 
-Implementation details and the focused benchmark commands are in [the design report](design/sign-normal-with-topology.md). Full-corpus CSVs, source hashes, environment records, and the matching runner are retained locally under `outputs/sign-normal-topology/full-timing-topology-only/`; those raw artifacts are Git-ignored and are not included in this branch.
+Implementation details and the focused benchmark commands are in [the design report](design/sign-normal-with-topology.md). The current paired timing campaign is retained locally under `outputs/sign-normal-topology/sign-comparison-three/`; historical topology timings remain under `outputs/sign-normal-topology/full-timing-topology-only/`. Raw artifacts are Git-ignored; the paired per-mesh and sweep CSV summaries are included in the branch.
 
 ## Checklist
 
