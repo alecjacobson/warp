@@ -22,9 +22,8 @@ class PredicateStatus(enum.IntEnum):
 class PredicateFilterResult:
     """Result of a geometric predicate filter.
 
-    Attributes:
-        status: One of the integer values in :class:`warp.geometry.PredicateStatus`.
-        sign: Exact orientation or power sign when the status is certified, including zero for a tie.
+    ``status`` is an integer value from :class:`warp.geometry.PredicateStatus`.
+    When certified, ``sign`` is the exact sign, including zero for a tie.
     """
 
     status: wp.int32
@@ -35,9 +34,8 @@ class PredicateFilterResult:
 class PredicateEstimate:
     """Result of a geometric predicate with a determinant estimate.
 
-    Attributes:
-        sign: Exact sign of the stored inputs, including zero for a tie.
-        estimate: Signed binary64 approximation of the determinant in the original units.
+    ``sign`` is the exact sign of the stored inputs. ``estimate`` is a signed
+    binary64 approximation of the determinant in the original units.
     """
 
     sign: wp.int32
