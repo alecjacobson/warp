@@ -5,6 +5,8 @@
 
 Run with uv run --with scipy -m tools.experiments.profile_ffhull_predicates.
 Use --with usd-core for the bundled bunny and --hand for Warpower's refined hand NPZ.
+Use --mode audit to capture disagreeing operands and check their rational determinant.
+Use --mode replay to compare flip kernels on a common post-growth mesh.
 """
 
 import argparse
@@ -24,6 +26,9 @@ from scipy.spatial import ConvexHull
 import warp as wp
 import warp.geometry as geo
 from tools.experiments.benchmark_predicates import time_operations
+from warp._src.geometry._predicate_math import _orient3d_exponent_certificate, _orientation_certificate
+from warp._src.geometry.predicates import _orient3d_f64, _pack_orient3d
+from warp.tests.geometry._predicate_reference import rational_determinant
 
 # Only these functions use the migrated raw determinants solely for their sign.
 # Leave SoS decisions, scores, pivots and tolerance comparisons on their original paths.
@@ -35,12 +40,163 @@ SIGN_CALLERS = {
 }
 HOT_KERNELS = ("init_associate", "reassociate", "label_kernel", "propose_claim", "apply_flips")
 VARIANTS = ("original", "guarded", "roundtrip", "filter_only", "outlined", "cone_dispatch", "direct_fp64")
+FP64_CONTROLS = (
+    "raw_sign",
+    "approx_sign",
+    "certificate_raw",
+    "certificate_exact",
+    "serial_exact",
+    "norm_exact",
+    "norm_outline_cone",
+    "zero_on_retry",
+)
+AUDIT_CAPACITY = 1024
+
+
+@wp.func
+def certificate(a: wp.vec3d, b: wp.vec3d, c: wp.vec3d, d: wp.vec3d):
+    value = geo.orient3d_approx(a, b, c, d)
+    delta = wp.max(wp.abs(a - d), wp.max(wp.abs(b - d), wp.abs(c - d)))
+    scale = wp.max(delta[0], wp.max(delta[1], delta[2]))
+    return _orientation_certificate(value, (scale * scale) * scale)
+
+
+@wp.func
+def rounded_sign(value: wp.float64):
+    return int(value > wp.float64(0.0)) - int(value < wp.float64(0.0))
+
+
+@wp.func
+def serial_certificate(a: wp.vec3d, b: wp.vec3d, c: wp.vec3d, d: wp.vec3d):
+    points = wp.matrix_from_rows(a, b, c, d)
+    scale = wp.float64(0.0)
+    for i in range(3):
+        for k in range(3):
+            scale = wp.max(scale, wp.abs(points[i, k] - d[k]))
+    return _orientation_certificate(geo.orient3d_approx(a, b, c, d), (scale * scale) * scale)
+
+
+@wp.func
+def norm_exact(a: wp.vec3d, b: wp.vec3d, c: wp.vec3d, d: wp.vec3d):
+    # The FP64 scalar implementation before the exponent prefilter.
+    return _orient3d_f64.sign(_pack_orient3d(a, b, c, d))
+
+
+def make_audited_side(orient3d, counter_address, record_address):
+    counts = wp.uint64(counter_address)
+    records = wp.uint64(record_address)
+
+    @wp.func_native("""
+        auto counters = reinterpret_cast<unsigned long long*>(counts);
+        atomicAdd(counters + 0, 1ULL);
+        if (!quick) {
+            atomicAdd(counters + 1, 1ULL);
+            if (!sign) atomicAdd(counters + 4, 1ULL);
+        }
+        if (expanded) atomicAdd(counters + 2, 1ULL);
+        if (sign == ((raw > 0.0) - (raw < 0.0))) return;
+        auto slot = atomicAdd(counters + 3, 1ULL);
+        if (slot >= capacity) return;
+        double* row = reinterpret_cast<double*>(records) + 15 * slot;
+        row[0] = site; row[1] = raw; row[2] = sign;
+        for (int k = 0; k < 3; ++k) {
+            row[3+k] = a[k]; row[6+k] = b[k]; row[9+k] = c[k]; row[12+k] = d[k];
+        }
+    """)
+    def record(
+        counts: wp.uint64,
+        records: wp.uint64,
+        capacity: int,
+        site: int,
+        a: wp.vec3d,
+        b: wp.vec3d,
+        c: wp.vec3d,
+        d: wp.vec3d,
+        raw: wp.float64,
+        sign: int,
+        quick: int,
+        expanded: bool,
+    ):
+        pass
+
+    @wp.func(module=orient3d.module)
+    def audited(site: int, a: wp.vec3d, b: wp.vec3d, c: wp.vec3d, d: wp.vec3d):
+        raw = orient3d(a, b, c, d)
+        sign = geo.orient3d(a, b, c, d)
+        quick = _orient3d_exponent_certificate(a, b, c, d, geo.orient3d_approx(a, b, c, d))
+        expanded = bool(False)
+        if quick == 0:
+            expanded = geo.orient3d_fast_filter(a, b, c, d).status == int(geo.PredicateStatus.UNCERTAIN)
+        record(counts, records, AUDIT_CAPACITY, site, a, b, c, d, raw, sign, quick, expanded)
+        return wp.float64(sign)
+
+    return audited
+
+
+def report_audit(cloud, counts, records, sites):
+    calls, retries, expansions, disagreements, zero_retries = map(int, counts.numpy())
+    if disagreements > AUDIT_CAPACITY:
+        raise RuntimeError(f"Increase AUDIT_CAPACITY to capture all {disagreements} disagreements")
+    stats = {
+        "cloud": cloud,
+        "calls": calls,
+        "retries": retries,
+        "expansions": expansions,
+        "disagreements": disagreements,
+        "zero_retries": zero_retries,
+    }
+    print(json.dumps(stats), flush=True)
+    errors = 0
+    for site, raw, sign, *coordinates in sorted(records.numpy()[:disagreements].tolist()):
+        points = np.reshape(coordinates, (4, 3))
+        det = rational_determinant(points, None, lifted=False)
+        oracle = int(det > 0) - int(det < 0)
+        mismatch = {
+            "cloud": cloud,
+            "site": sites[int(site)],
+            "raw": raw.hex(),
+            "warp": int(sign),
+            "determinant": str(det),
+            "oracle": oracle,
+            "points": [[x.hex() for x in row] for row in points],
+        }
+        print(json.dumps(mismatch), flush=True)
+        errors += int(oracle != sign)
+    if errors:
+        raise AssertionError(f"{errors} Warp signs differ from their rational determinant")
 
 
 def make_side(orient3d, variant, counter_address):
     """Specialize the downstream sign adapter once when the copied package imports."""
     count = variant in ("count", "count_fp64")
     address = wp.uint64(counter_address)
+    if variant == "zero_on_retry":
+        # Isolate the cost of retries. The audit counts the nonzero decisions this shortcut loses.
+        @wp.func(module=orient3d.module)
+        def zero_on_retry(a: wp.vec3d, b: wp.vec3d, c: wp.vec3d, d: wp.vec3d):
+            return wp.float64(_orient3d_exponent_certificate(a, b, c, d, geo.orient3d_approx(a, b, c, d)))
+
+        return zero_on_retry
+    if variant in FP64_CONTROLS:
+        quick = serial_certificate if variant == "serial_exact" else certificate
+
+        @wp.func(module=orient3d.module)
+        def control(a: wp.vec3d, b: wp.vec3d, c: wp.vec3d, d: wp.vec3d):
+            if wp.static(variant in ("norm_exact", "norm_outline_cone")):
+                return wp.float64(norm_exact(a, b, c, d))
+            elif wp.static(variant == "raw_sign"):
+                return wp.float64(rounded_sign(orient3d(a, b, c, d)))
+            elif wp.static(variant == "approx_sign"):
+                return wp.float64(rounded_sign(geo.orient3d_approx(a, b, c, d)))
+            else:
+                sign = quick(a, b, c, d)
+                if sign != 0:
+                    return wp.float64(sign)
+                if wp.static(variant == "certificate_raw"):
+                    return wp.float64(rounded_sign(orient3d(a, b, c, d)))
+                return wp.float64(norm_exact(a, b, c, d))
+
+        return control
     if count:
         # The profiling run owns the device buffer through the final readback.
         @wp.func_native("atomicAdd(reinterpret_cast<unsigned long long*>(ptr) + bucket, 1ULL);")
@@ -106,7 +262,7 @@ def make_side(orient3d, variant, counter_address):
     return prefilter
 
 
-def make_variant(source, dest, variant, counters):
+def make_variant(source, dest, variant, counters, records=None, sites=None):
     package = dest / ("ffprobe_" + variant)
     shutil.copytree(source / "ffhull", package, ignore=shutil.ignore_patterns("__pycache__"))
     if variant == "original":
@@ -130,7 +286,13 @@ def make_variant(source, dest, variant, counters):
                 body = lines[start:end]
                 for call in sorted(calls, key=lambda n: (n.lineno, n.col_offset), reverse=True):
                     i = call.lineno - 1 - start
-                    body[i] = body[i][: call.col_offset] + "side" + body[i][call.end_col_offset :]
+                    rest = body[i][call.end_col_offset :]
+                    if variant == "audit":
+                        if not rest.startswith("("):
+                            raise ValueError(f"Unexpected orient3d call syntax in {module}.{func.name}")
+                        sites.append(f"{module}.py:{call.lineno} ({func.name})")
+                        rest = f"({len(sites) - 1}, " + rest[1:]
+                    body[i] = body[i][: call.col_offset] + "side" + rest
                 migrated = "".join(body)
                 if variant == "cone_dispatch" and func.name == "in_cone":
                     # Every cone determinant contains the constructed center s.
@@ -155,7 +317,15 @@ def make_variant(source, dest, variant, counters):
                 "from tools.experiments.profile_ffhull_predicates import make_side\n"
                 f"side = make_side(orient3d, {variant!r}, {address})\n\n"
             )
-            src = src[:start] + bind + src[start:]
+            if variant == "audit":
+                bind = (
+                    "from tools.experiments.profile_ffhull_predicates import make_audited_side\n"
+                    f"side = make_audited_side(orient3d, {counters.ptr}, {records.ptr})\n\n"
+                )
+            cone = src[start:]
+            if variant == "norm_outline_cone":
+                cone = cone.replace("@wp.func\ndef in_cone(", "@wp.func(inline=False)\ndef in_cone(", 1)
+            src = src[:start] + bind + cone
         else:
             src = src.replace("import warp as wp", "import warp as wp\nfrom .predicates import side", 1)
         path.write_text(src)
@@ -182,6 +352,58 @@ def kernel_profile(hull, points, device):
     }
 
 
+def replay_flip_round(modules, points, device, repeats):
+    """Time each kernel on the same post-growth topology and pre-launch labels."""
+    original = modules["original"]
+    mesh, _, _ = original.build_star(points, device=device)
+    size = mesh.get_tri_count()
+    common = [
+        mesh.points,
+        mesh.s_idx,
+        mesh.tri_v,
+        mesh.tri_adj,
+        mesh.tri_adj_slot,
+        mesh.tri_active,
+        mesh.tri_count,
+        mesh.vertex_label,
+    ]
+    proposal = [mesh.tri_claim, mesh.prop_slot, mesh.prop_type]
+    initial = wp.clone(mesh.vertex_label)
+    wp.launch(original.flip.label_kernel, dim=size, inputs=[*common, mesh.changed], device=device)
+    labeled = wp.clone(mesh.vertex_label)
+    rng = np.random.default_rng(706)
+    results = {}
+    for key, labels, tail in (("label_kernel", initial, [mesh.changed]), ("propose_claim", labeled, proposal)):
+        samples = {v: [] for v in modules}
+        outputs_match = {}
+        for rep in range(repeats + 1):
+            variants = list(modules)
+            if rep:
+                rng.shuffle(variants)
+            for variant in variants:
+                wp.copy(mesh.vertex_label, labels)
+                wp.launch(original.flip.reset_flip, dim=size, inputs=[*proposal, mesh.changed], device=device)
+                wp.timing_begin(wp.TIMING_KERNEL)
+                wp.launch(getattr(modules[variant].flip, key), dim=size, inputs=[*common, *tail], device=device)
+                (event,) = wp.timing_end()
+                if rep:
+                    samples[variant].append(1000.0 * event.elapsed)
+                else:
+                    outputs = (
+                        [array.numpy() for array in (mesh.vertex_label, mesh.changed)]
+                        if key == "label_kernel"
+                        else [array[:size].numpy() for array in proposal]
+                    )
+                    if variant == "original":
+                        expected = outputs
+                    outputs_match[variant] = all(np.array_equal(x, y) for x, y in zip(outputs, expected, strict=True))
+        results[key] = {
+            "median_us": {v: float(np.median(values)) for v, values in samples.items()},
+            "outputs_match_original": outputs_match,
+        }
+    return {"triangles": size, **results}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--ffhull", required=True, type=Path)
@@ -189,8 +411,8 @@ def main():
     parser.add_argument(
         "--bunny", action="store_true", help="Include the mesh from Warp's bunny.usd (requires usd-core)"
     )
-    parser.add_argument("--mode", choices=("time", "count", "profile", "warmup"), default="time")
-    parser.add_argument("--variants", choices=VARIANTS, nargs="+", default=VARIANTS)
+    parser.add_argument("--mode", choices=("time", "count", "profile", "warmup", "audit", "replay"), default="time")
+    parser.add_argument("--variants", choices=VARIANTS + FP64_CONTROLS, nargs="+", default=VARIANTS)
     parser.add_argument("--gaussian-fp64", action="store_true", help="Also run the Gaussian before rounding it to FP32")
     parser.add_argument("--repeats", type=int, default=31)
     args = parser.parse_args()
@@ -216,18 +438,29 @@ def main():
     clouds["gaussian"] = gaussian.astype(np.float32)
     if args.gaussian_fp64:
         clouds["gaussian_fp64"] = gaussian
-    counters = wp.zeros(4, dtype=wp.uint64, device=device)
+    counters = wp.zeros(5 if args.mode == "audit" else 4, dtype=wp.uint64, device=device)
+    records = wp.empty((AUDIT_CAPACITY, 15), dtype=wp.float64, device=device) if args.mode == "audit" else None
+    sites = []
     with tempfile.TemporaryDirectory() as tmp:
         sys.path.insert(0, tmp)
         variants = ("count", "count_fp64") if args.mode == "count" else dict.fromkeys(("original", *args.variants))
-        modules = {v: make_variant(args.ffhull, Path(tmp), v, counters) for v in variants}
+        if args.mode == "audit":
+            variants = ("audit",)
+        modules = {v: make_variant(args.ffhull, Path(tmp), v, counters, records, sites) for v in variants}
         for name, points in clouds.items():
+            if args.mode == "replay":
+                print(
+                    json.dumps({"cloud": name, **replay_flip_round(modules, points, device, args.repeats)}), flush=True
+                )
+                continue
             truth = np.unique(points[ConvexHull(points).vertices], axis=0)
             ops = {v: partial(m.convex_hull, points, device=device) for v, m in modules.items()}
             for v, run in ops.items():
                 counters.zero_()
                 faces = run()
                 np.testing.assert_array_equal(np.unique(points[np.unique(faces)], axis=0), truth)
+                if args.mode == "audit":
+                    report_audit(name, counters, records, sites)
                 if args.mode == "count":
                     misses, certified, expanded, mismatches = map(int, counters.numpy())
                     stats = {

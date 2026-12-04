@@ -265,7 +265,9 @@ All six families provide the seven call forms in the [API list](#proposed-api), 
 
 **Binary64 filter range.** For degree `k`, the filter accepts zeros and finite operands with unbiased exponents from `52 − floor(974/k)` through `floor(1006/k) − 1`. This includes every coordinate and weight. Inside the window the input grid spacing is at least `2^-floor(974/k)`. Nonzero intermediates through degree `k` remain normal, even after multiplying the scale by `2^-40`. At the upper end, the headroom covers differences, squared lifts and sums of determinant terms. Lifted predicates route finite operands outside the window to exact expansion on their original bits.
 
-For unlifted FP64 orientations, a second certificate uses the translated differences directly. Let `M` be their largest magnitude. When the computed `M^k` lies in `[2^-256, 2^256]`, every underflow error in an operation of degree `j ≤ k`, divided by `M^j`, is below `2^-760` (even allowing a flushed subnormal). Products cannot overflow in this window. The `2^-40 M^k` threshold covers these absolute errors and the usual relative rounding errors. A scalar call on finite inputs can try this certificate first. The public filter checks nonfinite input bits before certifying anything. Finite orientations that neither certificate resolves reach the integer expansion.
+The scalar FP64 `orient3d` can certify an ordinary sign using just the determinant and binary exponents. Let `M` be the largest absolute translated coordinate and `e = floor(log2 M)`. Comparing the high words of the nine binary64 magnitudes gives `e` using integer maxima. For `−85 ≤ e ≤ 84`, `2^-255 ≤ M³ < 2^255`. A determinant magnitude with exponent at least `3e − 37` then satisfies `|det| ≥ 2^(3e − 37) > 2^-40 M³`. The existing orientation error bound certifies its sign. A failed test takes the previous max-norm, checked-filter and exact-expansion path, including for zero, cancellation, subnormals and overflowed differences. [ffHull measurements](#cost-of-certifying-an-fp64-orientation-inside-ffhull)
+
+For unlifted FP64 orientations, a second certificate uses the translated differences directly. Let `M` be their largest magnitude. When the computed `M^k` lies in `[2^-256, 2^256]`, every underflow error in an operation of degree `j ≤ k`, divided by `M^j`, is below `2^-760` (even allowing a flushed subnormal). Products cannot overflow in this window. The `2^-40 M^k` threshold covers these absolute errors and the usual relative rounding errors. The scalar binary64 orientation calls use this certificate for finite inputs. In 3D the cheaper exponent test precedes it. The public filter checks nonfinite input bits before certifying anything. Finite orientations that neither certificate resolves reach the integer expansion.
 
 **Certifying a tie.** Strip the significand's trailing zero bits to find a common power-of-two coordinate unit `g`. Each coordinate column is divisible by `g`. A lifted column is divisible by the smaller of `g²` and the grid unit of the contributing weights. Equal weights cancel. The determinant therefore lies on a known grid of spacing `G`. If `|value| + error < G/2`, the only possible exact value is zero. The factor of two leaves room for rounding the positive interval endpoint. This step applies the lattice idea to arbitrary power-of-two scales, including translated integer shells.
 
@@ -632,7 +634,7 @@ gpu_run exclusive uv run --with scipy --with usd-core -m tools.experiments.profi
 
 The `direct_fp64` variant passes ffHull’s four `wp.vec3d` sites straight to `geo.orient3d(a, b, c, d)` at its visibility, same-side, cone and winding decisions. It widens the returned sign for ffHull helpers that accept FP64 scalars. There is no coordinate conversion or eligibility check. Ranking, tolerance comparisons and index-based perturbation still use ffHull’s own functions. This tests a direct replacement at sign-only call sites. [Migration and profiling harness](../tools/experiments/profile_ffhull_predicates.py)
 
-Each of 31 shuffled rounds timed the complete graph-enabled hull build under an exclusive GPU lock. The machine had NVRTC 13.2, an RTX PRO 6000 Blackwell MIG 1g.24gb and a four-core CPU quota. Two CPU-throttled periods totaled 0.065 seconds. Times are medians in milliseconds. Ratios are medians of paired samples with 95% bootstrap intervals. All variants matched the Qhull support vertices. The unrounded Gaussian uses the same seed and coordinates as the FP32 cloud, before its conversion to FP32.
+This first comparison used the max-norm scalar implementation at `d6822bb81`. Each of 31 shuffled rounds timed the complete graph-enabled hull build under an exclusive GPU lock. The machine had NVRTC 13.2, an RTX PRO 6000 Blackwell MIG 1g.24gb and a four-core CPU quota. Two CPU-throttled periods totaled 0.065 seconds. Times are medians in milliseconds. Ratios are medians of paired samples with 95% bootstrap intervals. All variants matched the Qhull support vertices. The unrounded Gaussian uses the same seed and coordinates as the FP32 cloud, before its conversion to FP32.
 
 | Input | Support vertices | Original raw FP64 | Guarded FP32 | Direct exact FP64 | Direct / original |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -643,12 +645,65 @@ Each of 31 shuffled rounds timed the complete graph-enabled hull build under an 
 
 A separate run counted the orientations along the direct path and compared each sign with ffHull’s rounded determinant on the same operands. On the hand, 75 of 31,984 orientations used expansion and three signs differed. On the bunny and both Gaussian clouds the filter certified every call and all signs agreed. The guarded FP32 adapter used the raw FP64 path for every migrated decision on the unrounded cloud. Direct FP64 certified the constructed centroid and original binary64 sites alike.
 
-On the bunny, the graph-disabled profile measured 5.84 ms for labeling and 5.80 ms for flip proposals in the original, compared with 11.60 and 11.20 ms with direct exact calls. These inputs exercise the cost of certifying signs inside the flip loop even when expansion stays cold. The direct path achieves the larger exact-input domain, and full-hull throughput remains below the raw FP64 baseline.
+All three hand disagreements were false positives in ffHull’s `is_reflex`, which tests `orient3d(...) > 0`. An instrumented build captured the four actual binary64 vectors, the rounded determinant and Warp’s scalar sign at each disagreement. Recomputing the translated 3 × 3 determinant with Python fractions gave **exactly zero** in every case, agreeing with Warp. In each quadruple, the four points lie on two parallel vertical lines. The hulls still had the same 22 support vertices. The audit prints every operand in hexadecimal for independent replay. [ffHull reflex test](https://github.com/alecjacobson/warp-ffHull/blob/a4a56c88b516a2e407fb599c0d5324980445c919/ffhull/flip.py#L162-L164) [Rational determinant](../warp/tests/geometry/_predicate_reference.py)
+
+| Distinct ordered quadruple | Calls | ffHull rounded determinant | Warp sign | Rational determinant |
+| --- | ---: | --- | ---: | ---: |
+| First | 2 | `0x1.9ce0000000000p-62` (3.497 × 10⁻¹⁹) | 0 | 0 |
+| Second | 1 | `0x1.19ce000000000p-60` (9.548 × 10⁻¹⁹) | 0 | 0 |
+
+A standalone replay through the unmodified ffHull `orient3d` and `is_reflex` reproduced both hexadecimal residuals and all three reflex decisions on CUDA. The same ffHull source happened to round to zero on the CPU for these inputs. Warp returned zero on both devices.
+
+On the bunny, the graph-disabled profile measured 5.84 ms for labeling and 5.80 ms for flip proposals in the original, compared with 11.60 and 11.20 ms with the first direct exact implementation. The [fixed-topology comparison](#cost-of-certifying-an-fp64-orientation-inside-ffhull) isolates this cost and measures the revised scalar call.
 
 ```bash
 ffhull_args=(--ffhull /path/to/warp-ffhull --hand /path/to/warpower/tests/data/hand-refined384.npz --bunny --gaussian-fp64)
-gpu_run exclusive uv run --with scipy --with usd-core -m tools.experiments.profile_ffhull_predicates "${ffhull_args[@]}" --variants original guarded direct_fp64 --mode time
+gpu_run exclusive uv run --with scipy --with usd-core -m tools.experiments.profile_ffhull_predicates "${ffhull_args[@]}" --variants original guarded norm_exact --mode time
 gpu_run shared uv run --with scipy --with usd-core -m tools.experiments.profile_ffhull_predicates "${ffhull_args[@]}" --mode count
+```
+
+##### Cost of certifying an FP64 orientation inside ffHull
+
+The inputs and sign convention match at all 14 migrated expressions. ffHull returns a rounded `wp.float64` determinant. Warp accepts the same four `wp.vec3d` arguments in the same order and returns a certified `wp.int32` sign. The adapter widens the sign to `wp.float64` for existing comparisons. ffHull’s index-based symbolic perturbation and its consumers of determinant magnitude are outside this substitution. [ffHull determinant][ffpred] [Warp overload](../warp/_src/geometry/predicates.py)
+
+The benchmark measures complete bunny hulls and replays the two hot flip kernels on the **same 1,566-triangle post-growth mesh**. Each replay restores the inputs to that kernel, including the labels and scratch arrays. All variants produced identical labels, claims, slots and proposal types on that mesh. Both measurements use medians of 31 shuffled rounds under an exclusive GPU lock with CUDA/NVRTC 13.2 on the Blackwell MIG slice above. The four-core cgroup recorded zero throttling during the whole-hull comparison and 51 ms during the replay campaign.
+
+| Sign adapter or call-site change | Bunny hull (ms) | Label (µs) | Propose (µs) |
+| --- | ---: | ---: | ---: |
+| ffHull rounded determinant | 16.00 | 46.11 | 45.66 |
+| ffHull rounded determinant → sign → FP64 | 15.82 | 46.05 | 45.60 |
+| Warp `orient3d_approx` → sign → FP64 | 16.02 | 45.82 | 44.51 |
+| Warp determinant + max-norm certificate, ffHull raw retry | 22.77 | 68.74 | 70.40 |
+| Same certificate, exact retry | 22.09 | 69.25 | 70.91 |
+| Previous exact Warp scalar (`norm_exact`) | 25.80 | 81.34 | 79.10 |
+| Same previous scalar, only ffHull `in_cone` marked `inline=False` | 22.22 | 69.38 | 70.85 |
+| Revised public FP64 `orient3d` | **16.48** | **45.73** | **47.68** |
+
+Two changes explain the old bunny timings.
+
+1. **Computing the error bound at every call.** The Warp approximate row includes packing the sites, Warp’s determinant grouping, extracting the sign and widening it. Adding the max-norm certificate alone cost 22.9 µs in labeling and 25.9 µs in proposals. It takes the maximum absolute value of nine translated coordinates, cubes it, checks the scale range and compares the determinant against the error bound. On SM 120 the FP64 maxima lower to repeated double comparisons (`DSETP.MAX`) and selects. Changing the retry target from ffHull raw to exact added 0.5 µs in both kernels. The reported local-memory frames grew from 24/48 to 2,328/2,352 bytes per thread. The actual retry count was zero across an instrumented bunny build.
+2. **Inlining ffHull’s six-predicate cone test.** The compiler replicated the previous scalar’s checks inside `in_cone` at multiple places in the flip kernels. Marking only `in_cone` out of line saved 12.0 µs in labeling and 8.3 µs in proposals on the fixed mesh. In emitted PTX the label entry contained 441 static `max.f64` instructions with the old scalar inlined and 27 with the cone test out of line, plus the shared cone function. These are code-size counts, not runtime instruction counts. The public fix requires no change to ffHull’s inlining or compiler options.
+
+The revised scalar uses the [exponent bound](#implemented-arithmetic) to avoid the FP64 maximum reduction and cube on common inputs. The previous filter and expansion still resolve difficult inputs. The final comparison below uses the same 31 whole-hull rounds as the table above. The final column gives the median paired time ratio with its 95% bootstrap interval. Every complete build checked against Qhull returned the expected support vertices.
+
+| Input | ffHull raw (ms) | Previous exact (ms) | Revised exact (ms) | Revised / raw |
+| --- | ---: | ---: | ---: | ---: |
+| Hand | 2.73 | 4.53 | 3.57 | 1.310 [1.308, 1.315] |
+| Bunny | 16.00 | 25.80 | 16.48 | 1.031 [1.009, 1.048] |
+| Gaussian, FP32 sites widened to FP64 | 5.79 | 10.04 | 6.00 | 1.033 [1.027, 1.039] |
+| Gaussian, original FP64 sites | 5.84 | 9.02 | 6.13 | 1.035 [1.031, 1.045] |
+
+The revised scalar needed no retries in the bunny and Gaussian audits. The hand took a different path. Of its 75 expansions in 31,984 calls, 70 resolved to zero and five resolved to a nonzero sign. A diagnostic build that returned zero on every failed exponent test took 2.89 ms on the hand, compared with 3.57 ms for the exact version in the same run. Replaying the first hand flip round on a fixed 62-triangle mesh localized the difference to proposals (29.57 vs. 60.26 µs). Labeling took 30.11 vs. 30.05 µs. The zero-on-retry shortcut would misclassify five calls on the audited trace, even though its final hull still matched all 22 support vertices. These timings include the effect of changing the retry decision. They do not measure the arithmetic time of a single expansion.
+
+Regression tests cover the coplanar hand geometry and both sides of the new certificate threshold at the ends of its exponent window. An additional 3,336 binary64 orientations, including near-coplanar, exponent-boundary and full-range bit patterns, agreed with rational arithmetic on CPU and CUDA under all four caller FP modes.
+
+```bash
+controls=(original raw_sign approx_sign certificate_raw certificate_exact norm_outline_cone norm_exact direct_fp64)
+gpu_run shared uv run --with scipy --with usd-core -m tools.experiments.profile_ffhull_predicates "${ffhull_args[@]}" --mode audit
+gpu_run exclusive uv run --with scipy --with usd-core -m tools.experiments.profile_ffhull_predicates "${ffhull_args[@]}" --variants "${controls[@]}" --mode time
+gpu_run exclusive uv run --with scipy --with usd-core -m tools.experiments.profile_ffhull_predicates "${ffhull_args[@]}" --variants "${controls[@]}" --mode replay
+# Diagnostic hand comparison. zero_on_retry can return an incorrect sign.
+gpu_run exclusive uv run --with scipy -m tools.experiments.profile_ffhull_predicates --ffhull /path/to/warp-ffhull --hand /path/to/warpower/tests/data/hand-refined384.npz --variants original zero_on_retry direct_fp64 --mode replay
 ```
 
 [api]: https://github.com/alecjacobson/warp/blob/4dc03c37297885b7848139803892ed40a66bc6e9/warp/geometry.py
