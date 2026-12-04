@@ -705,6 +705,9 @@ def incircle_cooperative(a: wp.vec2d, b: wp.vec2d, c: wp.vec2d, q: wp.vec2d, act
 
 _incircle_weighted = _make_operations("incircle_weighted", 2, lifted=True, weighted=True)
 _incircle_weighted_f64 = _make_operations("incircle_weighted_f64", 2, lifted=True, weighted=True, dtype=wp.float64)
+_incircle_weighted_sign = _make_exponent_sign(
+    "incircle_weighted", 2, wp.float32, _incircle_weighted, lifted=True, weighted=True
+)
 
 
 @wp.func
@@ -746,7 +749,7 @@ def incircle_weighted(
         result = wp.map(geo.incircle_weighted, a, b, c, q, 0.0, 0.0, 0.0, 3.0).numpy()
         assert result[0] == 1
     """
-    return _incircle_weighted.sign(_pack_incircle_weighted(a, b, c, q, wa, wb, wc, wq))
+    return _incircle_weighted_sign(_pack_incircle_weighted(a, b, c, q, wa, wb, wc, wq))
 
 
 @_public_predicate
