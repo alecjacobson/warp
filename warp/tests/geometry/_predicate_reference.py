@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Independent host reference for predicates on stored binary32 operands."""
+"""Independent host reference for predicates on stored binary32 or binary64 operands."""
 
 import itertools
 import math
