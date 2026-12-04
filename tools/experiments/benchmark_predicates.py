@@ -13,6 +13,7 @@ import json
 import math
 import statistics
 import time
+from functools import partial
 
 import numpy as np
 
@@ -29,7 +30,7 @@ FAMILIES = {
 }
 
 
-def make_kernels(name):
+def make_kernels(name, module_options=None):
     rows, dim = FAMILIES[name]
     Sites = wp.types.matrix((rows, dim), wp.float32)
     Weights = wp.types.vector(rows, wp.float32)
@@ -39,7 +40,7 @@ def make_kernels(name):
     fast = getattr(geo, name + "_fast_filter")
     slow = getattr(geo, name + "_slow_expansion")
 
-    @wp.kernel(module="unique", enable_backward=False)
+    @wp.kernel(module="unique", enable_backward=False, module_options=module_options)
     def scalar(sites: wp.array[Sites], weights: wp.array[Weights], out: wp.array[int]):
         i = wp.tid()
         p = sites[i]
@@ -49,7 +50,7 @@ def make_kernels(name):
         else:
             out[i] = exact(*p)
 
-    @wp.kernel(module="unique", enable_backward=False)
+    @wp.kernel(module="unique", enable_backward=False, module_options=module_options)
     def fused(sites: wp.array[Sites], weights: wp.array[Weights], out: wp.array[int]):
         block, lane = wp.tid()
         i = block * wp.block_dim() + lane
@@ -63,7 +64,7 @@ def make_kernels(name):
         if active:
             out[i] = sign
 
-    @wp.kernel(module="unique", enable_backward=False)
+    @wp.kernel(module="unique", enable_backward=False, module_options=module_options)
     def enqueue(
         sites: wp.array[Sites],
         weights: wp.array[Weights],
@@ -83,7 +84,7 @@ def make_kernels(name):
         else:
             out[i] = f.sign
 
-    @wp.kernel(module="unique", enable_backward=False)
+    @wp.kernel(module="unique", enable_backward=False, module_options=module_options)
     def retry(
         sites: wp.array[Sites],
         weights: wp.array[Weights],
@@ -165,10 +166,13 @@ def verify_signs(name, points, weights, observed):
             )
 
 
-def time_operations(ops, baseline, device, repeats):
+def time_operations(ops, baseline, device, repeats, *, shuffle=False, variant_over_baseline=False):
     timings = {key: [] for key in ops}
+    order_rng = np.random.default_rng(706)
     for repetition in range(repeats):
         order = list(ops) if repetition % 2 == 0 else list(reversed(ops))
+        if shuffle:
+            order_rng.shuffle(order)
         for key in order:
             start = time.perf_counter_ns()
             ops[key]()
@@ -178,7 +182,8 @@ def time_operations(ops, baseline, device, repeats):
     idx = rng.integers(repeats, size=(2000, repeats))
 
     def paired(key):
-        ratio = np.asarray(timings[baseline]) / timings[key]
+        first, second = (key, baseline) if variant_over_baseline else (baseline, key)
+        ratio = np.asarray(timings[first]) / timings[second]
         low, high = np.percentile(np.median(ratio[idx], axis=1), (2.5, 97.5))
         return {"median": float(np.median(ratio)), "ci95": [float(low), float(high)]}
 
@@ -186,6 +191,73 @@ def time_operations(ops, baseline, device, repeats):
         {key: statistics.median(samples) for key, samples in timings.items()},
         {key: paired(key) for key in ops if key != baseline},
     )
+
+
+def benchmark_flags(name, n, hard, clustered, device, repeats, shape, block_dim, verify):
+    points, weights = inputs(name, n, hard, clustered, shape)
+    width = block_dim if device.is_cuda else 1
+    expected = None
+    ops = {"scalar": {}, "cooperative": {}}
+    launches = 16
+    for fast_math, fuse_fp in itertools.product((False, True), repeat=2):
+        options = {"fast_math": fast_math, "fuse_fp": fuse_fp}
+        Sites, Weights, scalar, fused, _, _ = make_kernels(name, options)
+        if expected is None:
+            sites = wp.array(points, dtype=Sites, device=device)
+            powers = wp.array(weights, dtype=Weights, device=device)
+            out = wp.empty(n, dtype=int, device=device)
+        args = [sites, powers, out]
+        callers = {
+            "scalar": partial(wp.launch, scalar, dim=n, inputs=args, device=device),
+            "cooperative": partial(
+                wp.launch_tiled, fused, dim=math.ceil(n / width), block_dim=width, inputs=args, device=device
+            ),
+        }
+        label = f"fast_math={fast_math},fuse_fp={fuse_fp}"
+        for schedule, call in callers.items():
+            out.fill_(2)
+            call()
+            actual = out.numpy()
+            if expected is None:
+                expected = actual.copy()
+                if verify:
+                    verify_signs(name, points, weights, expected)
+            else:
+                np.testing.assert_array_equal(actual, expected, err_msg=f"{name} {schedule} {label}")
+
+            if device.is_cuda:
+                # Group launches in one replay to amortize host timing and synchronization.
+                with wp.ScopedCapture(device=device) as capture:
+                    for _ in range(launches):
+                        call()
+                run = partial(wp.capture_launch, capture.graph)
+            else:
+
+                def run(call=call):
+                    for _ in range(launches):
+                        call()
+
+            run()
+            wp.synchronize_device(device)
+            ops[schedule][label] = run
+
+    for schedule, variants in ops.items():
+        ms, ratios = time_operations(variants, "fast_math=False,fuse_fp=True", device, repeats, shuffle=True)
+        yield {
+            "predicate": name,
+            "schedule": schedule,
+            "device": str(device),
+            "calls": n,
+            "injected": hard,
+            "shape": shape,
+            "clustered": clustered,
+            "block_dim": width if schedule == "cooperative" else scalar.module.options["block_dim"],
+            "repeats": repeats,
+            "launches_per_sample": launches,
+            "oracle_checked": n if verify else 0,
+            "us_per_launch": {label: elapsed * 1000 / launches for label, elapsed in ms.items()},
+            "default_over_variant": ratios,
+        }
 
 
 def benchmark(name, kernels, n, hard, clustered, device, repeats, graph, shape, block_dim, verify):
@@ -212,7 +284,7 @@ def benchmark(name, kernels, n, hard, clustered, device, repeats, graph, shape, 
     for key, op in ops.items():
         op()
         if expected is None:
-            expected = out.numpy()
+            expected = out.numpy().copy()
             if verify:
                 verify_signs(name, points, weights, expected)
         else:
@@ -261,13 +333,33 @@ def main():
         "--verify", action="store_true", help="Check every input against a rational determinant before timing."
     )
     parser.add_argument("--graph", action="store_true")
+    parser.add_argument(
+        "--compare-flags", action="store_true", help="Time all four caller FP configurations in paired rounds."
+    )
     args = parser.parse_args()
     if args.count < 1 or args.repeats < 2 or any(not 0 <= h <= 1 for h in args.hard):
         parser.error("Require positive count, at least two repeats and hard fractions in [0, 1].")
     device = wp.get_device(args.device)
     if args.graph and device.is_cpu:
         parser.error("Use a CUDA device for graph replay.")
+    if args.compare_flags and args.graph:
+        parser.error("CUDA flag comparisons already time grouped graph replays.")
     for name in args.predicate:
+        if args.compare_flags:
+            for hard in args.hard:
+                for row in benchmark_flags(
+                    name,
+                    args.count,
+                    hard,
+                    args.clustered,
+                    device,
+                    args.repeats,
+                    args.shape,
+                    args.block_dim,
+                    args.verify,
+                ):
+                    print(json.dumps(row), flush=True)
+            continue
         kernels = make_kernels(name)
         for hard in args.hard:
             print(
