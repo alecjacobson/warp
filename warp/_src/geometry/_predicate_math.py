@@ -20,7 +20,12 @@ class PredicateStatus(enum.IntEnum):
 
 @wp.struct
 class PredicateFilterResult:
-    """Filter status and a sign meaningful only for CERTIFIED inputs."""
+    """Result of a geometric predicate filter.
+
+    Attributes:
+        status: One of the integer values in :class:`warp.geometry.PredicateStatus`.
+        sign: Exact orientation or power sign when the status is certified, including zero for a tie.
+    """
 
     status: wp.int32
     sign: wp.int32
@@ -28,7 +33,12 @@ class PredicateFilterResult:
 
 @wp.struct
 class PredicateEstimate:
-    """Exact sign and approximate signed determinant in the original units."""
+    """Result of a geometric predicate with a determinant estimate.
+
+    Attributes:
+        sign: Exact sign of the stored inputs, including zero for a tie.
+        estimate: Signed binary64 approximation of the determinant in the original units.
+    """
 
     sign: wp.int32
     estimate: wp.float64
@@ -300,8 +310,20 @@ def _make_operations(name, dim, lifted, weighted=False):
             product[k] = wp.where(negative, -v, v)
         return offset, product
 
-    @wp.func(name=f"_{name}_finish")
-    def finish(acc: Expansion):
+    @wp.func(name=f"_{name}_expansion_sign")
+    def expansion_sign(acc: Any):
+        # Works on private vector digits and on the block's shared tile.
+        # All lanes read the same shared digits before the owner branches.
+        carry = wp.int64(0)
+        nonzero = wp.int64(0)
+        for k in range(wp.static(digits)):
+            word = acc[k] + carry
+            carry = word >> _SHIFT
+            nonzero |= word & _MASK
+        return wp.where(carry < wp.int64(0), -1, int(nonzero != wp.int64(0)))
+
+    @wp.func(name=f"_{name}_expansion_estimate")
+    def expansion_estimate(acc: Expansion):
         words = acc
         for k in range(wp.static(digits - 1)):
             words[k + 1] += words[k] >> _SHIFT
@@ -323,27 +345,33 @@ def _make_operations(name, dim, lifted, weighted=False):
         result.estimate = wp.where(negative, -value, value)
         return result
 
-    @wp.func(name=f"_{name}_expansion", inline=False)
-    def expand(points: Points):
-        acc = Expansion()
-        for index in range(wp.static(num_terms)):
-            offset, product = term(points, index)
-            for j in range(wp.static(degree)):
-                acc[offset + j] += product[j]
-        return finish(acc)
+    def make_expansion(finalize, suffix):
+        @wp.func(name=f"_{name}_expand_{suffix}", inline=False)
+        def expand(points: Points):
+            acc = Expansion()
+            for index in range(wp.static(num_terms)):
+                offset, product = term(points, index)
+                for j in range(wp.static(degree)):
+                    acc[offset + j] += product[j]
+            return finalize(acc)
+
+        return expand
+
+    expand_sign = make_expansion(expansion_sign, "sign")
+    expand_estimate = make_expansion(expansion_estimate, "estimate")
 
     @wp.func(name=f"_{name}_sign")
     def sign(points: Points):
         filtered = fast_filter(points)
         if filtered.status == int(PredicateStatus.UNCERTAIN):
-            return expand(points).sign
+            return expand_sign(points)
         return filtered.sign
 
     @wp.func(name=f"_{name}_estimate")
     def estimate(points: Points):
         filtered, value = filter_estimate(points)
         if filtered.status == int(PredicateStatus.UNCERTAIN):
-            return expand(points)
+            return expand_estimate(points)
         return PredicateEstimate(filtered.sign, value)
 
     @wp.func(name=f"_{name}_cooperative")
@@ -371,19 +399,10 @@ def _make_operations(name, dim, lifted, weighted=False):
                 offset, product = term(chosen, wp.min(index, wp.static(num_terms - 1)))
                 for j in range(wp.static(degree)):
                     wp.tile_scatter_add(acc, offset + j, product[j], index < wp.static(num_terms))
-            # Normalize once and broadcast before the owner keeps its result.
-            local = Expansion()
-            for k in range(wp.static(digits)):
-                digit = wp.tile_extract(acc, k)
-                if lane == 0:
-                    local[k] = digit
-            leader_sign = int(0)
-            if lane == 0:
-                leader_sign = finish(local).sign
-            completed = wp.tile_extract(wp.tile(leader_sign), 0)
+            completed = expansion_sign(acc)
             if lane == owner:
                 answer = completed
                 pending = -1
         return answer
 
-    return _Operations(approx, fast_filter, expand, sign, estimate, cooperative)
+    return _Operations(approx, fast_filter, expand_sign, sign, estimate, cooperative)
