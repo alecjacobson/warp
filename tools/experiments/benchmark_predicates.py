@@ -30,10 +30,10 @@ FAMILIES = {
 }
 
 
-def make_kernels(name, module_options=None):
+def make_kernels(name, module_options=None, dtype=wp.float32):
     rows, dim = FAMILIES[name]
-    Sites = wp.types.matrix((rows, dim), wp.float32)
-    Weights = wp.types.vector(rows, wp.float32)
+    Sites = wp.types.matrix((rows, dim), dtype)
+    Weights = wp.types.vector(rows, dtype)
     weighted = name.endswith("_weighted")
     exact = getattr(geo, name)
     cooperative = getattr(geo, name + "_cooperative")
@@ -105,11 +105,11 @@ def make_kernels(name, module_options=None):
     return Sites, Weights, scalar, fused, enqueue, retry
 
 
-def inputs(name, n, hard, clustered=False, shape="rotated"):
+def inputs(name, n, hard, clustered=False, shape="rotated", dtype=np.float32):
     rows, dim = FAMILIES[name]
     rng = np.random.default_rng(706)
-    points = rng.normal(size=(n, rows, dim)).astype(np.float32)
-    weights = np.zeros((n, rows), dtype=np.float32)
+    points = rng.normal(size=(n, rows, dim)).astype(dtype)
+    weights = np.zeros((n, rows), dtype=dtype)
     if name.endswith("_weighted"):
         weights[:] = rng.normal(size=(n, rows))
     chosen = np.arange(round(n * hard))
@@ -126,7 +126,7 @@ def inputs(name, n, hard, clustered=False, shape="rotated"):
             )
             geometry = ring - ring[-1]
         points[chosen] = geometry
-        points[chosen, -1, 0] = np.where(np.arange(len(chosen)) % 2, -1, 1) * np.float64(2.0**-149)
+        points[chosen, -1, 0] = np.where(np.arange(len(chosen)) % 2, -1, 1) * np.finfo(dtype).smallest_subnormal
         weights[chosen] = weights[chosen, :1]
     elif name.startswith("orient"):
         points[chosen, :, -1] = points[chosen, :, 0]
@@ -142,10 +142,10 @@ def inputs(name, n, hard, clustered=False, shape="rotated"):
         points[chosen] = np.ldexp(origin + shell, rng.integers(-20, 21, size=(len(chosen), 1, 1)))
         weights[chosen] = weights[chosen, :1]
     else:
-        corners = np.array(list(itertools.product((0, 1), repeat=dim)), dtype=np.float32)
+        corners = np.array(list(itertools.product((0, 1), repeat=dim)), dtype=dtype)
         ids = [0, 1, 2, 3] if dim == 2 else [0, 1, 2, 4, 7]
         # Axis-aligned rectangles/boxes have exactly cocircular/cospherical
-        # corners. The per-axis endpoint values are original FP32 operands.
+        # corners. The per-axis endpoint values are original operands.
         lo, hi = points[chosen, 0].copy(), points[chosen, 1].copy()
         points[chosen] = np.where(corners[ids], hi[:, None], lo[:, None])
         weights[chosen] = weights[chosen, :1]
@@ -193,15 +193,15 @@ def time_operations(ops, baseline, device, repeats, *, shuffle=False, variant_ov
     )
 
 
-def benchmark_flags(name, n, hard, clustered, device, repeats, shape, block_dim, verify):
-    points, weights = inputs(name, n, hard, clustered, shape)
+def benchmark_flags(name, n, hard, clustered, device, repeats, shape, block_dim, verify, dtype):
+    points, weights = inputs(name, n, hard, clustered, shape, wp.dtype_to_numpy(dtype))
     width = block_dim if device.is_cuda else 1
     expected = None
     ops = {"scalar": {}, "cooperative": {}}
     launches = 16
     for fast_math, fuse_fp in itertools.product((False, True), repeat=2):
         options = {"fast_math": fast_math, "fuse_fp": fuse_fp}
-        Sites, Weights, scalar, fused, _, _ = make_kernels(name, options)
+        Sites, Weights, scalar, fused, _, _ = make_kernels(name, options, dtype)
         if expected is None:
             sites = wp.array(points, dtype=Sites, device=device)
             powers = wp.array(weights, dtype=Weights, device=device)
@@ -245,6 +245,7 @@ def benchmark_flags(name, n, hard, clustered, device, repeats, shape, block_dim,
         ms, ratios = time_operations(variants, "fast_math=False,fuse_fp=True", device, repeats, shuffle=True)
         yield {
             "predicate": name,
+            "dtype": points.dtype.name,
             "schedule": schedule,
             "device": str(device),
             "calls": n,
@@ -269,7 +270,7 @@ def launch_split(enqueue, retry, sites, weights, out, queue, count, device):
 
 def benchmark(name, kernels, n, hard, clustered, device, repeats, graph, shape, block_dim, verify):
     Sites, Weights, scalar, fused, enqueue, retry = kernels
-    points, weights = inputs(name, n, hard, clustered, shape)
+    points, weights = inputs(name, n, hard, clustered, shape, wp.dtype_to_numpy(Sites._wp_scalar_type_))
     sites, w = wp.array(points, dtype=Sites, device=device), wp.array(weights, dtype=Weights, device=device)
     out = wp.empty(n, dtype=int, device=device)
     queue, count = wp.empty_like(out), wp.empty(1, dtype=int, device=device)
@@ -284,6 +285,7 @@ def benchmark(name, kernels, n, hard, clustered, device, repeats, graph, shape, 
     }
     expected = None
     for key, op in ops.items():
+        out.fill_(2)
         op()
         if expected is None:
             expected = out.numpy().copy()
@@ -300,6 +302,7 @@ def benchmark(name, kernels, n, hard, clustered, device, repeats, graph, shape, 
     median_ms, intervals = time_operations(ops, "scalar", device, repeats)
     return {
         "predicate": name,
+        "dtype": points.dtype.name,
         "device": str(device),
         "calls": n,
         "oracle_checked": n if verify else 0,
@@ -324,6 +327,7 @@ def benchmark(name, kernels, n, hard, clustered, device, repeats, graph, shape, 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--predicate", nargs="+", choices=FAMILIES, default=list(FAMILIES))
+    parser.add_argument("--dtype", choices=("float32", "float64"), default="float32")
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--count", type=int, default=65536)
     parser.add_argument("--hard", type=float, nargs="+", default=[0.0, 0.01, 1.0])
@@ -341,6 +345,7 @@ def main():
     args = parser.parse_args()
     if args.count < 1 or args.repeats < 2 or any(not 0 <= h <= 1 for h in args.hard):
         parser.error("Require positive count, at least two repeats and hard fractions in [0, 1].")
+    dtype = getattr(wp, args.dtype)
     device = wp.get_device(args.device)
     if args.graph and device.is_cpu:
         parser.error("Use a CUDA device for graph replay.")
@@ -359,10 +364,11 @@ def main():
                     args.shape,
                     args.block_dim,
                     args.verify,
+                    dtype,
                 ):
                     print(json.dumps(row), flush=True)
             continue
-        kernels = make_kernels(name)
+        kernels = make_kernels(name, dtype=dtype)
         for hard in args.hard:
             print(
                 json.dumps(

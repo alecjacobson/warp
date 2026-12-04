@@ -5,7 +5,7 @@
 
 Supply a mesh-experiments checkout with primitives/common/pc_predicate_kernels.cuh
 and an NVCC compatible with the selected device. Both implementations start with
-the same resident FP32 sites and write int32 signs.
+the same resident sites and write int32 signs.
 """
 
 import argparse
@@ -25,8 +25,9 @@ from tools.experiments.benchmark_predicates import inputs, launch_split, make_ke
 
 
 def benchmark(args, device, native, nvcc_version, nvrtc_version):
-    Sites, Weights, scalar, cooperative, enqueue, retry = make_kernels(args.predicate)
-    points, weights = inputs(args.predicate, args.count, args.hard, shape=args.shape)
+    dtype = getattr(wp, args.dtype)
+    Sites, Weights, scalar, cooperative, enqueue, retry = make_kernels(args.predicate, dtype=dtype)
+    points, weights = inputs(args.predicate, args.count, args.hard, shape=args.shape, dtype=wp.dtype_to_numpy(dtype))
     sites = wp.array(points, dtype=Sites, device=device)
     powers = wp.array(weights, dtype=Weights, device=device)
     out = wp.empty(args.count, dtype=int, device=device)
@@ -109,6 +110,7 @@ def benchmark(args, device, native, nvcc_version, nvrtc_version):
             {
                 "device": device.name,
                 "predicate": args.predicate,
+                "dtype": args.dtype,
                 "nvrtc_version": nvrtc_version,
                 "nvcc_version": nvcc_version,
                 "calls": args.count,
@@ -129,6 +131,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mesh-experiments", type=Path, required=True)
     parser.add_argument("--predicate", choices=("orient2d", "orient3d", "incircle", "insphere"), default="insphere")
+    parser.add_argument("--dtype", choices=("float32", "float64"), default="float32")
     parser.add_argument("--nvcc", default="nvcc")
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--count", type=int, default=8192)
@@ -155,6 +158,7 @@ def main():
                 "-O3",
                 f"-arch=sm_{device.arch}",
                 f"-DWARP_BENCH_PREDICATE={args.predicate}",
+                f"-DWARP_BENCH_INPUT_DOUBLE={int(args.dtype == 'float64')}",
                 "--fmad=false",
                 "-Xcompiler=-ffp-contract=off,-fPIC",
                 "--shared",
