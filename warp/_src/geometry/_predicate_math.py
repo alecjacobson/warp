@@ -5,6 +5,7 @@
 
 import enum
 import itertools
+import math
 from typing import Any, NamedTuple
 
 import warp as wp
@@ -119,6 +120,44 @@ def _orientation_certificate(value: wp.float64, scale: wp.float64):
 @wp.func
 def _magnitude_high_word(value: wp.float64):
     return wp.int32(wp.cast(value, wp.uint64) >> wp.uint64(32)) & 0x7FFFFFFF
+
+
+def _make_exponent_sign(name, dim, dtype, operations, *, lifted=False):
+    """First-stage sign test for unweighted determinants in the input precision."""
+    order = dim + int(lifted)
+    degree = dim + 2 * int(lifted)
+    lift_bits = (dim - 1).bit_length() if lifted else 0
+    Points = wp.types.matrix((order + 1, dim), dtype)
+    narrow = dtype == wp.float32
+    shift, bias = (23, 127) if narrow else (20, 1023)
+    limit = (40 if narrow else 256) // degree
+    # Each of order! terms has at most 32 roundings on a product path.
+    margin = 24 - (32 * math.factorial(order)).bit_length() if narrow else 40
+
+    @wp.func(name=f"_{name}_magnitude_{dtype.__name__}")
+    def magnitude(v: dtype):
+        if wp.static(narrow):
+            return wp.cast(v, wp.int32) & 0x7FFFFFFF
+        else:
+            return _magnitude_high_word(v)
+
+    @wp.func(name=f"_{name}_exponent_sign_{dtype.__name__}")
+    def sign(points: Points):
+        largest = int(0)
+        for i in range(wp.static(order)):
+            for j in range(wp.static(dim)):
+                largest = wp.max(largest, magnitude(points[i, j] - points[wp.static(order), j]))
+        # M < 2^a. Bounding |degree*a| leaves headroom for intermediate
+        # products and for absolute errors from underflow.
+        a = (largest >> wp.static(shift)) - wp.static(bias - 1)
+        if a >= wp.static(-limit) and a <= wp.static(limit):
+            value = operations.approx(points)
+            exponent = (magnitude(value) >> wp.static(shift)) - wp.static(bias)
+            if exponent >= wp.static(degree) * a + wp.static(lift_bits - margin):
+                return wp.where(value > dtype(0.0), 1, -1)
+        return operations.sign(points)
+
+    return sign
 
 
 @wp.func
