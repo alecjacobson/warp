@@ -22,16 +22,18 @@ that launch kernels over a whole mesh or grid. The kernel API includes Warp
 functions, such as :func:`swept_volume_sdf`, that evaluate a single point and may
 be called from your own :func:`warp.kernel` definitions and other Warp functions.
 
-Geometric predicates accept finite binary32 sites (``wp.vec2`` or ``wp.vec3``).
-Power predicates take one additional ``wp.float32`` weight per site, in the
-same order and in squared-distance units. Exact signs are -1, 0 and +1.
+Geometric predicates accept finite binary32 or binary64 sites. Use ``wp.vec2``
+or ``wp.vec3`` for binary32 and ``wp.vec2d`` or ``wp.vec3d`` for binary64.
+Power predicates take one weight of the same precision per site, in the same
+order and in squared-distance units. Exact signs are -1, 0 and +1.
 A zero preserves a tie for the caller's boundary or perturbation rule.
 Multiply a circle or sphere sign by the orientation sign for a winding-independent
 inside test on a nonsingular base.
 
 Scalar calls can occur in divergent control flow. Use ``_with_estimate`` for
-a signed FP64 magnitude in determinant units and ``_approx`` for an ordinary
-FP32 determinant. Only a certified ``_fast_filter`` result carries a usable
+a signed FP64 magnitude in determinant units and ``_approx`` for a determinant
+in the input precision. For FP64 sites the estimate may round to signed zero
+or infinity. Read the separate ``sign`` field for decisions. Only a certified ``_fast_filter`` result carries a usable
 sign. Retry uncertain cases with ``_slow_expansion`` on the original operands.
 For the filtered ``_cooperative`` calls, every lane supplies its own query
 or passes ``active=False`` for padding. With ``*_slow_expansion_cooperative``,
