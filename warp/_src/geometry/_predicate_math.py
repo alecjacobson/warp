@@ -89,6 +89,7 @@ class _Operations(NamedTuple):
     sign: wp.Function
     estimate: wp.Function
     cooperative: wp.Function
+    slow_cooperative: wp.Function
 
 
 def _make_operations(name, dim, lifted, weighted=False):
@@ -372,6 +373,17 @@ def _make_operations(name, dim, lifted, weighted=False):
             return expand_estimate(points)
         return PredicateEstimate(filtered.sign, value)
 
+    @wp.func(name=f"_{name}_expand_cooperative")
+    def expand_cooperative(points: Points, lane: int):
+        # One block expands one common set of operands.
+        acc = wp.tile_zeros(shape=wp.static(digits), dtype=wp.int64, storage="shared")
+        for batch in range((wp.static(num_terms) + wp.block_dim() - 1) // wp.block_dim()):
+            index = batch * wp.block_dim() + lane
+            offset, product = term(points, wp.min(index, wp.static(num_terms - 1)))
+            for j in range(wp.static(degree)):
+                wp.tile_scatter_add(acc, offset + j, product[j], index < wp.static(num_terms))
+        return expansion_sign(acc)
+
     @wp.func(name=f"_{name}_cooperative")
     def cooperative(points: Points, active: bool):
         lane = wp.untile(wp.tile_scan_inclusive(wp.tile(int(1)))) - 1
@@ -391,16 +403,10 @@ def _make_operations(name, dim, lifted, weighted=False):
             if owner < 0:
                 break
             chosen = wp.cast(wp.tile_extract(operands, owner), Points)
-            acc = wp.tile_zeros(shape=wp.static(digits), dtype=wp.int64, storage="shared")
-            for batch in range((wp.static(num_terms) + wp.block_dim() - 1) // wp.block_dim()):
-                index = batch * wp.block_dim() + lane
-                offset, product = term(chosen, wp.min(index, wp.static(num_terms - 1)))
-                for j in range(wp.static(degree)):
-                    wp.tile_scatter_add(acc, offset + j, product[j], index < wp.static(num_terms))
-            completed = expansion_sign(acc)
+            completed = expand_cooperative(chosen, lane)
             if lane == owner:
                 answer = completed
                 pending = -1
         return answer
 
-    return _Operations(approx, fast_filter, expand_sign, sign, estimate, cooperative)
+    return _Operations(approx, fast_filter, expand_sign, sign, estimate, cooperative, expand_cooperative)

@@ -179,6 +179,36 @@ class TestGeometryPredicates(unittest.TestCase):
 
 
 @wp.kernel
+def _expand_spheres(sites: wp.array2d[wp.vec3], signs: wp.array2d[int]):
+    block, lane = wp.tid()
+    for i in range(block, sites.shape[0], 2):
+        signs[i, lane] = geo.insphere_slow_expansion_cooperative(
+            sites[i, 0], sites[i, 1], sites[i, 2], sites[i, 3], sites[i, 4]
+        )
+
+
+def test_insphere_slow_expansion_cooperative(test, device):
+    """Every lane sees the exact sign, including when two blocks repeatedly reuse their shared workspace."""
+    points, weights = _cases(3, lifted=True, weighted=False)
+    determinants = [rational_determinant(p, w, True) for p, w in zip(points, weights, strict=True)]
+    expected = [(d > 0) - (d < 0) for d in determinants]
+    width = 64 if device.is_cuda else 8
+    sites = wp.array(points, dtype=wp.vec3, device=device)
+    signs = wp.full((len(points), width), 2, dtype=int, device=device)
+    wp.launch_tiled(_expand_spheres, dim=2, block_dim=width, inputs=[sites, signs], device=device)
+    np.testing.assert_array_equal(signs.numpy(), np.repeat(np.asarray(expected)[:, None], width, axis=1))
+
+
+add_function_test(
+    TestGeometryPredicates,
+    "test_insphere_slow_expansion_cooperative",
+    test_insphere_slow_expansion_cooperative,
+    devices=get_test_devices(),
+    enable_cpu_blocks=True,
+)
+
+
+@wp.kernel
 def _area_objective(a: wp.array[wp.vec2], loss: wp.array[float]):
     exact = geo.orient2d_with_estimate(a[0], a[1], a[2])
     loss[0] = geo.orient2d_approx(a[0], a[1], a[2]) + wp.float32(exact.estimate)

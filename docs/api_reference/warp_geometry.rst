@@ -57,6 +57,7 @@ Kernel API
    insphere_cooperative
    insphere_fast_filter
    insphere_slow_expansion
+   insphere_slow_expansion_cooperative
    insphere_weighted
    insphere_weighted_approx
    insphere_weighted_cooperative

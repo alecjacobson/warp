@@ -50,9 +50,10 @@ orient3d_with_estimate    insphere_with_estimate    insphere_weighted_with_estim
 orient3d_cooperative      insphere_cooperative      insphere_weighted_cooperative
 orient3d_fast_filter      insphere_fast_filter      insphere_weighted_fast_filter
 orient3d_slow_expansion   insphere_slow_expansion   insphere_weighted_slow_expansion
+                          insphere_slow_expansion_cooperative
 ```
 
-The first prototype would accept finite `wp.vec2` or `wp.vec3` sites and `wp.float32` weights. Matching `wp.vec2d` / `wp.vec3d` and `wp.float64` overloads would need their own range guarantees. The six scalar calls below return a nondifferentiable `wp.int32` sign (−1, 0 or +1) and can run in divergent control flow. Zero means the determinant of the stored inputs is exactly zero. Each variant takes the same sites and weights in the same order. Only `*_cooperative` takes an additional trailing `active` flag.
+The first prototype would accept finite `wp.vec2` or `wp.vec3` sites and `wp.float32` weights. Matching `wp.vec2d` / `wp.vec3d` and `wp.float64` overloads would need their own range guarantees. The six scalar calls below return a nondifferentiable `wp.int32` sign (−1, 0 or +1) and can run in divergent control flow. Zero means the determinant of the stored inputs is exactly zero. Each variant takes the same sites and weights in the same order. The filtered cooperative calls take a trailing `active` flag. With `insphere_slow_expansion_cooperative`, the entire block supplies one common query and every lane gets its sign.
 
 | Scalar call | Meaning of a positive result |
 | --- | --- |
@@ -170,6 +171,30 @@ The second launch uses the capacity `n` so the count stays on device. Only the f
 
 For a large batch, compare the per-item atomic above with reserving a single contiguous queue range per block. A scan of the retry flags gives each pending lane its offset within that range. For traversal callers, the queue entry can instead identify a whole query. If a predicate is uncertain, stop before publishing a hit or changing topology, then replay that query from its original inputs. This preserves decisions that depend on earlier predicate results.
 
+### Cooperative expansion of a queued sphere
+
+A caller that already has a queue of uncertain spheres can hand one sphere at a time to a whole block. `insphere_slow_expansion_cooperative(a, b, c, d, q) -> wp.int32` skips filtering. All lanes call it together with identical finite FP32 sites, and all receive the same exact sign. The caller can also force expansion on any finite sphere query. The helper takes no queue, worker ID, active mask or caller-owned scratch.
+
+```python
+@wp.kernel
+def resolve_spheres(
+    sites: wp.array2d[wp.vec3], signs: wp.array[int], pending: wp.array[int], count: wp.array[int], workers: int
+):
+    block, lane = wp.tid()
+    for slot in range(block, count[0], workers):
+        i = pending[slot]
+        sign = geo.insphere_slow_expansion_cooperative(sites[i, 0], sites[i, 1], sites[i, 2], sites[i, 3], sites[i, 4])
+        if lane == 0:
+            signs[i] = sign
+
+
+# The filter kernel has filled pending and count on the same stream.
+workers = 256
+wp.launch_tiled(resolve_spheres, dim=workers, block_dim=64, inputs=[sites, signs, pending, count, workers])
+```
+
+The loop bounds are uniform across each block, including when its queue is empty. Worker count and block width are launch choices. The embedded `insphere_cooperative` still takes one query per lane, elects a pending owner, and broadcasts its sites. Both paths call the same underlying expansion on one common query. The slow-only public entry point is available for unweighted `insphere`. [Retry benchmark](#cooperative-retries-on-the-split-queue)
+
 ### Cooperative call inside a tiled kernel
 
 Each active lane calls `orient3d_cooperative(a, b, c, d, active)` with **its own** four points and gets the exact sign for **its own** tetrahedron. The block cooperates only on queries whose filter needs more precision. A padded lane has no query, but it can still help finish another lane's query. The caller therefore places the collective outside the `if active` branches.
@@ -231,7 +256,7 @@ Keep the slow helper's contract narrower than the public collective's. The helpe
 
 ## Implemented arithmetic
 
-All six families and all six call forms in the [API list](#proposed-api) are available in `warp.geometry`. The implementation uses separate `_with_estimate` functions. Cooperative calls return each active lane's sign, with zero for padding. FP64 input overloads and a cooperative estimate remain open. The exact path works under either caller setting for `fast_math` and `fuse_fp` using pure Warp operations. Function-local compiler options remain a separate [upstream proposal][func-fp-issue]. [Device arithmetic](../warp/_src/geometry/_predicate_math.py) · [Public wrappers](../warp/_src/geometry/predicates.py)
+All six families provide the six common call forms in the [API list](#proposed-api). Unweighted `insphere` also provides direct block-cooperative expansion. The implementation uses separate `_with_estimate` functions. Filtered cooperative calls return each active lane's sign, with zero for padding. FP64 input overloads and a cooperative estimate remain open. The exact path works under either caller setting for `fast_math` and `fuse_fp` using pure Warp operations. Function-local compiler options remain a separate [upstream proposal][func-fp-issue]. [Device arithmetic](../warp/_src/geometry/_predicate_math.py) · [Public wrappers](../warp/_src/geometry/predicates.py)
 
 **Filter.** Test the original binary32 exponent bits for nonfinite coordinates and weights. Widen each finite operand before subtraction, reconstructing subnormals from their bits to survive caller flush-to-zero. Evaluate the translated determinant in binary64. Let `M` be the largest absolute coordinate difference. For orientation in dimension `d` use `S = M^d`. For power tests multiply this by `d M² + max |w_i-w_q|`. When the first filter is uncertain on a lifted determinant, choose an original coordinate `h_k` on each axis and replace the squared lift by `sum((p_k-q_k)(p_k-h_k)) - (w_p-w_q)`. This adds a linear combination of coordinate columns to the lift, preserving both determinant sign and magnitude. For this evaluation the lift factor in `S` is the maximum sum of absolute products and absolute weight difference in any row. This can certify every corner of an axis-aligned box with common weights.
 
@@ -442,7 +467,7 @@ For weighted sphere the driver reports 122 registers per thread for both the 256
 
 #### Native CUDA benchmark with Nick Leaf
 
-With **NVRTC 13.2 for Warp and NVCC 13.2.78 for Nick**, Nick’s split driver was **4.56× faster than Warp’s unfused two-pass driver** and **1.38× faster than 64-lane cooperative Warp** on 8,192 unweighted `insphere` calls with 82 scattered nonzero residuals. All five implementations matched an independent rational determinant on every input.
+With **NVRTC 13.2 for Warp and NVCC 13.2.78 for Nick**, Nick’s split driver was **4.56× faster than Warp’s two-pass driver with scalar retries** and **1.38× faster than 64-lane cooperative Warp** on 8,192 unweighted `insphere` calls with 82 scattered nonzero residuals. All five implementations matched an independent rational determinant on every input. The [cooperative retry measurements](#cooperative-retries-on-the-split-queue) use the same queue with a block working on each sphere.
 
 Each of 31 paired rounds timed the five warmed implementations in randomized order, including stream completion. Both split paths start with the same resident FP32 sites, reuse their buffers, clear their device counters and scatter exact int32 signs. Warp filters all 8,192 queries and enqueues the uncertain indices. Its second kernel launches over the queue capacity and runs one scalar `insphere_slow_expansion` per queued index. Nick’s timing includes packing FP64 columns, filtering, a fixed grid of 32 blocks with four lanes cooperating per queued sphere, and converting the output to signs. Both queued exactly 82 indices. Neither reads the queue length back to the host between kernels.
 
@@ -456,7 +481,7 @@ Each of 31 paired rounds timed the five warmed implementations in randomized ord
 
 ##### Split against split
 
-The ratio below is paired Warp split time divided by Nick’s split time. Values above one favor Nick. On rotated sphere ties, Warp’s filter certified every zero while Nick’s filter queued 82 expansions. All signs matched the oracle on every batch.
+The ratio below is paired Warp split time with scalar retries divided by Nick’s split time. Values above one favor Nick. On rotated sphere ties, Warp’s filter certified every zero while Nick’s filter queued 82 expansions. All signs matched the oracle on every batch.
 
 | Predicate and 1% mixture | Warp queued | Nick queued | Warp split (µs) | Nick split (µs) | Warp split / Nick split (95% interval) |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -469,6 +494,22 @@ The ratio below is paired Warp split time divided by Nick’s split time. Values
 Both compilers targeted `sm_120`. Warp used its default caller options and a CUDA 13.2 kernel cache. Native implicit contraction was disabled as required by Nick’s headers. Each run held an exclusive GPU reservation. The four-core CPU cgroup recorded 2.085 ms of throttling over the full `insphere` residual run and 8.003 ms over the `orient2d` run, including compilation and verification. It recorded zero over the other split comparisons.
 
 **Effect of the native compiler.** With Warp fixed at NVRTC 13.2, rebuilding Nick’s driver with NVCC 13.4.92 gave 64.0 µs for Nick, 375.1 µs for unfused Warp and 113.1 µs for 64-lane cooperative Warp on the nonzero sphere residuals. Nick’s paired speedups were 5.86× (95% interval 5.81–5.90) and 1.76× (1.76–1.77) respectively. Both filters queued 82 cases and all 8,192 signs matched the oracle.
+
+##### Cooperative retries on the split queue
+
+The first split comparison above used a scalar expansion for every queued Warp query. The next run uses the same Warp filter kernel and queue with either a scalar retry or `insphere_slow_expansion_cooperative`. The latter launches 256 worker blocks, each taking one queue entry at a time in a grid-stride loop. Nick’s split `insphere` uses 256 four-lane subgroups across 32 blocks. A four-lane Warp worker here occupies its own block. Both designs keep the queue length on device. The Warp timers include queue reset, filter, retry launch and scatter. Nick’s timing also includes layout conversion.
+
+Median µs per 8,192 queries on the Blackwell MIG slice, using NVRTC 13.2 and NVCC 13.2.78. All eight schedules, including scalar and embedded cooperative calls, ran in 31 randomized paired rounds per workload. Every sign matched the rational oracle. The cgroup recorded zero CPU throttling in these runs with a four-core quota.
+
+| Inputs | Warp / Nick queued | Warp split, scalar retry | Warp split, 4 lanes | Warp split, 32 lanes | Warp split, 64 lanes | Nick split | Warp 64-lane time / Nick time (95% paired interval) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1% nonzero residuals | 82 / 82 | 373.5 | 149.9 | 77.5 | 67.5 | 81.5 | 0.832 (0.829–0.837) |
+| 1% exact sphere ties | 0 / 82 | 30.8 | 31.1 | 31.3 | 31.2 | 42.5 | 0.732 (0.724–0.734) |
+| 100% nonzero residuals | 8,192 / 8,192 | 2,198.1 | 4,832.8 | 2,353.7 | 2,227.2 | 2,108.7 | 1.058 (1.053–1.062) |
+
+On 82 nonzero retries, the 64-lane Warp split was 5.5× as fast as the scalar split by their median batch times. Nick’s time divided by the 64-lane time gave a paired speedup for Warp of 1.20× (95% interval 1.19–1.21). On the all-difficult batch, Nick was 1.06× faster (1.05–1.06). For the exact ties, the Warp filter resolved every case on the first pass.
+
+With NVRTC held at 13.2 and Nick rebuilt with NVCC 13.4.92, the 1% nonzero case took 68.1 µs for the 64-lane Warp split and 63.9 µs for Nick. Nick was 1.06× faster (95% interval 1.06–1.07). The scheduling interface closes much of the sparse-retry gap with either compiler. Group width and the arithmetic inside each worker still affect throughput.
 
 Run the head-to-head from the Warp checkout with Nick’s `sewchuck-bench-cleanup` sources. Select `--predicate orient2d`, `orient3d`, `incircle` or `insphere`. Use `--shape rotated` for the lattice ties. The runner reports both compiler versions, both queue counts, timings and paired intervals. [Benchmark runner](../tools/experiments/compare_mesh_insphere.py) · [CUDA adapter](../tools/experiments/mesh_insphere_split.cu)
 

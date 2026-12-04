@@ -33,8 +33,9 @@ Scalar calls can occur in divergent control flow. Use ``_with_estimate`` for
 a signed FP64 magnitude in determinant units and ``_approx`` for an ordinary
 FP32 determinant. Only a certified ``_fast_filter`` result carries a usable
 sign. Retry uncertain cases with ``_slow_expansion`` on the original operands.
-For ``_cooperative``, every lane of a tiled block must reach the call, including
-padding. Pass ``active=False`` for lanes without inputs. Exact calls accept
+For the filtered ``_cooperative`` calls, every lane supplies its own query
+or passes ``active=False`` for padding. With ``insphere_slow_expansion_cooperative``,
+all lanes supply the same query and receive the same exact sign. Exact calls accept
 either caller setting for ``fast_math`` and ``fuse_fp``.
 
 Usage:
@@ -104,6 +105,7 @@ from warp._src.geometry.predicates import (
     insphere_cooperative as insphere_cooperative,
     insphere_fast_filter as insphere_fast_filter,
     insphere_slow_expansion as insphere_slow_expansion,
+    insphere_slow_expansion_cooperative as insphere_slow_expansion_cooperative,
     insphere_weighted as insphere_weighted,
     insphere_weighted_approx as insphere_weighted_approx,
     insphere_weighted_cooperative as insphere_weighted_cooperative,
