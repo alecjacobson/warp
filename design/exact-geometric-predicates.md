@@ -3,7 +3,7 @@
 
 # Exact geometric predicates in Warp
 
-**Status.** The finite-FP32 API is implemented on this branch. See the [public API](#proposed-api), [implemented arithmetic](#implemented-arithmetic) and [measurements](#measurements), including the [caller compiler-flag timings](#caller-compiler-flag-timings) and [head-to-head with Nick Leaf](#native-cuda-benchmark-with-nick-leaf).
+**Status.** The finite-FP32 and finite-FP64 APIs are implemented on this branch. See the [public API](#proposed-api), [implemented arithmetic](#implemented-arithmetic) and [measurements](#measurements), including the [direct FP64 ffHull replacement](#direct-fp64-replacement-in-ffhull), [FP64 batch and native comparisons](#fp64-batch-and-native-comparisons), and the [caller compiler-flag timings](#caller-compiler-flag-timings) and [head-to-head with Nick Leaf](#native-cuda-benchmark-with-nick-leaf).
 
 **Related issues**: [GH-2150, intersection predicates and constructions](https://github.com/NVIDIA/warp/issues/2150) and [GH-2497, function-local floating-point options][func-fp-issue]
 
@@ -54,7 +54,7 @@ orient3d_slow_expansion               insphere_slow_expansion               insp
 orient3d_slow_expansion_cooperative   insphere_slow_expansion_cooperative   insphere_weighted_slow_expansion_cooperative
 ```
 
-The first prototype would accept finite `wp.vec2` or `wp.vec3` sites and `wp.float32` weights. Matching `wp.vec2d` / `wp.vec3d` and `wp.float64` overloads would need their own range guarantees. The six scalar calls below return a nondifferentiable `wp.int32` sign (−1, 0 or +1) and can run in divergent control flow. Zero means the determinant of the stored inputs is exactly zero. Each variant takes the same sites and weights in the same order. The filtered cooperative calls take a trailing `active` flag. With each `*_slow_expansion_cooperative` call, the entire block supplies one common query and every lane gets its sign.
+Every listed function has two same-name overloads. Pass finite `wp.vec2` or `wp.vec3` sites with `wp.float32` weights, or finite `wp.vec2d` or `wp.vec3d` sites with `wp.float64` weights. Keep every site and weight in a call in the same precision. The six scalar calls below return a nondifferentiable `wp.int32` sign (−1, 0 or +1) and can run in divergent control flow. Zero means the determinant of the stored inputs is exactly zero. Each variant takes the same sites and weights in the same order. The filtered cooperative calls take a trailing `active` flag. With each `*_slow_expansion_cooperative` call, the entire block supplies one common query and every lane gets its sign.
 
 | Scalar call | Meaning of a positive result |
 | --- | --- |
@@ -104,7 +104,7 @@ inside = orientation * weighted > 0  # True
 
 For all six predicates, `*_approx` returns the rounded determinant in the input precision. `*_with_estimate` returns both the exact sign and a signed FP64 estimate in determinant units. Take the oriented face `(0, ex, ey)` and two query points at `(0, 0, -1)` and `(0, 0, -4)`. Both have orientation sign +1. Their determinants are +1 and +4. ffHull needs that difference to choose the furthest point. Warpower needs the determinant in physical units to compute tetrahedron volumes. [ffHull pivot selection][grow] · [Warpower stable volume][volume]
 
-| Proposed call | Result for finite FP32 sites | Caller |
+| Proposed call | Result for finite FP32 or FP64 sites | Caller |
 | --- | --- | --- |
 | `orient3d(a, b, c, d)` | Exact `wp.int32` sign | Classify visibility or winding. |
 | `orient3d_approx(a, b, c, d)` | Rounded signed determinant in the input precision | Rank candidates when the existing floating-point score is sufficient. ffHull's FP64 maximum and matching passes must evaluate the same expression in the same precision. |
@@ -112,7 +112,7 @@ For all six predicates, `*_approx` returns the rounded determinant in the input 
 
 First benchmark the sign-only `*_cooperative` calls against scalar and unfused execution in a real caller. If those measurements justify a public cooperative API, explore how an active lane could request both the exact sign and the signed estimate for its own inputs. A separate `orient3d_cooperative_with_estimate(a, b, c, d, active)` is one option. A compile-time `with_estimate=True` parameter on both `orient3d` and `orient3d_cooperative` is another. For the parameter design, verify that Warp can specialize the return type and that sign-only callers incur no extra estimate work. [Benchmarking](#benchmarking)
 
-For `*_with_estimate`, the filter can return its FP64 determinant once it certifies the sign. On an uncertain result, derive the estimate from the expansion or scaled integer that resolved the sign. This matters for the near-coplanar example above, where the raw determinant rounded to zero. For all six predicates on finite FP32 sites and weights, a nonzero determinant lies within the normal FP64 magnitude range. The proposed estimate must have the exact sign and be zero exactly on a tie. Its magnitude is approximate. Correct rounding, an exact ordering of nearly equal scores and an exact comparison with a nonzero threshold would each require stronger guarantees. For future FP64 inputs, the determinant can exceed the FP64 range or fall below its smallest subnormal even when its sign is well defined.
+For `*_with_estimate`, the filter can return its FP64 determinant once it certifies the sign. On an uncertain result, derive the estimate from the expansion or scaled integer that resolved the sign. This matters for the near-coplanar example above, where the raw determinant rounded to zero. For all six predicates on finite FP32 sites and weights, a nonzero determinant lies within the normal FP64 magnitude range. For these FP32 inputs the estimate has the exact sign and is zero exactly on a tie. Its magnitude is approximate. Correct rounding, an exact ordering of nearly equal scores and an exact comparison with a nonzero threshold would each require stronger guarantees. For FP64 inputs, consult the separate `sign` field. The estimate can overflow to signed infinity or round to signed zero on a nonzero determinant. The exact fallback rounds to nearest with ties to even, including at the normal/subnormal boundary.
 
 Restore determinant units if the fallback rescales coordinates. For example, scaling all coordinates by `2^k` multiplies an `orient3d` determinant by `2^(3k)`. Track the exponent through the fallback and undo it when forming the estimate. For the weighted predicates, scale weights by `2^(2k)`. The determinant then scales by `2^(4k)` for a power circle and `2^(5k)` for a power sphere. A sign-only path can discard the scale.
 
@@ -174,7 +174,7 @@ For a large batch, compare the per-item atomic above with reserving a single con
 
 ### Cooperative expansion of a queued predicate
 
-All six families can resolve a compacted queue with one query per block at a time. For example, `insphere_slow_expansion_cooperative(a, b, c, d, q) -> wp.int32` skips filtering. All lanes call it together with identical finite FP32 sites, and all receive the same exact sign. The caller can also force expansion on any finite sphere query. The helper takes no queue, worker ID, active mask or caller-owned scratch.
+All six families can resolve a compacted queue with one query per block at a time. For example, `insphere_slow_expansion_cooperative(a, b, c, d, q) -> wp.int32` skips filtering. All lanes call it together with identical finite FP32 or FP64 sites, and all receive the same exact sign. The caller can also force expansion on any finite sphere query. The helper takes no queue, worker ID, active mask or caller-owned scratch.
 
 ```python
 @wp.kernel
@@ -257,22 +257,28 @@ Keep the slow helper's contract narrower than the public collective's. The helpe
 
 ## Implemented arithmetic
 
-All six families provide the seven call forms in the [API list](#proposed-api), including direct block-cooperative expansion. The implementation uses separate `_with_estimate` functions. Filtered cooperative calls return each active lane's sign, with zero for padding. FP64 input overloads and a cooperative estimate remain open. The exact path works under either caller setting for `fast_math` and `fuse_fp` using pure Warp operations. Function-local compiler options remain a separate [upstream proposal][func-fp-issue]. [Device arithmetic](../warp/_src/geometry/_predicate_math.py) · [Public wrappers](../warp/_src/geometry/predicates.py)
+All six families provide the seven call forms in the [API list](#proposed-api), including direct block-cooperative expansion. The implementation uses separate `_with_estimate` functions. Filtered cooperative calls return each active lane's sign, with zero for padding. All seven forms accept either precision. A cooperative estimate remains open. The exact path works under either caller setting for `fast_math` and `fuse_fp` using pure Warp operations. Function-local compiler options remain a separate [upstream proposal][func-fp-issue]. [Device arithmetic](../warp/_src/geometry/_predicate_math.py) · [Public wrappers](../warp/_src/geometry/predicates.py)
 
-**Filter.** Test the original binary32 exponent bits for nonfinite coordinates and weights. Widen each finite operand before subtraction, reconstructing subnormals from their bits to survive caller flush-to-zero. Evaluate the translated determinant in binary64. Let `M` be the largest absolute coordinate difference. For orientation in dimension `d` use `S = M^d`. For power tests multiply this by `d M² + max |w_i-w_q|`. When the first filter is uncertain on a lifted determinant, choose an original coordinate `h_k` on each axis and replace the squared lift by `sum((p_k-q_k)(p_k-h_k)) - (w_p-w_q)`. This adds a linear combination of coordinate columns to the lift, preserving both determinant sign and magnitude. For this evaluation the lift factor in `S` is the maximum sum of absolute products and absolute weight difference in any row. This can certify every corner of an axis-aligned box with common weights.
+**Filter.** Test input exponent bits for nonfinite coordinates and weights. Widen binary32 operands before subtraction, reconstructing their subnormals from their bits. For binary64, use the input values directly within the range described below. Evaluate the translated determinant in binary64. Let `M` be the largest absolute coordinate difference. For orientation in dimension `d` use `S = M^d`. For power tests multiply this by `d M² + max |w_i-w_q|`. When the first filter is uncertain on a lifted determinant, choose an original coordinate `h_k` on each axis and replace the squared lift by `sum((p_k-q_k)(p_k-h_k)) - (w_p-w_q)`. This adds a linear combination of coordinate columns to the lift, preserving both determinant sign and magnitude. For this evaluation the lift factor in `S` is the maximum sum of absolute products and absolute weight difference in any row. This can certify every corner of an axis-aligned box with common weights.
 
-**Error and range.** Write `u = 2^-53`. Distributing the determinant over coordinate-column permutations gives at most 24 products, with absolute sum bounded by `24 S` in exact arithmetic. The lift factor already bounds the sum over squared coordinates and the weight. Following an individual term through operand differences, lift, minors and signed sums introduces at most 32 factors `1+δ`, with `|δ| ≤ u`. FMA can remove one rounding. Thus the absolute error is at most `24 S · 32u/(1-32u)`. Computing the nonnegative scale can round it down by less than another 32 such factors. The implemented threshold `2^-40 S_computed` exceeds the resulting bound. The coordinate grid is `2^-149` and coordinate differences are smaller than `2^129`. Even at degree five, the smallest nonzero grid product is at least `2^-745` and the scale is below `2^650`. Both the products and their error thresholds fit in normal binary64. A zero scale proves a zero determinant.
+**Error and range.** Write `u = 2^-53`. Distributing the determinant over coordinate-column permutations gives at most 24 products, with absolute sum bounded by `24 S` in exact arithmetic. The lift factor already bounds the sum over squared coordinates and the weight. Following an individual term through operand differences, lift, minors and signed sums introduces at most 32 factors `1+δ`, with `|δ| ≤ u`. FMA can remove one rounding. Thus the absolute error is at most `24 S · 32u/(1-32u)`. Computing the nonnegative scale can round it down by less than another 32 such factors. The implemented threshold `2^-40 S_computed` exceeds the resulting bound. For binary32 the coordinate grid is `2^-149` and coordinate differences are smaller than `2^129`. Even at degree five, the smallest nonzero grid product is at least `2^-745` and the scale is below `2^650`. Both the products and their error thresholds fit in normal binary64. A zero scale proves a zero determinant.
+
+**Binary64 filter range.** For degree `k`, the filter accepts zeros and finite operands with unbiased exponents from `52 − floor(974/k)` through `floor(1006/k) − 1`. This includes every coordinate and weight. Inside the window the input grid spacing is at least `2^-floor(974/k)`. Nonzero intermediates through degree `k` remain normal, even after multiplying the scale by `2^-40`. At the upper end, the headroom covers differences, squared lifts and sums of determinant terms. Lifted predicates route finite operands outside the window to exact expansion on their original bits.
+
+For unlifted FP64 orientations, a second certificate uses the translated differences directly. Let `M` be their largest magnitude. When the computed `M^k` lies in `[2^-256, 2^256]`, every underflow error in an operation of degree `j ≤ k`, divided by `M^j`, is below `2^-760` (even allowing a flushed subnormal). Products cannot overflow in this window. The `2^-40 M^k` threshold covers these absolute errors and the usual relative rounding errors. A scalar call on finite inputs can try this certificate first. The public filter checks nonfinite input bits before certifying anything. Finite orientations that neither certificate resolves reach the integer expansion.
 
 **Certifying a tie.** Strip the significand's trailing zero bits to find a common power-of-two coordinate unit `g`. Each coordinate column is divisible by `g`. A lifted column is divisible by the smaller of `g²` and the grid unit of the contributing weights. Equal weights cancel. The determinant therefore lies on a known grid of spacing `G`. If `|value| + error < G/2`, the only possible exact value is zero. The factor of two leaves room for rounding the positive interval endpoint. This step applies the lattice idea to arbitrary power-of-two scales, including translated integer shells.
 
-**Fallback.** Decode each original coordinate into a signed 24-bit significand and an exponent, and expand the homogeneous determinant in radix `2^24`. In the common integer units a power weight occupies one degree-two slot. A product needs at most five limbs. One signed bin receives at most 480 contributions of magnitude below `2^47`, so their sum and the carry fit in `int64` in any reduction order. Each coordinate in units of `2^-149` occupies at most 277 bits. For degree `k`, `277k + 10` magnitude bits plus a sign-extension digit cover the determinant. Carry propagation gives the exact sign. The estimate converts the normalized magnitude back to determinant units in FP64. A certified filter estimate can have larger relative error near cancellation. The public `_slow_expansion` uses this fixed-radix integer expansion. It requires no error-free floating-point transform.
+**Fallback.** For binary32, decode each original coordinate into a signed 24-bit significand and an exponent, and expand the homogeneous determinant in radix `2^24`. In the common integer units a power weight occupies one degree-two slot. A product needs at most five limbs. One signed bin receives at most 480 contributions of magnitude below `2^47`, so their sum and the carry fit in `int64` in any reduction order. Each coordinate in units of `2^-149` occupies at most 277 bits. For degree `k`, `277k + 10` magnitude bits plus a sign-extension digit cover the determinant. Carry propagation gives the exact sign. The estimate converts the normalized magnitude back to determinant units in FP64. A certified filter estimate can have larger relative error near cancellation. The public `_slow_expansion` uses this fixed-radix integer expansion. It requires no error-free floating-point transform.
 
-| Predicate | Homogeneous monomials | Expansion digits | Bin storage per live case |
+For binary64, decode 53-bit significands and multiply their three radix-`2^24` limbs with integer carries. Finite coordinates in units of `2^-1074` occupy at most 2,098 bits. A degree-five product takes at most 12 limbs. Align the negative power weight with a shift of 1,074 bits because it replaces two coordinate factors. The monomial count and per-bin contribution bounds are the same in both precisions. The FP64 fallback normalizes the final integer once, extracts the leading 53 bits for the magnitude and rounds using the discarded bits. Carry propagation establishes the sign independently of that conversion.
+
+| Predicate | Homogeneous monomials | FP32 digits / bytes | FP64 digits / bytes |
 | --- | ---: | ---: | ---: |
-| `orient2d` | 6 | 25 | 200 B |
-| `orient3d` | 24 | 37 | 296 B |
-| `incircle` / `incircle_weighted` | 48 / 72 | 48 | 384 B |
-| `insphere` / `insphere_weighted` | 360 / 480 | 60 | 480 B |
+| `orient2d` | 6 | 25 / 200 B | 177 / 1,416 B |
+| `orient3d` | 24 | 37 / 296 B | 264 / 2,112 B |
+| `incircle` / `incircle_weighted` | 48 / 72 | 48 / 384 B | 352 / 2,816 B |
+| `insphere` / `insphere_weighted` | 360 / 480 | 60 / 480 B | 439 / 3,512 B |
 
 The scalar path owns its bins privately. The collective elects one pending lane, broadcasts its input registers and distributes monomials among the block lanes. Integer scatter-adds accumulate into one shared set of bins. Every lane reads the same shared digits and propagates integer carries, so the completed sign is available to all lanes before the owner stores it. Sign-only callers skip conversion to an FP64 magnitude. Each block reuses the same workspace for subsequent owners. The table counts the bins alone. Compiler temporaries and lane exchange add storage.
 
@@ -289,7 +295,7 @@ The scalar path owns its bins privately. The collective elects one pending lane,
 
 For unweighted `insphere`, compare three routes on the same inputs. Start with a guarded FP32 determinant and a bound based on the sum of absolute terms. On uncertainty, try either propagating an error radius through each operation or proceeding directly to the FP64 continuation. Use the FP64-only path as the baseline. Every accepted interval must enclose the exact determinant of the original inputs. An FP32 filter can start with zero input radius for original FP32 coordinates. Narrowed FP64 coordinates need a conversion allowance. Both need to account for subtraction and subsequent arithmetic. Record how often the second filter avoids expansion and what it costs on the common path. The weighted polynomial needs its own bounds. In particular, a query coinciding with a defining site can still have a nonzero power determinant when their weights differ.
 
-For a finite-FP32 prototype, every coordinate widens exactly to binary64, lies on the `2^-149` grid, and has magnitude below `2^128`. Use these facts to bound every expansion operation and its workspace for each predicate. A future binary64 overload has to handle widely separated exponents in a single case. If no common scale fits the expansion's verified domain, a total sign API needs another exact backend, such as the dyadic integer path. A finite out-of-range case must reach that backend even when its FP32 projection has coincident points. [Binary64 routing][cpp-ledger]
+For a finite-FP32 prototype, every coordinate widens exactly to binary64, lies on the `2^-149` grid, and has magnitude below `2^128`. Use these facts to bound every expansion operation and its workspace for each predicate. The binary64 overload handles widely separated exponents in a single case. If no common scale fits the expansion's verified domain, a total sign API needs another exact backend, such as the dyadic integer path. A finite out-of-range case must reach that backend even when its FP32 projection has coincident points. [Binary64 routing][cpp-ledger]
 
 ### Floating-point compilation
 
@@ -374,7 +380,7 @@ The projected segment–triangle orientation has its own counterexample. For `a=
 
 On Warpower's refined-hand fixture the signed adapter negated both the orientation and sphere conventions. The original and adapted constructors recovered 2,164 tetrahedra on the first run and on workspace reuse, with four facet rounds, zero symbolic attempts and the fixture's canonical connectivity SHA-256 `5afe7b39616291d92900c44b67f965d1b955f11cf2f7d34a0dc8ca9e10ca635a`. Both rejected an injected NaN with zero output cells and recovered the reference connectivity after the sites were restored. Across 11 alternating warm workspace runs, median construction time fell from 242.0 ms to 132.8 ms with the scalar signed-estimate adapter. The paired speedup was 1.81× (95% interval 1.79–1.85). [Warpower fixture and expected connectivity](https://github.com/alecjacobson/warpower/blob/4bfc0129b6bc6f5563b734e6628ff2d31f1c7796/tests/data/hand-refined384.json)
 
-A local ffHull adapter used exact orientation for visibility, reflex and same-side decisions only when all four sites round-tripped through binary32. It retained FP64 for other inputs, magnitude ranking, thresholds and constructed points outside that domain. On the refined hand, a Gaussian cloud, a thin cloud, repeated sites and a lifted integer circle, both paths matched Qhull's support vertices and required zero joggle retries. The resulting vertex counts were 22, 37, 37, 37 and 9 respectively. This validates the migration on that input subset. General FP64 hull inputs still require an FP64 predicate. [ffHull source][grow]
+A local ffHull adapter used exact orientation for visibility, reflex and same-side decisions only when all four sites round-tripped through binary32. It retained FP64 for other inputs, magnitude ranking, thresholds and constructed points outside that domain. On the refined hand, a Gaussian cloud, a thin cloud, repeated sites and a lifted integer circle, both paths matched Qhull's support vertices and required zero joggle retries. The resulting vertex counts were 22, 37, 37, 37 and 9 respectively. This validates the migration on that input subset. The [direct FP64 experiment](#direct-fp64-replacement-in-ffhull) covers general finite binary64 sites. [ffHull source][grow]
 
 ## Benchmarking
 
@@ -531,6 +537,33 @@ Median microseconds per 8,192 calls with 1% scattered residuals, 15 randomized p
 
 The winner changes with the input. Replacing the 82 nonzero `insphere` residuals with rotated lattice ties gave 27.3 µs for scalar Warp and 43.1 µs for Nick’s split path (37.6 µs prepacked). Scalar Warp was 1.58× faster on these ties (95% paired interval 1.50–1.61). Warp’s filter can certify them as exact zeros. The four-predicate and rotated-tie runs recorded zero CPU throttling.
 
+#### FP64 batch and native comparisons
+
+The Warp harness accepts `--dtype float64` for all six families and all four caller flag combinations. The table gives median microseconds per 1,024 calls on the Blackwell MIG slice with NVRTC 13.2, 11 synchronized CUDA graph replays, default compiler flags and 32-lane blocks. Easy calls used seeded FP64 Gaussian sites. In the residual batch ten queries used a positive or negative minimum-subnormal perturbation and every one went to expansion. All signs were checked against a rational determinant. The cooperative column uses the embedded, one-query-per-lane API. Split uses a scalar expansion per queued item.
+
+| FP64 predicate | Scalar, easy | Scalar, 10 retries | Cooperative, 10 retries | Split, 10 retries |
+| --- | ---: | ---: | ---: | ---: |
+| `orient2d` | 9.2 | 17.8 | 15.0 | 13.8 |
+| `incircle` | 11.4 | 41.5 | 30.4 | 48.7 |
+| `incircle_weighted` | 12.4 | 48.5 | 34.2 | 52.7 |
+| `orient3d` | 10.8 | 23.9 | 23.5 | 25.9 |
+| `insphere` | 12.8 | 358.9 | 92.6 | 254.0 |
+| `insphere_weighted` | 15.4 | 1,000.5 | 101.5 | 703.2 |
+
+Nick Leaf's native split kernels and Warp also ran on the same 2,048 resident FP64 queries with 20 rotated ties and 21 shuffled timing rounds. Both started with the same point layout. The native driver includes its layout conversion. NVCC was 13.2.78 and NVRTC was 13.2. Every sign matched the oracle on this dataset. Timings are median microseconds. Both batch sweeps used the exclusive GPU lock, with a four-core CPU quota and zero throttled periods. [Native comparison harness](../tools/experiments/compare_mesh_insphere.py)
+
+| Predicate | Native / Warp queued | Nick split | Warp scalar | Warp split, scalar retry | Warp split, 32-lane retry |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `orient2d` | 20 / 20 | 28.6 | 25.8 | 31.0 | 32.9 |
+| `orient3d` | 20 / 20 | 53.0 | 35.0 | 40.0 | 40.0 |
+| `incircle` | 20 / 0 | 27.9 | 21.0 | 28.2 | 28.8 |
+| `insphere` | 20 / 0 | 42.1 | 25.6 | 30.7 | 30.7 |
+
+```bash
+gpu_run exclusive uv run -m tools.experiments.benchmark_predicates --dtype float64 --count 1024 --hard 0 .01 --shape residual --graph --verify
+gpu_run exclusive uv run -m tools.experiments.compare_mesh_insphere --mesh-experiments /path/to/mesh-experiments --nvcc /path/to/cuda-13.2/bin/nvcc --dtype float64 --predicate orient3d --count 2048 --hard .01 --shape rotated --repeats 21 --verify
+```
+
 #### Warpower CUDA comparisons
 
 Median microseconds, 1% residuals, 15 paired runs. The projected 2D comparison uses Warpower's planar embedding. “Bounded” includes its FP32 first stage, FP64 analytic filter and original-sign continuation. The historical expansion is forced on all calls as exposed at revision `4150d12b`. The comparison uses the geometric zero before any caller-specific symbolic perturbation.
@@ -593,6 +626,29 @@ ffhull_args=(--ffhull /path/to/warp-ffhull --hand /path/to/warpower/tests/data/h
 gpu_run shared uv run --with scipy --with usd-core -m tools.experiments.profile_ffhull_predicates "${ffhull_args[@]}" --mode count
 gpu_run exclusive uv run --with scipy --with usd-core -m tools.experiments.profile_ffhull_predicates "${ffhull_args[@]}" --mode time
 gpu_run exclusive uv run --with scipy --with usd-core -m tools.experiments.profile_ffhull_predicates "${ffhull_args[@]}" --mode profile
+```
+
+##### Direct FP64 replacement in ffHull
+
+The `direct_fp64` variant passes ffHull’s four `wp.vec3d` sites straight to `geo.orient3d(a, b, c, d)` at its visibility, same-side, cone and winding decisions. It widens the returned sign for ffHull helpers that accept FP64 scalars. There is no coordinate conversion or eligibility check. Ranking, tolerance comparisons and index-based perturbation still use ffHull’s own functions. This tests a direct replacement at sign-only call sites. [Migration and profiling harness](../tools/experiments/profile_ffhull_predicates.py)
+
+Each of 31 shuffled rounds timed the complete graph-enabled hull build under an exclusive GPU lock. The machine had NVRTC 13.2, an RTX PRO 6000 Blackwell MIG 1g.24gb and a four-core CPU quota. Two CPU-throttled periods totaled 0.065 seconds. Times are medians in milliseconds. Ratios are medians of paired samples with 95% bootstrap intervals. All variants matched the Qhull support vertices. The unrounded Gaussian uses the same seed and coordinates as the FP32 cloud, before its conversion to FP32.
+
+| Input | Support vertices | Original raw FP64 | Guarded FP32 | Direct exact FP64 | Direct / original |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Refined hand, 384 sites | 22 | 2.71 | 3.67 | 4.51 | 1.66 [1.66, 1.67] |
+| Bunny, 6,102 sites | 479 | 15.89 | 25.90 | 25.74 | 1.59 [1.56, 1.65] |
+| Gaussian, 8,192 FP32 sites | 53 | 5.75 | 8.78 | 9.05 | 1.57 [1.57, 1.58] |
+| Gaussian, 8,192 FP64 sites | 53 | 5.74 | 6.76 | 9.96 | 1.58 [1.58, 1.74] |
+
+A separate run counted the orientations along the direct path and compared each sign with ffHull’s rounded determinant on the same operands. On the hand, 75 of 31,984 orientations used expansion and three signs differed. On the bunny and both Gaussian clouds the filter certified every call and all signs agreed. The guarded FP32 adapter used the raw FP64 path for every migrated decision on the unrounded cloud. Direct FP64 certified the constructed centroid and original binary64 sites alike.
+
+On the bunny, the graph-disabled profile measured 5.84 ms for labeling and 5.80 ms for flip proposals in the original, compared with 11.60 and 11.20 ms with direct exact calls. These inputs exercise the cost of certifying signs inside the flip loop even when expansion stays cold. The direct path achieves the larger exact-input domain, and full-hull throughput remains below the raw FP64 baseline.
+
+```bash
+ffhull_args=(--ffhull /path/to/warp-ffhull --hand /path/to/warpower/tests/data/hand-refined384.npz --bunny --gaussian-fp64)
+gpu_run exclusive uv run --with scipy --with usd-core -m tools.experiments.profile_ffhull_predicates "${ffhull_args[@]}" --variants original guarded direct_fp64 --mode time
+gpu_run shared uv run --with scipy --with usd-core -m tools.experiments.profile_ffhull_predicates "${ffhull_args[@]}" --mode count
 ```
 
 [api]: https://github.com/alecjacobson/warp/blob/4dc03c37297885b7848139803892ed40a66bc6e9/warp/geometry.py

@@ -11,13 +11,18 @@ namespace {
 #ifndef WARP_BENCH_PREDICATE
 #define WARP_BENCH_PREDICATE insphere
 #endif
+#if WARP_BENCH_INPUT_DOUBLE
+using Input = double;
+#else
+using Input = float;
+#endif
 constexpr auto predicate = pr::Predicate::WARP_BENCH_PREDICATE;
 constexpr unsigned int blocks = 32;
 constexpr unsigned int lanes = predicate == pr::Predicate::orient2d ? 2 : 4;
 constexpr unsigned int threads = 128;
 using Workspace = pr::Workspace<predicate>;
 
-__global__ void pack_sites(size_t n, const float* sites, double* packed)
+__global__ void pack_sites(size_t n, const Input* sites, double* packed)
 {
     const size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i < n) {
@@ -41,7 +46,7 @@ extern "C" size_t split_workspace_bytes() { return blocks * (32 / lanes) * sizeo
 
 extern "C" cudaError_t split_predicate(
     unsigned int n,
-    const float* sites,
+    const Input* sites,
     int* signs,
     double* packed,
     double* determinants,
