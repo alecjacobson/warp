@@ -267,7 +267,9 @@ All six families provide the seven call forms in the [API list](#proposed-api), 
 
 The scalar FP64 `orient3d` can certify an ordinary sign using just the determinant and binary exponents. Let `M` be the largest absolute translated coordinate and `e = floor(log2 M)`. Comparing the high words of the nine binary64 magnitudes gives `e` using integer maxima. For `−85 ≤ e ≤ 84`, `2^-255 ≤ M³ < 2^255`. A determinant magnitude with exponent at least `3e − 37` then satisfies `|det| ≥ 2^(3e − 37) > 2^-40 M³`. The existing orientation error bound certifies its sign. A failed test takes the previous max-norm, checked-filter and exact-expansion path, including for zero, cancellation, subnormals and overflowed differences. [ffHull measurements](#cost-of-certifying-an-fp64-orientation-inside-ffhull)
 
-For unlifted FP64 orientations, a second certificate uses the translated differences directly. Let `M` be their largest magnitude. When the computed `M^k` lies in `[2^-256, 2^256]`, every underflow error in an operation of degree `j ≤ k`, divided by `M^j`, is below `2^-760` (even allowing a flushed subnormal). Products cannot overflow in this window. The `2^-40 M^k` threshold covers these absolute errors and the usual relative rounding errors. The scalar binary64 orientation calls use this certificate for finite inputs. In 3D the cheaper exponent test precedes it. The public filter checks nonfinite input bits before certifying anything. Finite orientations that neither certificate resolves reach the integer expansion.
+Both scalar orientations now try an exponent test in the input precision. Binary32 uses a smaller acceptance window and a larger error margin. The [cross-family experiment](#which-other-scalar-signs-benefit-from-an-exponent-test) gives the bounds and workload comparisons.
+
+For unlifted FP64 orientations, a second certificate uses the translated differences directly. Let `M` be their largest magnitude. When the computed `M^k` lies in `[2^-256, 2^256]`, every underflow error in an operation of degree `j ≤ k`, divided by `M^j`, is below `2^-760` (even allowing a flushed subnormal). Products cannot overflow in this window. The `2^-40 M^k` threshold covers these absolute errors and the usual relative rounding errors. The public filter checks nonfinite input bits before certifying anything. Finite orientations that the filters leave uncertain reach the integer expansion.
 
 **Certifying a tie.** Strip the significand's trailing zero bits to find a common power-of-two coordinate unit `g`. Each coordinate column is divisible by `g`. A lifted column is divisible by the smaller of `g²` and the grid unit of the contributing weights. Equal weights cancel. The determinant therefore lies on a known grid of spacing `G`. If `|value| + error < G/2`, the only possible exact value is zero. The factor of two leaves room for rounding the positive interval endpoint. This step applies the lattice idea to arbitrary power-of-two scales, including translated integer shells.
 
@@ -740,6 +742,59 @@ gpu_run exclusive uv run -m tools.experiments.benchmark_orient3d_exponents --dev
 gpu_run exclusive taskset -c 17 uv run -m tools.experiments.benchmark_orient3d_exponents --device cpu --warpower-data /path/to/warpower/tests/data
 gpu_run exclusive uv run -m tools.experiments.benchmark_orient3d_exponents --device cuda:0 --gaussian-only --count 1048576
 ```
+
+#### Which other scalar signs benefit from an exponent test?
+
+Use a native-precision first stage for scalar `orient2d` and `orient3d` in both precisions, and for scalar FP32 `incircle`. Keep FP64 `incircle`, both `incircle_weighted` overloads and all `insphere*` overloads on their existing filters. FP32 `incircle_weighted` is the strongest remaining candidate for a caller benchmark. The timing tradeoff for sphere queries depends on how often the caller approaches cosphericity. A useful next experiment would share the rounded determinant and differences with the retry, especially for FP64 lifted calls. Estimates need a magnitude, the split filter reports invalid inputs and can certify ties, and collective scheduling depends on the retry rate. The measurements here cover scalar signs.
+
+**Measurement.** Compare each complete call with the scalar implementation before its exponent test, including the full cost of every retry. Each ratio is the median of three fresh-process medians over 21 paired rounds in shuffled order. Each CUDA sample replays eight launches in a graph. The CPU runs one launch on an AMD EPYC 9B45 core. Both use the default `fast_math=False, fuse_fp=True`. Mesh batches contain 8,192 queries. Orientations use individual simplices. Circle and sphere tests use a simplex and its neighbor's opposite vertex. Weighted queries use adjacent lower-hull facets from a regular triangulation with random power weights on the scale of squared site spacing. The 1,024-item tie batches contain collinear or coplanar inputs and rotated, translated integer shells. The residual batches replace 1% of 8,192 Gaussian queries with scattered nonzero near-ties.
+
+The table reports **candidate time / previous exact time**. Each cell gives **GPU / CPU**. The GPU was an RTX PRO 6000 Blackwell MIG 1g.24gb running NVRTC 13.2. The CPU cgroup allowed four cores and recorded zero additional throttling during the timed runs. Native uses input precision for the exponent test. Widened converts FP32 sites and weights to FP64 before subtraction. The last column uses native arithmetic.
+
+| Scalar | Precision | Mesh neighbors, native | Mesh neighbors, widened | All ties, native |
+| --- | --- | ---: | ---: | ---: |
+| `orient2d` | FP32 | 0.65 / 0.48 | 0.87 / 0.71 | 1.01 / 0.98 |
+| `orient2d` | FP64 | 0.86 / 0.66 | — | 0.92 / 0.98 |
+| `orient3d` | FP32 | 0.74 / 0.35 | 0.81 / 0.47 | 1.00 / 0.99 |
+| `incircle` | FP32 | 0.77 / 0.40 | 0.82 / 0.61 | 1.02 / 1.06 |
+| `incircle` | FP64 | 0.74 / 0.48 | — | 1.09 / 1.08 |
+| `incircle_weighted` | FP32 | 0.75 / 0.49 | 0.82 / 0.66 | 1.02 / 1.22 |
+| `incircle_weighted` | FP64 | 0.72 / 0.45 | — | 1.10 / 1.06 |
+| `insphere` | FP32 | 1.02 / 0.51 | 0.83 / 0.51 | 1.02 / 1.08 |
+| `insphere` | FP64 | 0.73 / 0.44 | — | 1.14 / 1.12 |
+| `insphere_weighted` | FP32 | 1.02 / 0.57 | 0.82 / 0.59 | 1.01 / 1.11 |
+| `insphere_weighted` | FP64 | 0.71 / 0.42 | — | 1.15 / 1.09 |
+
+**Orientations.** Native FP32 certified all 8,192 triangles and 8,191 of 8,192 tetrahedra in these meshes. On GPU, putting a 1% scattered nonzero residual into the Gaussian batches gave ratios of 0.94 for orient2d and 0.91 for orient3d. Rescaling coordinates by `2^48` put both outside their native FP32 windows and cost 11% and 8% respectively on CPU. The FP64 orient2d ratios at `2^160`, outside its window, were 1.00 on GPU and 1.01 on CPU. The separate [FP64 orient3d study](#does-the-fp64-orientation-exponent-test-generalize) includes ffHull-independent callers.
+
+**Circles.** In the complete FP32 `delaunay_edge_flip` call, a 64 × 64 jittered grid took 87.41 µs before and 68.62 µs after on GPU, and 961.73 µs before and 751.53 µs after on CPU. Both returned the same 2,026 flips and identical triangle indices. On the regular grid both performed zero flips, with GPU time falling from 50.53 to 46.86 µs. Each timed call restores the initial 8,192 triangles, constructs adjacency and runs to convergence. Independent circle queries are a less favorable workload when every query is cocircular, as the table shows. For weighted FP32, scaling independent weights by `2^80` made the native test decline every item and added 23% on CPU. Giving all sites the same `2^80` weight restored ordinary acceptance.
+
+**Spheres.** The widened FP32 test certified every mesh neighbor. Native arithmetic certified 92% of unweighted and 89% of weighted neighbors. On the all-tie GPU batches the widened path cost 31% extra for insphere and 33% for weighted insphere. At 1% scattered residuals the widened FP32 ratios were 1.01 for both, and the FP64 ratios were 1.00 for both. A caller that performs repeated near-cospherical tests can therefore see a different outcome from a mesh sweep even at a high acceptance rate.
+
+**Correctness.** Each timed candidate matched the previous exact implementation on every item. A separate run checked the signs accepted by each exponent test against rational determinants of the stored coordinates and weights, under all four caller flag combinations on CPU and CUDA. It also checked every completed sign from the four modified scalar overloads. The cases include cancellation on each side of a threshold, scale-window edges, subnormals, extreme finite bit patterns, ties, and large affine weights perturbed by one ulp. The public orientation and incircle tests exercise both the shortcut and fallback in the usual CPU/CUDA test suite. [Reproducible benchmark and oracle checks](../tools/experiments/benchmark_predicate_exponent_filters.py)
+
+```bash
+# Repeat the two timing commands in three fresh processes per device.
+for dev in cuda:0 cpu; do
+    gpu_run shared uv run --with scipy -m tools.experiments.benchmark_predicate_exponent_filters --device "$dev" --verify
+    gpu_run exclusive taskset -c 17 uv run --with scipy -m tools.experiments.benchmark_predicate_exponent_filters --device "$dev" --mesh
+    gpu_run exclusive taskset -c 17 uv run --with scipy -m tools.experiments.benchmark_predicate_exponent_filters --device "$dev" --edge-flip
+done
+```
+
+**Bound.** In dimensions `d = 2, 3`, let `A = floor(log2 M) + 1` for the largest absolute rounded coordinate difference. For power tests also find `J` from the largest absolute **weight difference** in the same way, omitting it if all weights agree. The integer test accepts a nonzero rounded determinant when its exponent is at least `B − p`. The table gives an upper bound `2^B` on the scale of each polynomial.
+
+| Family | B |
+| --- | --- |
+| Orientation | `d A` |
+| Circle or sphere | `(d + 2) A + ceil(log2 d)` |
+| Weighted circle or sphere | `d A + max(2 A, J) + ceil(log2(d + 1))` |
+
+The lifted row contains a sum of `d` squared differences and, for a power test, one subtracted weight difference. Adding a common weight cancels exactly. Weights proportional to a coordinate can be large while the exact determinant stays small, so a bound using only spatial exponents would be unsafe.
+
+For FP64 arithmetic, `p = 40` uses the existing [determinant error bound](#implemented-arithmetic). For native FP32, use `p = 17` for orient2d, `16` for orient3d and both circle tests, and `14` for both sphere tests. If the translated matrix has order `m`, its absolute term sum is at most `m! 2^B`, including the contributions from the lift. The per-term relative bound is `32u/(1 − 32u)`, with `u = 2^-24`. Each chosen `2^-p` strictly exceeds their product after factoring out `2^B`.
+
+For native precision, let `k = d` for orientations and `d + 2` for lifts. Require `|A| ≤ floor(L/k)`, with `L = 40` in FP32 and `256` in FP64. The existing FP64 orient3d test also excludes the lowest binade in that window. For weights also require `J ≤ 2 floor(L/k)`. A spatial intermediate of degree `j` is scaled by `2^(j A)`. An intermediate containing one lifted factor is scaled by `2^(j A + max(2 A, J))` for its `j` spatial factors. Those scales lie between `2^-L` and `2^L`. There is ample headroom above the largest intermediate, and flushing a subnormal introduces at most `2^(-126+40)` or `2^(-1022+256)` normalized error per operation. Even allowing flushed inputs, those errors are smaller than the slack in the sign threshold. The FP32-to-FP64 alternative widens each original operand, preserving subnormals. Its whole input grid fits the FP64 calculation without a window. When either candidate declines, the original exact scalar resolves the call. A zero determinant always takes that path.
 
 [api]: https://github.com/alecjacobson/warp/blob/4dc03c37297885b7848139803892ed40a66bc6e9/warp/geometry.py
 [flips]: ../warp/_src/geometry/delaunay.py
