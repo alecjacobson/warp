@@ -498,7 +498,7 @@ Both compilers targeted `sm_120`. Warp used its default caller options and a CUD
 
 ##### Cooperative retries on the split queue
 
-The first split comparison above used a scalar expansion for every queued Warp query. The next run uses the same Warp filter kernel and queue with either a scalar retry or `insphere_slow_expansion_cooperative`. The latter launches 256 worker blocks, each taking one queue entry at a time in a grid-stride loop. Nick’s split `insphere` uses 256 four-lane subgroups across 32 blocks. A four-lane Warp worker here occupies its own block. Both designs keep the queue length on device. The Warp timers include queue reset, filter, retry launch and scatter. Nick’s timing also includes layout conversion.
+The harness can now run cooperative retries for all four unweighted predicates supported by the native comparison. The measurements below are for `insphere`. The first split comparison above used a scalar expansion for every queued Warp query. The next run uses the same Warp filter kernel and queue with either a scalar retry or `insphere_slow_expansion_cooperative`. The latter launches 256 worker blocks, each taking one queue entry at a time in a grid-stride loop. Nick’s split `insphere` uses 256 four-lane subgroups across 32 blocks. A four-lane Warp worker here occupies its own block. Both designs keep the queue length on device. The Warp timers include queue reset, filter, retry launch and scatter. Nick’s timing also includes layout conversion.
 
 Median µs per 8,192 queries on the Blackwell MIG slice, using NVRTC 13.2 and NVCC 13.2.78. All eight schedules, including scalar and embedded cooperative calls, ran in 31 randomized paired rounds per workload. Every sign matched the rational oracle. The cgroup recorded zero CPU throttling in these runs with a four-core quota.
 
@@ -550,7 +550,7 @@ The original-site clipping comparator keeps the mixed halfspace branch, gathers 
 
 In a separate unweighted workload with 32 queries per tetrahedron, direct Warp insphere took 21.3 µs. Warpower's prepared sphere query took 21.7 µs with resident cofactors, or 55.4 µs including preparation. The query-only timing interval included parity. This experiment times point tests. A BVH traversal can also amortize the prepared bounds across whole subtrees.
 
-The full ffHull application retained Qhull's support vertices on the timed inputs. Original and adapted GPU times were 2.78 and 3.68 ms on the refined hand, 16.36 and 24.63 ms on Warp's 6,102-vertex bunny mesh, and 6.09 and 8.84 ms on an 8,192-site Gaussian cloud. Paired old/new ratios were 0.75 [0.75, 0.76], 0.67 [0.63, 0.69] and 0.69 [0.67, 0.69]. The guarded replacement regressed full-hull performance on all three workloads. It is an experimental downstream adapter.
+The initial full ffHull application comparison retained Qhull's support vertices on the timed inputs. Original and adapted GPU times were 2.78 and 3.68 ms on the refined hand, 16.36 and 24.63 ms on Warp's 6,102-vertex bunny mesh, and 6.09 and 8.84 ms on an 8,192-site Gaussian cloud. Paired old/new ratios were 0.75 [0.75, 0.76], 0.67 [0.63, 0.69] and 0.69 [0.67, 0.69]. The guarded replacement regressed full-hull performance on all three workloads. It is an experimental downstream adapter.
 
 To reproduce the Warp schedules and the public Warpower comparison, run from this checkout with the Warpower source root on `PYTHONPATH` for the last two commands. `--verify` checks each input against the rational oracle outside the timed interval. The Warpower comparison can also load the historical fixed-capacity implementation via `--expansion /path/to/old/warpower/_predicates.py`.
 
@@ -558,6 +558,41 @@ To reproduce the Warp schedules and the public Warpower comparison, run from thi
 uv run -m tools.experiments.benchmark_predicates --count 8192 --hard 0 .01 1 --shape residual --verify
 uv run -m tools.experiments.compare_warpower_predicates --count 8192 --hard .01 --shape rotated
 uv run -m tools.experiments.compare_warpower_predicates --relation --count 8192 --hard .01 --shape residual
+```
+
+##### ffHull slowdown on CUDA 13.2
+
+ffHull stores its input sites in FP64 and uses the centroid of the four seed points as a fifth, constructed site. Its original side test evaluates a raw FP64 determinant. The guarded migration narrows four sites to FP32, checks that widening reproduces each operand, then calls `geo.orient3d` when all four pass. A failed check evaluates the original FP64 determinant. A single cone test makes up to six side decisions, all involving the same centroid. Ranking, tolerance checks and simulation of simplicity keep their original arithmetic. [ffHull seed and hull driver][hull] · [Cone decisions][ffpred] · [Flip decisions][fflip]
+
+A separate instrumented build counted each outcome on one hull per input. The finite input sites came from FP32. The constructed centroid can require more precision. Exact expansion ran for 0.22% of the hand's migrated calls and for zero calls on the other two inputs. Flip scheduling can change the precise call counts between builds.
+
+| Input | Failed FP32 round-trip, used FP64 | Warp filter certified | Warp expanded |
+| --- | ---: | ---: | ---: |
+| Refined hand, 384 sites | 28,975 | 2,938 | 71 |
+| Bunny, 6,102 sites | 2,733,104 | 256,516 | 0 |
+| Gaussian, 8,192 sites | 309,044 | 28,320 | 0 |
+
+Warm full-hull wall times below are medians in milliseconds on the RTX PRO 6000 Blackwell MIG 1g.24gb with NVRTC 13.2. Each of 31 rounds ran all six versions in shuffled order under the exclusive GPU lock. The last column is the median paired guarded/original ratio with a 95% bootstrap interval. All variants matched Qhull's support vertices (22, 479 and 53). The CPU quota was four cores. The timing sweep recorded two throttled periods totaling 0.081 seconds.
+
+| Input | Original | Round-trip + raw | Guard + filter only | Guard + exact | Check center once per cone | Guard + exact / original |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Hand | 2.72 | 3.06 | 3.55 | 3.69 | 3.60 | 1.36 [1.35, 1.36] |
+| Bunny | 16.11 | 22.07 | 25.41 | 25.61 | 23.90 | 1.56 [1.52, 1.60] |
+| Gaussian | 5.97 | 8.42 | 8.94 | 8.95 | 8.24 | 1.53 [1.48, 1.55] |
+
+The round-trip control widens eligible sites back to FP64 and evaluates the original determinant. That conversion and branch alone cost 13%, 36% and 33% in paired wall time. The filter-only control uses the Warp filter for eligible sites and falls back to the raw FP64 determinant on uncertainty. Removing the exact continuation this way still leaves almost the entire regression. This control can give an incorrect sign near degeneracy.
+
+The flip kernels account for most of the extra GPU time. On the bunny, summing launches within a build and taking the median over five builds, `label_kernel` went from 6.03 to 8.97 ms and `propose_claim` from 5.94 to 12.04 ms. The median number of flip rounds went from 105 to 107. The hand actually took one fewer round with the adapter (20 versus 21). Compiled registers per thread rose from 110 to 158 for labeling and from 108 to 168 for proposals. Their per-thread local memory rose from 24 to 504 bytes and from 48 to 528 bytes. Removing expansion restored the original local-memory sizes while leaving the filter-only timings close to the guarded timings. The resource queries report static allocations per thread.
+
+Checking the shared center's FP32 eligibility once per cone lets all six decisions use the original arithmetic whenever the center fails. It preserved the guarded policy and recovered 1.71 ms on the bunny and 0.71 ms on the Gaussian. A second experiment first tested the existing FP64 determinant against the conservative Warp bound and moved the guarded fallback to a function marked `inline=False`. It took 4.24, 25.18 and 8.74 ms. Neither version reached the original throughput. Both agreed with the guarded adapter on 67 adversarial FP32 orientations checked against rational arithmetic and on 67 mixed-precision cases checked against ffHull. For these workloads, reducing per-decision conversion and filter cost in the flip kernels takes priority over parallelizing expansion.
+
+The experiment copies the pinned ffHull checkout into a temporary directory. The timers include the normal graph-enabled, synchronized `convex_hull` call, including validation and returning faces to the host. The kernel profile runs separately with graph capture disabled to expose individual launches. The counter build is also separate. Obtain the hand fixture from Warpower's `tests/data/hand-refined384.npz`. The Gaussian is generated with seed 701 and the bunny is read from Warp's bundled USD asset. [Profiling harness](../tools/experiments/profile_ffhull_predicates.py)
+
+```bash
+ffhull_args=(--ffhull /path/to/warp-ffhull --hand /path/to/warpower/tests/data/hand-refined384.npz --bunny)
+gpu_run shared uv run --with scipy --with usd-core -m tools.experiments.profile_ffhull_predicates "${ffhull_args[@]}" --mode count
+gpu_run exclusive uv run --with scipy --with usd-core -m tools.experiments.profile_ffhull_predicates "${ffhull_args[@]}" --mode time
+gpu_run exclusive uv run --with scipy --with usd-core -m tools.experiments.profile_ffhull_predicates "${ffhull_args[@]}" --mode profile
 ```
 
 [api]: https://github.com/alecjacobson/warp/blob/4dc03c37297885b7848139803892ed40a66bc6e9/warp/geometry.py
