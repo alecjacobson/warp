@@ -95,6 +95,21 @@ def _cases(dim, lifted, weighted, dtype=np.float32):
                 sites[30, k, k] = tiny if k == dim - 1 else np.finfo(dtype).max
             sites[31] = sites[30]
             sites[31, [0, 1]] = sites[30, [1, 0]]
+    if dtype == np.float64 and dim == 3 and not lifted:
+        # Two vertical lines form a coplanar quad. Rounding its determinant
+        # can give a false positive in a convex hull's reflex-edge test.
+        sites[13] = np.array(
+            [[-0.55, 1.7, -0.12], [-0.15, 2, 0.12], [-0.55, 1.7, 0.12], [-0.15, 2, -0.12]], dtype=np.float32
+        )
+        # Cancellation immediately above and below the exponent certificate's
+        # acceptance threshold, at both ends of its permitted scale range.
+        boundary = []
+        for exponent in (-86, -85, 84, 85):
+            for y in (np.nextafter(1 + 2.0**-37, 1.0), 1 + 2.0**-37, np.nextafter(1 + 2.0**-37, 2.0)):
+                tetra = np.ldexp([[1, 1, 0], [1, y, 0], [0, 0, 1], [0, 0, 0]], exponent)
+                boundary.extend((tetra, tetra[[1, 0, 2, 3]]))
+        sites = np.concatenate((sites, boundary))
+        weights = np.pad(weights, ((0, len(boundary)), (0, 0)))
     return sites, weights
 
 
