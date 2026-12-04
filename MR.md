@@ -11,14 +11,100 @@ Related issue: [NVIDIA/warp#1836](https://github.com/NVIDIA/warp/issues/1836). R
 
 ## What does this change?
 
-Construct the mesh with adjacency support, then use the new query inside a Warp kernel:
+### Public signatures
+
+The two new kernel-callable functions are in `warp.geometry`. The closest-point query is also exported at the root as `wp.mesh_query_point_sign_normal_with_topology`. Signatures below show the inferred return types; function bodies are omitted.
 
 ```python
-mesh = wp.Mesh(points, indices, support_sign_normal_with_topology=True)
+@wp.func(inline=True)
+def mesh_query_point_sign_normal_with_topology(
+    id: wp.uint64,
+    point: wp.vec3,
+    max_dist: float,
+) -> wp.MeshQueryPoint: ...
 
-# Inside a Warp kernel, with mesh.id passed as mesh_id:
-query = wp.mesh_query_point_sign_normal_with_topology(mesh_id, position, max_dist)
+
+@wp.func(inline=True)
+def mesh_pseudonormal_test(
+    points: wp.array[wp.vec3],
+    indices: wp.array[int],
+    triangle_neighbors: wp.array[int],
+    face: int,
+    bary: wp.vec3,
+    offset: wp.vec3,
+) -> float: ...
 ```
+
+`Mesh` gains the optional `support_sign_normal_with_topology: bool = False` constructor argument. Enable it to use the new query. The returned `MeshQueryPoint` exposes `result`, `sign`, `face`, `u`, and `v`; check `result` before using its closest-point fields. A valid sign is −1 inside and +1 outside. The search uses a strict `max_dist` bound.
+
+### Signed closest-point query
+
+```python
+import warp as wp
+
+
+@wp.kernel
+def classify_points_kernel(
+    mesh_id: wp.handle,
+    query_points: wp.array[wp.vec3],
+    signs: wp.array[float],
+):
+    i = wp.tid()
+    query = wp.mesh_query_point_sign_normal_with_topology(mesh_id, query_points[i], 10.0)
+    if query.result:
+        signs[i] = query.sign
+    else:
+        signs[i] = wp.nan
+
+
+points = wp.array([[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1]], dtype=wp.vec3)
+indices = wp.array([0, 2, 1, 0, 3, 2, 0, 1, 3, 1, 2, 3], dtype=wp.int32)
+mesh = wp.Mesh(points, indices, support_sign_normal_with_topology=True)
+query_points = wp.array([[0.1, 0.1, 0.1], [2, 2, 2]], dtype=wp.vec3)
+signs = wp.empty(2, dtype=float)
+wp.launch(classify_points_kernel, 2, inputs=[mesh.id, query_points, signs])
+print(signs.numpy())  # [-1.  1.]
+```
+
+After editing mesh positions or indices in place, call the existing `mesh.refit()` method; for opted-in meshes it also refreshes adjacency. Keep the mesh alive while its ID is in use.
+
+### Pseudonormal test with arrays directly
+
+Call the core function inside a kernel with vertex positions, flattened triangle indices, and flattened adjacency; no mesh handle is required. The existing `tri_tri_adjacency` helper produces adjacency across the edge opposite each triangle corner, with −1 for a boundary.
+
+```python
+import warp as wp
+import warp.geometry
+
+
+@wp.kernel
+def classify_feature_kernel(
+    points: wp.array[wp.vec3],
+    indices: wp.array[int],
+    triangle_neighbors: wp.array[int],
+    signs: wp.array[float],
+):
+    # Closest feature: face 0, with closest point (0.25, 0.25, 0).
+    bary = wp.vec3(0.5, 0.25, 0.25)
+    offset = wp.vec3(0.0, 0.0, 1.0)  # Query point minus closest point.
+    signs[0] = wp.geometry.mesh_pseudonormal_test(points, indices, triangle_neighbors, 0, bary, offset)
+
+
+points = wp.array([[0, 0, 0], [1, 0, 0], [0, 1, 0]], dtype=wp.vec3)
+indices = wp.array([0, 1, 2], dtype=wp.int32)
+triangle_neighbors = wp.geometry.tri_tri_adjacency(
+    indices.reshape((-1, 3)),
+    vertex_count=len(points),
+    return_neighbor_edge_indices=False,
+).flatten()
+signs = wp.empty(1, dtype=float)
+wp.launch(classify_feature_kernel, 1, inputs=[points, indices, triangle_neighbors, signs])
+print(signs.numpy())  # [1.] — the oriented positive side of this open triangle.
+```
+
+Supply the barycentric coordinates from the closest-point calculation, preserving exact zeros that identify edges and vertices; do not reconstruct feature membership from rounded coordinates. `offset` is the query point minus that closest point. The function returns −1 or +1, or NaN with a diagnostic for an undefined pseudonormal, mismatched adjacency length, or an untraversable fan. Both integer arrays are one-dimensional `int32` arrays of length `3 * num_triangles`.
+
+### Implementation
 
 - Build and retain adjacency with `wp.geometry.tri_tri_adjacency` at mesh construction; refresh it on refit, including in-place index changes. Retained adjacency costs 12 bytes per triangle.
 - Carry the closest face, Cartesian point, and barycentric coordinates with exact feature zeros through the native BVH traversal. Accumulate only the incident faces of the selected face, edge, or vertex, without a geometric epsilon.
