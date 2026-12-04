@@ -36,6 +36,13 @@ stable names across processes. Function-valued builtin arguments are dependencie
 as well. Deferred static expressions evaluated in specializations participate in
 the hash, and specializations retain the original source locations.
 
+Policy specialization is deferred until the module is used, so declaring a unique
+kernel does not require later function definitions to exist yet. A provisional
+declaration hash cannot deduplicate kernels whose specialized static expressions
+have not been evaluated. Compiled artifacts still share the final content cache.
+Backend-specific restrictions are checked when building that backend; neutral
+hash analysis does not reject a policy that the CPU ignores.
+
 When a module has different policies, generated source selects definitions or
 external declarations with `WP_FP_SCOPE`. There are at most four translation
 units, one per effective pair of booleans. The kernel entry points belong to the
@@ -75,6 +82,8 @@ select CUBIN and target the device's actual architecture. Explicit PTX output,
 raw LTO-IR export and the experimental LLVM CUDA compiler are rejected when
 separate policies are needed. The generated source is marked as requiring link
 inputs, so APIC source fallback cannot silently rebuild only one policy.
+Rejecting an unsupported export does not prevent subsequent ordinary launches.
+Modules without policy boundaries retain the existing target-architecture selection.
 
 ### Current restrictions
 

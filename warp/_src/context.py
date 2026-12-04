@@ -371,6 +371,7 @@ class Function:
             # embedded linked list of all overloads
             # the builtin_functions dictionary holds the list head for a given key (func name)
             self.overloads: list[Function] = []
+            self._callable_overloads: list[Function] = []
 
             # builtin (native) function, canonicalize argument types
             if input_types is not None:
@@ -582,6 +583,8 @@ class Function:
             # errors during compile time. We should check here if there
             # is a previously created function with the same signature
             self.overloads.append(f)
+            if Callable in f.input_types.values():
+                self._callable_overloads.append(f)
 
             # make sure variadic overloads appear last so non variadic
             # ones are matched first:
@@ -2274,7 +2277,12 @@ def kernel(
             # Check if we've already created a module with this name
             # This can happen when the same kernel is compiled for multiple devices
             existing_module = user_modules.get(k.module.name)
-            if existing_module is not None:
+            hasher = m.hashers[m.options["block_dim"]]
+            unresolved_policies = hasher.has_function_compile_options and not hasher.fp_scopes_resolved
+            # Policy instances can contain deferred statics whose values are
+            # not known until first use. Their provisional declaration hash
+            # cannot establish that an existing kernel has identical content.
+            if existing_module is not None and not unresolved_policies:
                 log_debug(f"[wp.kernel] Reusing existing unique module: {k.module.name}")
 
                 # This temporary module is discarded below. It may already have
@@ -3232,6 +3240,7 @@ class ModuleHasher:
         # cache function hashes to avoid hashing multiple times
         self.function_hashes = {}  # (function: hash)
         self.has_function_compile_options = False
+        self.fp_scopes_resolved = fp_specializations is not None
         self.requires_fp_scopes = bool(fp_specializations)
         self.fp_specializations = {}
         for (base_func, fuse_fp, fast_math), specialized in (fp_specializations or {}).items():
@@ -3387,7 +3396,7 @@ class ModuleHasher:
                 ch.update(f"{option}:{value}".encode())
             if ovl.compile_options:
                 self.has_function_compile_options = True
-                ch.update(b"function-fp-scopes-v5")
+                ch.update(b"function-fp-scopes-v6")
 
         h = ch.digest()
 
@@ -4105,10 +4114,14 @@ class ModuleBuilder:
                 visited_structs.add(struct.hash)
 
         if constant_params_ctype is not None:
+            if self.fp_specializations:
+                source += "#if WP_FP_SCOPE == WP_FP_ROOT_SCOPE\n"
             source += (
                 f'extern "C" {{\n__constant__ __align__(alignof({constant_params_ctype})) '
                 f"unsigned char params[sizeof({constant_params_ctype})];\n}}\n"
             )
+            if self.fp_specializations:
+                source += "#endif\n"
 
         # Three-pass code generation:
         # Pass 1: Forward functions that don't use wp.grad()
@@ -4474,6 +4487,8 @@ def _clear_error_frames(error: BaseException) -> None:
 class Module:
     """Warp module containing kernels and functions to be compiled."""
 
+    _cpu_exec_ids = itertools.count(1)
+
     def __init__(self, name: str | None, loader=None):
         self.name = name if name is not None else "None"
 
@@ -4506,7 +4521,8 @@ class Module:
 
         # LLVM executable modules are identified using strings.  Since it's possible for multiple
         # executable versions to be loaded at the same time, we need a way to ensure uniqueness.
-        # A unique handle is created from the module name and this auto-incremented integer id.
+        # A process-wide counter also distinguishes separate module instances
+        # with the same provisional name before deferred policies are resolved.
         # NOTE: The module hash is not sufficient for uniqueness in rare cases where a module
         # is retained and later reloaded with the same hash.
         self.cpu_exec_id = 0
@@ -4647,7 +4663,7 @@ class Module:
 
     @synchronized()
     def increment_id(self) -> int:
-        self.cpu_exec_id += 1
+        self.cpu_exec_id = next(Module._cpu_exec_ids)
         return self.cpu_exec_id
 
     def register_struct(self, struct):
@@ -4873,11 +4889,23 @@ class Module:
         # block. Splitting the lock per stage opens a window where
         # another thread can re-run ``adj.build`` on a shared helper
         # and clobber the state this thread is about to hash.
-        if self.has_unresolved_static_expressions or block_dim not in self.hashers:
+        cached_hasher = self.hashers.get(block_dim)
+        unresolved_policies = (
+            cached_hasher is not None
+            and cached_hasher.has_function_compile_options
+            and not cached_hasher.fp_scopes_resolved
+            and not self.defer_reference_scan
+        )
+        if self.has_unresolved_static_expressions or cached_hasher is None or unresolved_policies:
             with _codegen_lock:
                 options = self.resolve_options(warp.config, block_dim=block_dim)
                 hasher = ModuleHasher(self._get_live_kernels(), options)
-                if self.has_unresolved_static_expressions or hasher.has_function_compile_options:
+                # Unique-module registration hashes declarations before all
+                # functions in the Python file necessarily exist. Resolve
+                # policy specializations when the module is first used.
+                if self.has_unresolved_static_expressions or (
+                    hasher.has_function_compile_options and not self.defer_reference_scan
+                ):
                     builder = ModuleBuilder(self, options | {"output_arch": None}, hasher=hasher)
                     hasher = ModuleHasher(self._get_live_kernels(), options, builder.fp_specializations)
                     self.has_unresolved_static_expressions = False
@@ -4966,8 +4994,11 @@ class Module:
             device = runtime.get_device()
 
         output_arch = device.get_cuda_compile_arch()
-        if device.is_cuda and not self._use_ptx(device, block_dim):
-            return device.arch
+        if device.is_cuda:
+            self.get_module_hash(block_dim)
+            active_block_dim = block_dim if block_dim is not None else self.options["block_dim"]
+            if self.hashers[active_block_dim].requires_fp_scopes and not self._use_ptx(device, block_dim):
+                return device.arch
         return output_arch
 
     def _get_compile_output_name(
@@ -5162,6 +5193,8 @@ class Module:
                 if cached_options is not None and cached_options != options:
                     self.mark_modified()
 
+        self.get_module_hash(options["block_dim"])
+
         if output_arch is None:
             output_arch = self._get_compile_arch(device, options["block_dim"])  # None for CPU targets
 
@@ -5219,6 +5252,14 @@ class Module:
 
         # Resolve output directory early so we can check for cached binaries
         module_name_short = self.get_module_identifier(block_dim=active_block_dim)
+
+        # An unsupported export format does not make the module unbuildable
+        # for ordinary launches. Reject it before recording build failures.
+        if not is_cpu and self.hashers[active_block_dim].requires_fp_scopes:
+            if options["llvm_cuda"]:
+                raise ValueError("Function-local floating-point policy boundaries are not supported by llvm_cuda")
+            if str(output_name).endswith((".ptx", ".ltoir")):
+                raise ValueError("Function-local floating-point options require NVRTC compilation to CUBIN on CUDA")
 
         if output_dir is None:
             output_dir = os.path.join(warp.config.kernel_cache_dir, f"{module_name_short}")
@@ -5406,6 +5447,14 @@ class Module:
             except Exception as e:
                 # We don't need source_code_path to be copied successfully to proceed, so warn and keep running
                 log_warning(f"Exception when renaming {source_code_path}: {e}")
+
+            # Existing directories (including Windows rename destinations)
+            # also need timing traces from the root and policy compilations.
+            for trace_path in Path(build_dir).glob("*_compile-time-trace.json"):
+                try:
+                    os.replace(trace_path, os.path.join(output_dir, trace_path.name))
+                except OSError:
+                    pass
 
             # clean up build_dir used for this process regardless
             shutil.rmtree(build_dir, ignore_errors=True)

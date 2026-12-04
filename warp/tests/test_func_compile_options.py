@@ -3,6 +3,7 @@
 
 import inspect
 import json
+import re
 import subprocess
 import sys
 import tempfile
@@ -14,12 +15,23 @@ import numpy as np
 
 import warp as wp
 import warp._src.build
-from warp.tests.unittest_utils import add_function_test, get_cuda_test_devices, get_test_devices
+from warp.tests.unittest_utils import (
+    StdErrCapture,
+    StdOutCapture,
+    add_function_test,
+    get_cuda_test_devices,
+    get_test_devices,
+)
 
 
 @wp.func
 def mul_sub_one(a: Any, b: Any):
     return a * b - type(a)(1.0)
+
+
+@wp.func(module="unique")
+def shadowed_function(value: float):
+    return value * value
 
 
 @wp.func(fuse_fp=False, fast_math=False)
@@ -314,9 +326,145 @@ def test_compile_time_traces(test, device):
         output[0] = strict_mul_sub_one(values[0], values[1])
 
     with tempfile.TemporaryDirectory() as module_dir:
+        # Force the cache-publication fallback on every platform.
+        Path(module_dir, "keep.txt").write_text("Keep the existing directory.")
         wp.compile_aot_module(trace_kernel.module, arch=device.arch, module_dir=module_dir, use_ptx=False)
         traces = list(Path(module_dir).rglob("*_compile-time-trace.json"))
         test.assertGreaterEqual(len(traces), 2)
+
+
+def test_rejected_ptx_then_launch(test, device):
+    """Launch normally after rejecting a PTX export of the same module."""
+
+    @wp.kernel(module="unique", module_options={"block_dim": 32})
+    def export_then_launch_kernel(values: wp.array[wp.float64], output: wp.array[wp.float64]):
+        output[0] = strict_mul_sub_one(values[0], values[1])
+
+    with tempfile.TemporaryDirectory() as parent_dir:
+        with test.assertRaisesRegex(ValueError, "require NVRTC compilation to CUBIN"):
+            wp.compile_aot_module(
+                export_then_launch_kernel.module,
+                device=device,
+                module_dir=Path(parent_dir, "module"),
+                use_ptx=True,
+            )
+    values = wp.array([1.0 + 2.0**-27, 1.0 - 2.0**-27], dtype=wp.float64, device=device)
+    output = wp.empty(1, dtype=wp.float64, device=device)
+    wp.launch(export_then_launch_kernel, dim=1, inputs=[values, output], device=device, block_dim=32)
+    test.assertEqual(output.numpy()[0], 0.0)
+
+
+def test_deferred_policy_codegen(test, device):
+    """Resolve forward function references at load time for unique policy kernels."""
+
+    @wp.kernel(module="unique")
+    def forward_reference_kernel(values: wp.array[wp.float64], output: wp.array[wp.float64]):
+        output[0] = strict_mul_sub_one(values[0], values[1]) + defined_later(values[0])
+
+    @wp.func
+    def defined_later(value: wp.float64):
+        return value + wp.float64(2.0)
+
+    values = wp.array([1.0, 1.0], dtype=wp.float64, device=device)
+    output = wp.empty(1, dtype=wp.float64, device=device)
+    wp.launch(forward_reference_kernel, dim=1, inputs=[values, output], device=device)
+    test.assertEqual(output.numpy()[0], 3.0)
+
+
+def test_builtin_local_hash(test, device):
+    """Keep scalar builtin arguments out of callable dependencies and hashes."""
+
+    @wp.kernel(module="unique")
+    def builtin_local_kernel(values: wp.array[wp.vec3], output: wp.array[float]):
+        length = wp.length(values[0])
+        shadowed_function = wp.sqrt(length)
+        output[0] = wp.sqrt(shadowed_function)
+
+    test.assertNotIn(shadowed_function.module, builtin_local_kernel.module.references)
+    original_hash = builtin_local_kernel.module.hash_module()
+    values = wp.array([[16.0, 0.0, 0.0]], dtype=wp.vec3, device=device)
+    output = wp.empty(1, dtype=float, device=device)
+    wp.launch(builtin_local_kernel, dim=1, inputs=[values, output], device=device, block_dim=256)
+    test.assertEqual(output.numpy()[0], 2.0)
+    test.assertEqual(original_hash, builtin_local_kernel.module.hash_module())
+
+
+def test_constant_params_policy(test, device):
+    """Link a single constant parameter buffer across all policy units."""
+
+    @wp.struct
+    class PolicyParams:
+        values: wp.array[wp.float64]
+        output: wp.array[wp.float64]
+
+    @wp.kernel(module="unique", enable_backward=False, entry_point_abi="external_constant_params")
+    def constant_policy_kernel(params: PolicyParams):
+        params.output[0] = strict_mul_sub_one(params.values[0], params.values[1])
+
+    with tempfile.TemporaryDirectory() as module_dir:
+        capture = StdErrCapture()
+        capture.begin()
+        try:
+            paths = wp.compile_aot_module(constant_policy_kernel.module, device=device, module_dir=module_dir)
+        finally:
+            diagnostics = capture.end()
+        test.assertTrue(paths[0].is_file())
+    test.assertNotIn("Multiple definition", diagnostics)
+
+
+def test_policy_diagnostic_lines(test, device, helper=True):
+    """Report policy-unit compiler errors at their cached source line."""
+    comparison = "!=" if helper else "=="
+    preamble = (
+        f"\n#if defined(WP_FP_SCOPE) && WP_FP_SCOPE {comparison} WP_FP_ROOT_SCOPE\n#error policy_line_marker\n#endif\n"
+    )
+
+    @wp.kernel(
+        module="unique",
+        module_options={
+            "extra_build_options": wp.ModuleBuildOptions(extra_cpu_preamble=preamble, extra_cuda_preamble=preamble)
+        },
+        enable_backward=False,
+    )
+    def diagnostic_policy_kernel(values: wp.array[wp.float64], output: wp.array[wp.float64]):
+        output[0] = strict_mul_sub_one(values[0], values[1])
+
+    with tempfile.TemporaryDirectory() as parent_dir:
+        stderr_capture = StdErrCapture()
+        stdout_capture = StdOutCapture()
+        stderr_capture.begin()
+        stdout_capture.begin()
+        try:
+            with test.assertRaisesRegex(Exception, "(?:CPU|CUDA) kernel build failed"):
+                wp.compile_aot_module(
+                    diagnostic_policy_kernel.module,
+                    device=device,
+                    module_dir=Path(parent_dir, "module"),
+                    use_ptx=False,
+                )
+        finally:
+            diagnostics = stdout_capture.end() + stderr_capture.end()
+        source_path = next(Path(parent_dir).rglob("*.cpp" if device.is_cpu else "*.cu"))
+        line_number = source_path.read_text().splitlines().index("#error policy_line_marker") + 1
+        test.assertRegex(diagnostics, rf"{re.escape(source_path.name)}(?:\({line_number}\)|:{line_number}:)")
+
+
+def test_cubin_target_arch(test, device):
+    """Preserve the configured target architecture for single-policy CUBIN exports."""
+
+    @wp.kernel(module="unique", module_options={"cuda_output": "cubin"}, enable_backward=False)
+    def cubin_target_kernel(values: wp.array[float]):
+        values[0] = values[0] + 1.0
+
+    previous_arch = wp.config.ptx_target_arch
+    try:
+        wp.config.ptx_target_arch = 75
+        with tempfile.TemporaryDirectory() as module_dir:
+            paths = wp.compile_aot_module(cubin_target_kernel.module, device=device, module_dir=module_dir)
+            test.assertTrue(paths[0].is_file())
+            test.assertIn(f".sm{min(device.arch, 75)}.", paths[0].name)
+    finally:
+        wp.config.ptx_target_arch = previous_arch
 
 
 @wp.func(fuse_fp=False)
@@ -562,6 +710,23 @@ def test_cached_process_reload(test, device):
 
 
 class TestFuncCompileOptions(unittest.TestCase):
+    def test_cpu_fast_math_tile_matmul(self):
+        """Ignore function fast_math when compiling CPU tile matrix multiplication."""
+
+        @wp.func(fast_math=True)
+        def fast_tile_product(values: wp.array2d[float], output: wp.array2d[float]):
+            value_tile = wp.tile_load(values, shape=(2, 2))
+            wp.tile_store(output, wp.tile_matmul(value_tile, value_tile))
+
+        @wp.kernel(module="unique", enable_backward=False)
+        def fast_tile_kernel(values: wp.array2d[float], output: wp.array2d[float]):
+            fast_tile_product(values, output)
+
+        values = wp.array([[1.0, 2.0], [3.0, 4.0]], dtype=float, device="cpu")
+        output = wp.empty((2, 2), dtype=float, device="cpu")
+        wp.launch_tiled(fast_tile_kernel, dim=1, inputs=[values, output], device="cpu", block_dim=1)
+        np.testing.assert_array_equal(output.numpy(), [[7.0, 10.0], [15.0, 22.0]])
+
     def test_cpu_fast_math_only(self):
         """Keep a single CPU policy when only the CUDA fast-math setting differs."""
 
@@ -747,6 +912,28 @@ class TestFuncCompileOptions(unittest.TestCase):
 
 
 devices = get_test_devices()
+add_function_test(TestFuncCompileOptions, "test_deferred_policy_codegen", test_deferred_policy_codegen, devices=devices)
+add_function_test(TestFuncCompileOptions, "test_builtin_local_hash", test_builtin_local_hash, devices=devices)
+add_function_test(TestFuncCompileOptions, "test_policy_diagnostic_lines", test_policy_diagnostic_lines, devices=devices)
+add_function_test(
+    TestFuncCompileOptions,
+    "test_root_policy_diagnostic_lines",
+    test_policy_diagnostic_lines,
+    devices=get_cuda_test_devices(),
+    helper=False,
+)
+add_function_test(
+    TestFuncCompileOptions,
+    "test_rejected_ptx_then_launch",
+    test_rejected_ptx_then_launch,
+    devices=get_cuda_test_devices(),
+)
+add_function_test(
+    TestFuncCompileOptions, "test_constant_params_policy", test_constant_params_policy, devices=get_cuda_test_devices()
+)
+add_function_test(
+    TestFuncCompileOptions, "test_cubin_target_arch", test_cubin_target_arch, devices=get_cuda_test_devices()
+)
 add_function_test(TestFuncCompileOptions, "test_tile_map_function_hash", test_tile_map_function_hash, devices=devices)
 add_function_test(
     TestFuncCompileOptions, "test_aot_policy_artifact", test_aot_policy_artifact, devices=get_cuda_test_devices()

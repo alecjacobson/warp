@@ -739,7 +739,7 @@ WP_API int wp_compile_cpp(
             const bool scope_fuse_fp = scope_index < 0 ? fuse_fp : (fp_scopes[scope_index] & 1) != 0;
             std::string scoped_source;
             if (scope_index >= 0)
-                scoped_source = "#define WP_FP_SCOPE " + std::to_string(fp_scopes[scope_index]) + "\n";
+                scoped_source = "#define WP_FP_SCOPE " + std::to_string(fp_scopes[scope_index]) + "\n#line 1\n";
             scoped_source += cpp_src;
             std::vector<const char*> scope_flags;
             for (const char** flag = clang_flags; *flag; ++flag)

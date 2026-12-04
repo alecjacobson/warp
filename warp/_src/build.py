@@ -94,7 +94,8 @@ def build_cuda(
     if scope_match:
         if llvm_cuda or str(output_path).endswith((".ptx", ".ltoir")):
             raise ValueError("Function-local floating-point options require NVRTC compilation to CUBIN on CUDA")
-        src = src[scope_match.end() :]
+        # Keep the manifest's line so diagnostics match the cached source.
+        src = b"\n" + src[scope_match.end() :]
         scope_inputs = []
         with tempfile.TemporaryDirectory(prefix="wp_fp_", dir=os.path.dirname(output_path)) as scope_dir:
             for scope in map(int, scope_match[1].split(b",")):
@@ -114,7 +115,7 @@ def build_cuda(
                     arch_suffix=arch_suffix,
                     use_precompiled_headers=use_precompiled_headers,
                     extra_include_dirs=extra_include_dirs,
-                    _source=f"#define WP_FP_SCOPE {scope}\n".encode() + src,
+                    _source=f"#define WP_FP_SCOPE {scope}\n".encode() + src[1:],
                 )
                 with open(scope_path, "rb") as scope_file:
                     ptx = scope_file.read()
@@ -127,11 +128,10 @@ def build_cuda(
                     rb"\.visible\s+\.func\s+(?:\([^)]*\)\s*)?(_ZN2wp[\w$]+))\s*\(",
                     ptx,
                 )
-                symbols = [weak or visible for weak, visible in symbols]
-                for symbol in symbols:
-                    ptx = re.sub(
-                        rb"(?<![\w$])" + re.escape(symbol) + rb"(?![\w$])", symbol + f"_fp{scope}".encode(), ptx
-                    )
+                symbols = {weak or visible for weak, visible in symbols}
+                suffix = f"_fp{scope}".encode()
+                replacements = {symbol: symbol + suffix for symbol in symbols}
+                ptx = re.sub(rb"[\w$]+", lambda match, names=replacements: names.get(match[0], match[0]), ptx)
                 scope_inputs.append(ptx + b"\0")
         _scope_inputs = (*_scope_inputs, *scope_inputs)
     cu_path_bytes = cu_path.encode("utf-8")

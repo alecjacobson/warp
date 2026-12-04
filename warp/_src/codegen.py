@@ -1506,6 +1506,14 @@ def resolve_callable_arg_target(adj, arg_node, callable_arg_values=None):
         if callable_func is not None:
             return callable_func
 
+    root = arg_node
+    while isinstance(root, ast.Attribute):
+        root = root.value
+    if isinstance(root, ast.Name) and (root.id in adj.syntax().assigned_name_ids or root.id in adj.arg_types):
+        # Local bindings are discovered from their assignments. Resolving them
+        # against globals would add false dependencies before the first build.
+        return None
+
     callable_func, _ = adj.resolve_static_expression(arg_node, eval_types=False)
     return callable_func
 
@@ -1715,12 +1723,23 @@ def iter_call_callable_arg_targets(adj, func, call_node, callable_arg_values=Non
         return
 
     if func.is_builtin():
-        # Builtins such as tile_map accept function values without wp.Function
-        # annotations. Their targets affect both hashing and module invalidation.
-        for arg_node in (*call_node.args, *(keyword.value for keyword in call_node.keywords)):
-            callable_func = resolve_callable_arg_target(adj, arg_node, callable_arg_values)
-            if isinstance(callable_func, warp._src.context.Function):
-                yield callable_func
+        # Only Callable parameters (for example tile_map's operator) carry
+        # function dependencies. Scalar arguments may shadow builtin names.
+        seen_shapes = set()
+        yielded = set()
+        for candidate in func._callable_overloads:
+            callable_names = tuple(name for name, arg_type in candidate.input_types.items() if arg_type is Callable)
+            shape = (candidate._call_shape, callable_names)
+            if shape in seen_shapes:
+                continue
+            seen_shapes.add(shape)
+            for name, arg_node in bind_call_arg_nodes(candidate, call_node).items():
+                if name not in callable_names:
+                    continue
+                callable_func = resolve_callable_arg_target(adj, arg_node, callable_arg_values)
+                if isinstance(callable_func, warp._src.context.Function) and callable_func not in yielded:
+                    yielded.add(callable_func)
+                    yield callable_func
         return
 
     arg_types, kwarg_types, resolved = resolve_call_arg_types(adj, call_node, callable_arg_values)
@@ -3592,8 +3611,13 @@ class Adjoint:
 
     def validate_fp_call(adj, func):
         """Reject separately compiled callees that cannot inherit a floating-point policy."""
-        if hasattr(adj, "fp_options") and (
-            func.lto_dispatch_func is not None or getattr(func, "_external_builtin_contract", None) is not None
+        # Backend-neutral hashing also visits policies ignored by a target
+        # (notably fast_math on CPU). Validate when building that target.
+        if (
+            adj.builder is not None
+            and adj.builder.target is not None
+            and hasattr(adj, "fp_options")
+            and (func.lto_dispatch_func is not None or getattr(func, "_external_builtin_contract", None) is not None)
         ):
             raise WarpCodegenError(
                 f"Function-local floating-point options cannot override separately compiled builtin '{func.key}'"
