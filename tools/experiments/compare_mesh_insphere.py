@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Time Nick Leaf's split CUDA insphere alongside scalar and cooperative Warp.
+"""Time Nick Leaf's split CUDA predicates alongside split, scalar and cooperative Warp.
 
 Supply a mesh-experiments checkout with primitives/common/pc_predicate_kernels.cuh
 and an NVCC compatible with the selected device. Both implementations start with
@@ -20,12 +20,12 @@ from pathlib import Path
 import numpy as np
 
 import warp as wp
-from tools.experiments.benchmark_predicates import inputs, make_kernels, time_operations, verify_signs
+from tools.experiments.benchmark_predicates import inputs, launch_split, make_kernels, time_operations, verify_signs
 
 
 def benchmark(args, device, native, nvcc_version, nvrtc_version):
-    Sites, Weights, scalar, cooperative, _, _ = make_kernels("insphere")
-    points, weights = inputs("insphere", args.count, args.hard, shape=args.shape)
+    Sites, Weights, scalar, cooperative, enqueue, retry = make_kernels(args.predicate)
+    points, weights = inputs(args.predicate, args.count, args.hard, shape=args.shape)
     sites = wp.array(points, dtype=Sites, device=device)
     powers = wp.array(weights, dtype=Weights, device=device)
     out = wp.empty(args.count, dtype=int, device=device)
@@ -36,8 +36,8 @@ def benchmark(args, device, native, nvcc_version, nvrtc_version):
     workspace = wp.empty(native.split_workspace_bytes(), dtype=wp.uint8, device=device)
     queue = wp.empty(args.count, dtype=wp.uint32, device=device)
     count = wp.empty(1, dtype=wp.uint32, device=device)
-    native.split_insphere.argtypes = [ctypes.c_uint] + [ctypes.c_void_p] * 8
-    native.split_insphere.restype = ctypes.c_int
+    native.split_predicate.argtypes = [ctypes.c_uint] + [ctypes.c_void_p] * 8
+    native.split_predicate.restype = ctypes.c_int
     stream = wp.get_stream(device)
     native_args = (
         args.count,
@@ -52,12 +52,18 @@ def benchmark(args, device, native, nvcc_version, nvrtc_version):
     )
 
     def native_split():
-        status = native.split_insphere(*native_args)
+        status = native.split_predicate(*native_args)
         if status:
             raise RuntimeError(f"mesh-experiments launch failed with CUDA error {status}")
 
     common = {"inputs": [sites, powers, out], "device": device}
-    ops = {"mesh_split": native_split, "warp_scalar": partial(wp.launch, scalar, dim=args.count, **common)}
+    warp_queue = wp.empty_like(out)
+    warp_count = wp.empty(1, dtype=int, device=device)
+    ops = {
+        "mesh_split": native_split,
+        "warp_split": partial(launch_split, enqueue, retry, sites, powers, out, warp_queue, warp_count, device),
+        "warp_scalar": partial(wp.launch, scalar, dim=args.count, **common),
+    }
     for width in (32, 64):
         ops[f"warp_cooperative_{width}"] = partial(
             wp.launch_tiled, cooperative, dim=math.ceil(args.count / width), block_dim=width, **common
@@ -66,23 +72,26 @@ def benchmark(args, device, native, nvcc_version, nvrtc_version):
     ops["warp_scalar"]()
     expected = out.numpy()
     if args.verify:
-        verify_signs("insphere", points, weights, expected)
+        verify_signs(args.predicate, points, weights, expected)
     for name, call in ops.items():
         out.fill_(2)
         call()
         np.testing.assert_array_equal(out.numpy(), expected, err_msg=name)
     queued = int(count.numpy()[0])
+    warp_queued = int(warp_count.numpy()[0])
     ms, speedup = time_operations(ops, "mesh_split", device, args.repeats, shuffle=True, variant_over_baseline=True)
     print(
         json.dumps(
             {
                 "device": device.name,
+                "predicate": args.predicate,
                 "nvrtc_version": nvrtc_version,
                 "nvcc_version": nvcc_version,
                 "calls": args.count,
                 "hard": args.hard,
                 "shape": args.shape,
                 "native_queued": queued,
+                "warp_queued": warp_queued,
                 "repeats": args.repeats,
                 "oracle_checked": args.count if args.verify else 0,
                 "median_us": {name: t * 1000 for name, t in ms.items()},
@@ -95,6 +104,7 @@ def benchmark(args, device, native, nvcc_version, nvrtc_version):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mesh-experiments", type=Path, required=True)
+    parser.add_argument("--predicate", choices=("orient2d", "orient3d", "incircle", "insphere"), default="insphere")
     parser.add_argument("--nvcc", default="nvcc")
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--count", type=int, default=8192)
@@ -120,6 +130,7 @@ def main():
                 "-std=c++17",
                 "-O3",
                 f"-arch=sm_{device.arch}",
+                f"-DWARP_BENCH_PREDICATE={args.predicate}",
                 "--fmad=false",
                 "-Xcompiler=-ffp-contract=off,-fPIC",
                 "--shared",
