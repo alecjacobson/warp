@@ -40,6 +40,9 @@ or passes ``active=False`` for padding. With ``*_slow_expansion_cooperative``,
 all lanes supply the same query and receive the same exact sign. Exact calls accept
 either caller setting for ``fast_math`` and ``fuse_fp``.
 
+Start with scalar calls. For guidance on when to try cooperative calls or a
+separate retry pass, see :doc:`/user_guide/execution_and_performance/geometric_predicates`.
+
 Usage:
     This module must be explicitly imported::
 

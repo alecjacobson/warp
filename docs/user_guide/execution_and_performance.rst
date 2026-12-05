@@ -15,6 +15,8 @@ Guides in this section
   Allocation strategies, memory pools, residency, and cross-device access.
 * :doc:`Profiling <execution_and_performance/profiling>`: Measuring host and
   device work with Warp timers, NVTX, and NVIDIA profiling tools.
+* :doc:`execution_and_performance/geometric_predicates` covers scalar calls,
+  block cooperation, and batching uncertain queries for a second pass.
 * :doc:`Deterministic Execution <execution_and_performance/deterministic_execution>`:
   Reproducibility guarantees, limitations, and performance tradeoffs.
 * :doc:`Reducing Compilation and Startup Time <execution_and_performance/reducing_compilation_and_startup_time>`:
@@ -27,5 +29,6 @@ Guides in this section
    execution_and_performance/concurrency
    execution_and_performance/memory_management
    execution_and_performance/profiling
+   execution_and_performance/geometric_predicates
    execution_and_performance/deterministic_execution
    execution_and_performance/reducing_compilation_and_startup_time

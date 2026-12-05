@@ -392,6 +392,8 @@ For each alternative, the goal is to **demonstrate a concrete robustness gap for
 
 The [Shewchuk Revisited replay](exact-predicate-revisited.md) checks the public APIs against an independent integer oracle and measures all four schedules on the original synthetic and Delaunay call streams.
 
+Use these measurements to document when callers should try each schedule. Callers know whether they need a sign inside the current kernel, whether every lane can participate, and whether they can batch retries. Keep the schedule an explicit caller choice and use representative timings to refine the [caller guidance](../docs/user_guide/execution_and_performance/geometric_predicates.rst).
+
 ### Implementations to compare
 
 | Alternative | Predicates and runs |
