@@ -1,0 +1,44 @@
+.. SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+.. SPDX-License-Identifier: Apache-2.0
+
+Choosing How to Evaluate an Exact Geometric Predicate
+=====================================================
+
+.. currentmodule:: warp.geometry
+
+Start with the scalar call, such as :func:`orient3d` or :func:`insphere`.
+It returns the exact sign for finite inputs and works inside a branch taken by only
+some threads. It is a good default on CPU and for inexpensive GPU tests such as
+:func:`orient2d`. On GPU, cooperative execution is especially worth trying for
+:func:`insphere` and :func:`insphere_weighted`, where even a few expensive
+retries can dominate a kernel.
+
+* **If the kernel needs the sign immediately**, try ``*_cooperative`` when all
+  lanes in a tiled block can reach the call. Each active lane supplies its own
+  query. Padded lanes participate with finite dummy operands and ``active=False``.
+  All lanes help resolve one uncertain query at a time. This favors expensive
+  retries scattered across blocks. When retries cluster, each affected block
+  must finish several queries before any lane can continue the caller's work.
+* **If the caller can consume the signs in a later pass**, run ``*_fast_filter``,
+  keep each certified sign and queue the indices with ``PredicateStatus.UNCERTAIN``.
+  Start with ``*_slow_expansion`` for a one-thread-per-query retry. For expensive
+  retries, try ``*_slow_expansion_cooperative``. Every lane in a tiled block
+  supplies the **same** queued query, and one lane writes its sign back to the
+  original index.
+
+For example, on a Blackwell GPU, 8,192 FP32 :func:`insphere` calls with 82
+scattered retries took 312 µs scalar, 139 µs with an embedded cooperative call
+and 68 µs with cooperative retries in a second pass. At the same retry count
+the cheaper :func:`orient2d` took 10, 11 and 13 µs respectively.
+On an FP64 sphere trace every call needed a retry. Split cooperative was about
+2× faster than scalar for the first 1,024 queries, while scalar was about 3×
+faster for all 8,656 with the same 256 retry blocks.
+See the `per-predicate timings`_ and `Delaunay replay timings`_.
+
+When predicate time matters, compare the scalar call with the schedule your
+kernel can use. Keep the device, stored precision, query order and typical
+batch size the same. Count uncertain queries per block and time the complete
+operation, including queueing, the retry launch and writing signs back.
+
+.. _per-predicate timings: https://github.com/alecjacobson/warp/blob/e71ef6bf6c452a851bd122dc3e1b7c9ba63c6bf0/design/exact-predicate-timings.md#warp-scalar-embedded-cooperative-and-two-pass-batches
+.. _Delaunay replay timings: https://github.com/alecjacobson/warp/blob/e71ef6bf6c452a851bd122dc3e1b7c9ba63c6bf0/design/exact-predicate-revisited.md#timing-the-original-call-streams
