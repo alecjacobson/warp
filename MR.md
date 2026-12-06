@@ -188,6 +188,14 @@ This campaign uses the final array-based query at `5c1b37879`, with benchmark-on
 
 The [benchmark report](design/sign-normal-parity-benchmark.md) includes the [six-panel figure](design/sign-normal-parity-benchmark.svg), per-mesh data, repeatability, validity, controlled sweeps, CPU counters, and reproduction commands.
 
+### Newton call sites and kernel comparison
+
+Newton at `45916101008ed9c39637c09f84c911bcfd506465` already selects parity for watertight runtime meshes and normal for open meshes. Normal also supports explicit normal-based SDF baking; the default bake uses parity or winding. Replacing normal with parity is generally not a valid optimization for its open-surface semantics.
+
+On four synthetic geometries at two resolutions, topology signing is fastest in all **104 Newton kernel cases**, repeated independently with the same result. For the open meshes where runtime normal is currently selected, aggregate speedups over normal are **1.38× for particle contacts**, **1.05× for the full-surface vertex pass**, and **1.43× for mesh distance/gradient sampling**. Parity takes 1.49×, 1.27×, and 1.61× as long as normal in those respective groups. Coarse SDF grid sampling reverses the normal/parity ordering; topology remains faster than both.
+
+These are kernel timings with controlled inputs, not whole-simulation speedups. Newton's geometric watertightness check does not guarantee the shared indexed connectivity required by topology signing, and integration must retain its open-boundary corrections. The [Newton report](design/newton-mesh-sign-benchmark.md) records call sites, closed-mesh controls, numerical differences, integration constraints, and the [208-row timing table](design/newton-mesh-sign-timings.csv). No Newton production source is changed.
+
 ### Related-code audit and other checks
 
 - Initial implementation: all 84 CPU/CUDA geometry tests passed across mesh queries, mesh operations, and triangle adjacency. Final array API: all 15 focused tests passed. Coverage includes face/edge/vertex selection, closed and boundary fans, thin and collapsed faces, strict query radii, missing adjacency, undefined normals, empty meshes, gradients, and captured refits with index and position edits.
