@@ -413,7 +413,7 @@ def test_clustered_block(test, device):
     diagonal = np.concatenate((np.ones(5), np.arange(2.0, n - 3.0)))
     state = eigen.LOBPCG(_array(diagonal, device), k, block_size=48, maxiter=150)
     _check(test, state.prepare()(), diagonal, diagonal[:k], tolerance=1e-6)
-    if device.is_cuda and device.arch == 89:
+    if device.is_cuda and device.arch == 89 and wp.is_conditional_graph_supported():
         test.assertIsNotNone(state._core._second_whitening_usage)
         test.assertGreater(int(state._core._second_whitening_usage.numpy()[0]), 0)
 
