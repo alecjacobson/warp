@@ -273,10 +273,10 @@ def test_topology_sign_refit(test, device):
     actual_adjacency = wp.empty(len(mesh.indices), dtype=int, device=device)
     wp.launch(read_adjacency_kernel, len(mesh.indices), inputs=[mesh.id, actual_adjacency], device=device)
     original_adjacency = actual_adjacency.numpy().copy()
-    with wp.ScopedCapture(device=device) as topology_capture:
+    with wp.ScopedCapture(device=device, apic=True) as topology_capture:
         mesh.refit(rebuild_topology=True)
         wp.launch(topology_query_kernel, 2, inputs=[mesh.id, positions, 10.0, valid, signs, closest], device=device)
-    with wp.ScopedCapture(device=device) as points_capture:
+    with wp.ScopedCapture(device=device, apic=True) as points_capture:
         mesh.refit()
 
     # Stage index edits to make an unintended adjacency rebuild observable.
@@ -305,6 +305,9 @@ def test_topology_sign_refit(test, device):
     np.testing.assert_array_equal(actual_adjacency.numpy(), expected_adjacency)
     mesh.points = wp.array(mesh.points.numpy() + np.array([3, 0, 0]), dtype=wp.vec3, device=device)
     np.testing.assert_array_equal(query_mesh(mesh, positions.numpy())[1], [1.0, 1.0])
+    with tempfile.TemporaryDirectory() as directory:
+        with test.assertRaisesRegex(RuntimeError, r"wp\.Mesh\.refit\(\)"):
+            wp.capture_save(topology_capture.graph, str(Path(directory) / "refit"))
 
 
 def test_topology_sign_thin_and_radius(test, device):
@@ -383,21 +386,6 @@ def test_topology_sign_diagnostics(test, device):
     np.testing.assert_array_equal(query_mesh(empty, [[0, 0, 1]])[0], 0)
 
 
-def test_topology_sign_save_rejection(test, device):
-    """Reject serialization that would lose mesh adjacency."""
-    mesh = make_tetrahedron(device)
-    positions = wp.array([[0.1, 0.1, 0.1]], dtype=wp.vec3, device=device)
-    valid = wp.empty(1, dtype=int, device=device)
-    signs = wp.empty(1, device=device)
-    closest = wp.empty(1, dtype=wp.vec3, device=device)
-    wp.launch(topology_query_kernel, 1, inputs=[mesh.id, positions, 10.0, valid, signs, closest], device=device)
-    with wp.ScopedCapture(device=device, apic=True, force_module_load=False) as capture:
-        wp.launch(topology_query_kernel, 1, inputs=[mesh.id, positions, 10.0, valid, signs, closest], device=device)
-    with tempfile.TemporaryDirectory() as temporary_directory:
-        with test.assertRaisesRegex(RuntimeError, "capture_save does not support meshes with triangle adjacency"):
-            wp.capture_save(capture.graph, str(Path(temporary_directory) / "topology"))
-
-
 class TestMeshQueryPointTopology(unittest.TestCase):
     def test_pseudonormal_callback_cache(self):
         """Invalidate cached queries when only their pseudonormal callback changes."""
@@ -446,7 +434,6 @@ for test_function in (
     test_topology_sign_thin_and_radius,
     test_topology_sign_gradient,
     test_topology_sign_diagnostics,
-    test_topology_sign_save_rejection,
 ):
     add_function_test(
         TestMeshQueryPointTopology,

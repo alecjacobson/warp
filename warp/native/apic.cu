@@ -124,11 +124,6 @@ bool wp_apic_register_mesh(APICState* state, uint64_t mesh_id)
         return rid;
     };
 
-    if (mesh.triangle_neighbors.data) {
-        wp::set_error_string("Warp APIC error: capture_save does not support meshes with triangle adjacency");
-        return false;
-    }
-
     uint64_t points_size = mesh.num_points * sizeof(wp::vec3);
     uint64_t indices_size = mesh.num_tris * (3 * sizeof(int));
 
@@ -142,6 +137,12 @@ bool wp_apic_register_mesh(APICState* state, uint64_t mesh_id)
         uint64_t vel_size = mesh.num_points * sizeof(wp::vec3);
         velocities_region_id
             = register_region(reinterpret_cast<uint64_t>(mesh.velocities.data), vel_size, sizeof(wp::vec3));
+    }
+
+    uint32_t triangle_neighbors_region_id = 0;
+    if (mesh.triangle_neighbors.data) {
+        triangle_neighbors_region_id
+            = register_region(reinterpret_cast<uint64_t>(mesh.triangle_neighbors.data), indices_size, sizeof(int));
     }
 
     // A D2H snapshot of one of the mesh arrays failed; abort before recording the
@@ -159,6 +160,7 @@ bool wp_apic_register_mesh(APICState* state, uint64_t mesh_id)
     rec.indices_region_id = indices_region_id;
     rec.velocities_region_id = velocities_region_id;
     rec.original_ptr = mesh_id;
+    rec.triangle_neighbors_region_id = triangle_neighbors_region_id;
 
     state->mesh_records.push_back(rec);
     return true;

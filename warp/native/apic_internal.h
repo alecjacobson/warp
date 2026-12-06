@@ -776,7 +776,7 @@ std::string apic_sha256_hex(const uint8_t* data, size_t size);
 
 // .wrp parsers (apic.cpp). Metadata and memory populate graph fields;
 // operations are copied for validation before being attached to a graph.
-bool apic_parse_metadata(const uint8_t* data, size_t size, APICGraph* graph);
+bool apic_parse_metadata(const uint8_t* data, size_t size, APICGraph* graph, uint32_t format_version);
 bool apic_parse_operations(
     const uint8_t* data, size_t size, uint32_t& operation_count, std::vector<uint8_t>& operation_stream
 );

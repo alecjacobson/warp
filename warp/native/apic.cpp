@@ -1396,11 +1396,6 @@ bool apic_register_cpu_mesh(APICState* state, uint64_t mesh_id)
         return false;
     }
 
-    if (mesh.triangle_neighbors.data) {
-        wp::set_error_string("Warp APIC error: capture_save does not support meshes with triangle adjacency");
-        return false;
-    }
-
     uint64_t points_size = mesh.num_points * sizeof(wp::vec3);
     uint64_t indices_size = mesh.num_tris * (3 * sizeof(int));
 
@@ -1423,6 +1418,16 @@ bool apic_register_cpu_mesh(APICState* state, uint64_t mesh_id)
         wp_apic_register_memory_region(state, velocities_region_id, vel_size, sizeof(wp::vec3), mesh.velocities.data);
     }
 
+    uint32_t triangle_neighbors_region_id = 0;
+    if (mesh.triangle_neighbors.data) {
+        triangle_neighbors_region_id = wp_apic_register_memory_region_by_ptr(
+            state, reinterpret_cast<uint64_t>(mesh.triangle_neighbors.data), indices_size, sizeof(int)
+        );
+        wp_apic_register_memory_region(
+            state, triangle_neighbors_region_id, indices_size, sizeof(int), mesh.triangle_neighbors.data
+        );
+    }
+
     APICMeshRecord rec = {};
     rec.num_points = mesh.num_points;
     rec.num_tris = mesh.num_tris;
@@ -1433,6 +1438,7 @@ bool apic_register_cpu_mesh(APICState* state, uint64_t mesh_id)
     rec.indices_region_id = indices_region_id;
     rec.velocities_region_id = velocities_region_id;
     rec.original_ptr = mesh_id;
+    rec.triangle_neighbors_region_id = triangle_neighbors_region_id;
 
     state->mesh_records.push_back(rec);
     return true;
@@ -1757,7 +1763,7 @@ static const char* apic_validate_module(const APICModule& mod, APICDeviceType de
     return nullptr;
 }
 
-bool apic_parse_metadata(const uint8_t* data, size_t size, APICGraph* graph)
+bool apic_parse_metadata(const uint8_t* data, size_t size, APICGraph* graph, uint32_t format_version)
 {
     if (!data || !graph)
         return false;
@@ -1776,9 +1782,9 @@ bool apic_parse_metadata(const uint8_t* data, size_t size, APICGraph* graph)
         wp::set_error_string("Warp APIC error: Invalid APIC metadata header");
         return false;
     }
-    if (version != APIC_FORMAT_VERSION) {
+    if (version != format_version) {
         wp::set_error_string(
-            "Warp APIC error: APIC metadata version %u does not match loader version %u", version, APIC_FORMAT_VERSION
+            "Warp APIC error: APIC metadata version %u does not match WRP header version %u", version, format_version
         );
         return false;
     }
@@ -1864,8 +1870,9 @@ bool apic_parse_metadata(const uint8_t* data, size_t size, APICGraph* graph)
     }
 
     for (uint32_t i = 0; i < num_meshes; i++) {
-        APICMeshRecord rec;
-        if (!reader.read_bytes(&rec, sizeof(rec))) {
+        APICMeshRecord rec = {};
+        const size_t record_size = version >= 21 ? sizeof(rec) : offsetof(APICMeshRecord, triangle_neighbors_region_id);
+        if (!reader.read_bytes(&rec, record_size)) {
             wp::set_error_string("Warp APIC error: Invalid APIC mesh record %u", i);
             return false;
         }
@@ -1963,6 +1970,10 @@ bool apic_parse_memory_regions(const uint8_t* data, size_t size, APICGraph* grap
 bool apic_create_meshes(APICGraph* graph)
 {
     for (const APICMeshRecord& rec : graph->mesh_records) {
+        if (rec.num_points < 0 || rec.num_tris < 0 || rec.num_tris > INT_MAX / 3) {
+            wp::set_error_string("Warp APIC error: invalid mesh vertex or triangle count");
+            return false;
+        }
         auto points_it = graph->regions.find(rec.points_region_id);
         auto indices_it = graph->regions.find(rec.indices_region_id);
 
@@ -1998,16 +2009,34 @@ bool apic_create_meshes(APICGraph* graph)
             }
         }
 
+        wp::array_t<int> triangle_neighbors = {};
+        if (rec.triangle_neighbors_region_id != 0) {
+            const size_t neighbors_size = size_t(rec.num_tris) * 3 * sizeof(int);
+            const auto neighbors_it = graph->regions.find(rec.triangle_neighbors_region_id);
+            if (neighbors_it == graph->regions.end() || !neighbors_it->second.ptr
+                || neighbors_it->second.size < neighbors_size || !neighbors_it->second.has_initial_data) {
+                wp::set_error_string(
+                    "Warp APIC error: mesh triangle adjacency region %u is missing, undersized, or uninitialized",
+                    rec.triangle_neighbors_region_id
+                );
+                return false;
+            }
+            triangle_neighbors.data = static_cast<int*>(neighbors_it->second.ptr);
+            triangle_neighbors.shape[0] = rec.num_tris * 3;
+            triangle_neighbors.strides[0] = sizeof(int);
+            triangle_neighbors.ndim = 1;
+        }
+
         uint64_t new_mesh_id;
         if (graph->device_type == APIC_DEVICE_CPU) {
             new_mesh_id = wp_mesh_create_host(
                 points, velocities, indices, rec.num_points, rec.num_tris, rec.support_winding_number,
-                rec.bvh_constructor, nullptr, rec.bvh_leaf_size, wp::array_t<int>()
+                rec.bvh_constructor, nullptr, rec.bvh_leaf_size, triangle_neighbors
             );
         } else {
             new_mesh_id = wp_mesh_create_device(
                 graph->cuda_context, points, velocities, indices, rec.num_points, rec.num_tris,
-                rec.support_winding_number, rec.bvh_constructor, nullptr, rec.bvh_leaf_size, wp::array_t<int>()
+                rec.support_winding_number, rec.bvh_constructor, nullptr, rec.bvh_leaf_size, triangle_neighbors
             );
         }
 
@@ -4514,7 +4543,7 @@ static APICGraph* apic_load_graph_from_image(
     graph->device_type = static_cast<APICDeviceType>(device_type);
 
     // apic_parse_metadata sets a specific error string on failure.
-    if (metadata_ptr && metadata_size > 0 && !apic_parse_metadata(metadata_ptr, metadata_size, graph)) {
+    if (metadata_ptr && metadata_size > 0 && !apic_parse_metadata(metadata_ptr, metadata_size, graph, header.version)) {
         delete graph;
         return nullptr;
     }

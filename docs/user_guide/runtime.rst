@@ -2038,13 +2038,16 @@ Important CPU graph behavior and current limitations:
   the sparse status during a live CUDA graph capture (it requires a device-to-host
   readback) or during CPU graph capture (a recorded status update is applied only
   on replay). Read the status after replay instead.
+- :meth:`wp.Mesh.refit() <warp.Mesh.refit>` supports in-process CPU and CUDA graph
+  replay. :func:`wp.capture_save() <warp.capture_save>` rejects graphs containing
+  mesh refits or assignments to :attr:`Mesh.points <warp.Mesh.points>` or
+  :attr:`Mesh.velocities <warp.Mesh.velocities>`. Queries against a mesh prepared
+  before capture can be saved, including meshes with triangle adjacency.
 - :meth:`wp.Bvh.refit() <warp.Bvh.refit>`,
-  :meth:`wp.Bvh.rebuild() <warp.Bvh.rebuild>`, :meth:`wp.Mesh.refit() <warp.Mesh.refit>`,
-  assignments to :attr:`Mesh.points <warp.Mesh.points>` or
-  :attr:`Mesh.velocities <warp.Mesh.velocities>`, :meth:`wp.Volume.rebuild() <warp.Volume.rebuild>`,
+  :meth:`wp.Bvh.rebuild() <warp.Bvh.rebuild>`, :meth:`wp.Volume.rebuild() <warp.Volume.rebuild>`,
   :meth:`Volume.get_tiles() <warp.Volume.get_tiles>`, and
   :meth:`Volume.get_voxels() <warp.Volume.get_voxels>` have APIC records only for live
-  CPU graphs. Their BVH, mesh, or volume handle is process-local, so
+  CPU graphs. Their BVH or volume handle is process-local, so
   :func:`wp.capture_save() <warp.capture_save>` rejects a graph that records
   any of these operations.
 - Recorded operations take effect only when the graph is launched. For example,
@@ -2080,9 +2083,10 @@ API Capture: Saving and Loading Graphs
     :func:`wp.capture_save() <warp.capture_save>` / :func:`wp.capture_load() <warp.capture_load>`
     surface, the C ``wp_apic_*`` API, and the recorded operation set are all
     subject to change without a formal deprecation cycle. The writer and loader
-    must use the same Warp version. The current writer and reader use format
-    version 20, which adds records for strided and indexed array fills.
-    Recapture graphs saved with earlier formats.
+    must use the same Warp version. The writer emits format version 21, which
+    adds mesh triangle adjacency. The reader accepts versions 20 and 21;
+    version 20 meshes load without adjacency. Recapture graphs saved with
+    earlier formats. Loading a version 21 file requires an updated loader.
 
 The APIC operation stream lets Warp serialize a supported captured graph to
 disk and load it back later from another Python program or a standalone C++
@@ -2566,6 +2570,10 @@ options, controls, and platform-specific notes.
 Current limitations of API Capture:
 
 - Only :class:`wp.Mesh <warp.Mesh>` object handles are serialized.
+  Mesh triangle adjacency is saved and restored when present, so queries using
+  :func:`wp.mesh_query_point_sign_normal_with_topology() <warp.mesh_query_point_sign_normal_with_topology>`
+  can replay after loading. Refits and assignments to mesh points or velocities
+  inside the captured graph cannot be saved on either CPU or CUDA.
   Serialization of :class:`wp.Volume <warp.Volume>`, :class:`wp.Bvh <warp.Bvh>`, and
   :class:`wp.HashGrid <warp.HashGrid>` resources is not yet supported.
   Passing a nonzero ID for one of these resources as a scalar ``wp.handle`` argument
@@ -2743,6 +2751,10 @@ constructing the mesh. The closest-point query then gathers only the faces
 incident to its selected face, edge, or vertex, without a geometric epsilon.
 Normals and corner angles are computed at query time. Consistent orientation
 and a closed, nonintersecting surface are required for inside/outside signs.
+Captured queries support :func:`wp.capture_save() <warp.capture_save>` and
+:func:`wp.capture_load() <warp.capture_load>` on CPU and CUDA; stored adjacency
+is restored with the mesh. Prepare and refit the mesh before capture when the
+graph needs to be serialized.
 
 .. testcode::
 

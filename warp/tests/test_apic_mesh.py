@@ -25,6 +25,7 @@ from warp.tests.unittest_utils import (
 
 # On-disk record used to construct malformed relocations for loader validation.
 _WRP_HANDLE_LOCATION = struct.Struct("<IQQQ")  # region ID, byte offset, byte stride, element count
+_WRP_MESH_RECORD = struct.Struct("<iiBBHIIIQII")
 
 
 def create_unit_cube_mesh(device):
@@ -110,6 +111,18 @@ def create_tetrahedron_mesh(device):
 # ---------------------------------------------------------------------------
 # Kernels
 # ---------------------------------------------------------------------------
+
+
+@wp.kernel
+def mesh_topology_query_kernel(mesh_id: wp.handle, points: wp.array[wp.vec3], results: wp.array2d[float]):
+    tid = wp.tid()
+    query = wp.mesh_query_point_sign_normal_with_topology(mesh_id, points[tid], 10.0)
+    results[tid, 0] = float(query.result)
+    results[tid, 1] = query.sign
+    if query.result:
+        closest = wp.mesh_eval_position(mesh_id, query.face, query.u, query.v)
+        for axis in range(3):
+            results[tid, axis + 2] = closest[axis]
 
 
 @wp.kernel
@@ -277,10 +290,39 @@ def replay_in_new_process(test, device, graph_path, name, shape):
     result_path = graph_path + "_result.npy"
     shape_arg = ",".join(str(dim) for dim in shape)
     result = run_python_subprocess(
-        _REPLAY_SCRIPT, graph_path, str(device), name, shape_arg, result_path, hide_gpu=device.is_cpu
+        _REPLAY_SCRIPT, graph_path, str(device), name, shape_arg, result_path, hide_gpu=device.is_cpu, timeout=60
     )
     test.assertEqual(result.returncode, 0, result.stdout + result.stderr)
     return np.load(result_path)
+
+
+def test_apic_mesh_topology_query(test, device):
+    """Restore adjacency and face, edge, and vertex signs without the original mesh."""
+    mesh = wp.Mesh(
+        wp.array([[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1]], dtype=wp.vec3, device=device),
+        wp.array([0, 2, 1, 0, 3, 2, 0, 1, 3, 1, 2, 3], dtype=int, device=device),
+        support_sign_normal_with_topology=True,
+    )
+    positions = wp.array(
+        [[0.1, 0.2, 0.3], [-0.2, 0.2, 0.2], [-0.2, -0.2, 0.2], [-0.2, -0.2, -0.2], [1.15, 1.2, 2.1]],
+        dtype=wp.vec3,
+        device=device,
+    )
+    results = wp.zeros((len(positions), 5), device=device)
+    wp.launch(mesh_topology_query_kernel, len(positions), inputs=[mesh.id, positions, results], device=device)
+    expected = results.numpy().copy()
+    np.testing.assert_array_equal(expected[:, 0], 1)
+    np.testing.assert_array_equal(expected[:, 1], [-1, 1, 1, 1, 1])
+    np.testing.assert_allclose(expected[1:4, 2:], [[0, 0.2, 0.2], [0, 0, 0.2], [0, 0, 0]], atol=1e-7)
+
+    with wp.ScopedCapture(device=device, apic=True, force_module_load=False) as capture:
+        wp.launch(mesh_topology_query_kernel, len(positions), inputs=[mesh.id, positions, results], device=device)
+    results.zero_()
+    with tempfile.TemporaryDirectory() as tmpdir:
+        path = os.path.join(tmpdir, "topology")
+        wp.capture_save(capture.graph, path, inputs={"positions": positions}, outputs={"results": results})
+        actual = replay_in_new_process(test, device, path, "results", expected.shape)
+        np.testing.assert_allclose(actual, expected, atol=1e-6)
 
 
 def test_apic_mesh_query_point(test, device):
@@ -773,6 +815,64 @@ def test_apic_multiple_meshes(test, device):
 
 
 class TestApicMesh(unittest.TestCase):
+    def test_mesh_adjacency_region_validation(self):
+        """Reject missing or undersized adjacency before creating a loaded mesh."""
+        from warp.tests.test_apic import _read_apic_section, _replace_apic_section  # noqa: PLC0415
+
+        mesh = wp.Mesh(
+            wp.array([[0, 0, 0], [1, 0, 0], [0, 1, 0]], dtype=wp.vec3, device="cpu"),
+            wp.array([0, 1, 2], dtype=int, device="cpu"),
+            support_sign_normal_with_topology=True,
+        )
+        positions = wp.array([[0, 0, 1]], dtype=wp.vec3, device="cpu")
+        results = wp.zeros((1, 5), device="cpu")
+        small = wp.zeros(1, dtype=int, device="cpu")
+        wp.load_module(device="cpu")
+        with wp.ScopedCapture(device="cpu", apic=True, force_module_load=False) as capture:
+            wp.launch(mesh_topology_query_kernel, 1, inputs=[mesh.id, positions, results], device="cpu")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = os.path.join(tmpdir, "invalid_adjacency.wrp")
+            wp.capture_save(capture.graph, path, outputs={"small": small})
+            metadata = _read_apic_section(path, 1)
+            # One binding precedes the only mesh record; there are no handle arrays.
+            mesh_offset = len(metadata) - _WRP_MESH_RECORD.size
+            small_region = struct.unpack_from("<I", metadata, mesh_offset - 4)[0]
+            for region in (0xFFFFFFFE, small_region):
+                with self.subTest(region=region):
+                    struct.pack_into("<I", metadata, mesh_offset + 32, region)
+                    _replace_apic_section(path, 1, metadata)
+                    with self.assertRaisesRegex(RuntimeError, "mesh triangle adjacency region.*missing, undersized"):
+                        wp.capture_load(path, device="cpu")
+
+    def test_mesh_previous_format(self):
+        """Load the previous mesh record layout without an adjacency buffer."""
+        from warp.tests.test_apic import _read_apic_section, _replace_apic_section  # noqa: PLC0415
+
+        mesh = create_unit_cube_mesh("cpu")
+        positions = wp.array([[1, 0, 0]], dtype=wp.vec3, device="cpu")
+        closest = wp.zeros(1, dtype=wp.vec3, device="cpu")
+        distances = wp.zeros(1, device="cpu")
+        faces = wp.zeros(1, dtype=int, device="cpu")
+        wp.load_module(device="cpu")
+        with wp.ScopedCapture(device="cpu", apic=True, force_module_load=False) as capture:
+            wp.launch(mesh_query_point_kernel, 1, inputs=[mesh.id, positions, closest, distances, faces], device="cpu")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = os.path.join(tmpdir, "previous.wrp")
+            wp.capture_save(capture.graph, path, outputs={"distances": distances})
+            metadata = _read_apic_section(path, 1)
+            self.assertEqual(_WRP_MESH_RECORD.unpack_from(metadata, len(metadata) - _WRP_MESH_RECORD.size)[-2], 0)
+            # The previous format ends the last mesh record at original_ptr.
+            metadata = metadata[:-8]
+            struct.pack_into("<I", metadata, 0, 20)
+            _replace_apic_section(path, 1, metadata)
+            with open(path, "r+b") as wrp_file:
+                wrp_file.seek(4)
+                wrp_file.write(struct.pack("<I", 20))
+            loaded = wp.capture_load(path, device="cpu")
+            wp.capture_launch(loaded)
+            loaded.get_param("distances", distances)
+            np.testing.assert_allclose(distances.numpy(), [0.5])
+
     def test_save_numpy_handle_alias_preserves_integers(self):
         """Only slots exposed as handles may change when overlapping views are restored."""
         mesh = create_unit_cube_mesh("cpu")
@@ -930,6 +1030,7 @@ class TestApicMesh(unittest.TestCase):
 # Register the replay tests on CPU and CUDA devices.
 devices = get_test_devices_with_cuda_graph_module_load()
 
+add_function_test(TestApicMesh, "test_apic_mesh_topology_query", test_apic_mesh_topology_query, devices=devices)
 add_function_test(TestApicMesh, "test_apic_mesh_query_point", test_apic_mesh_query_point, devices=devices)
 add_function_test(TestApicMesh, "test_apic_mesh_query_ray", test_apic_mesh_query_ray, devices=devices)
 add_function_test(TestApicMesh, "test_apic_mesh_eval_position", test_apic_mesh_eval_position, devices=devices)

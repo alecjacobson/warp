@@ -10,9 +10,9 @@
 // APIC Format Constants
 // =============================================================================
 
-#define APIC_FORMAT_VERSION 20
-// The loader also requires the producing Warp version, so require recapture
-// rather than decode older layouts.
+#define APIC_FORMAT_VERSION 21
+// The loader also requires the producing Warp version. The previous mesh
+// record layout remains readable without triangle adjacency.
 #define APIC_MIN_SUPPORTED_FORMAT_VERSION 20
 #define APIC_UNSIGNED_LAUNCH_BOUNDS_VERSION 16
 #define APIC_MAGIC "WRP1"
@@ -184,7 +184,11 @@ struct APICMeshRecord {
     uint32_t indices_region_id;
     uint32_t velocities_region_id;  // 0 if absent
     uint64_t original_ptr;
-};  // 32 bytes
+    uint32_t triangle_neighbors_region_id;  // 0 if absent; added in format 21
+    uint32_t _reserved;
+};  // 40 bytes
+static_assert(offsetof(APICMeshRecord, triangle_neighbors_region_id) == 32, "Preserve the format 20 mesh prefix");
+static_assert(sizeof(APICMeshRecord) == 40, "APICMeshRecord must remain 40 bytes");
 
 // =============================================================================
 // Operation Records

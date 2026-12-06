@@ -699,8 +699,15 @@ class TestApic(unittest.TestCase):
                 serialized_version = _APIC_UINT32.unpack(wrp_file.read(_APIC_UINT32.size))[0]
                 self.assertEqual(serialized_version, _APIC_FORMAT_VERSION)
                 wrp_file.seek(4)
-                wrp_file.write(_APIC_UINT32.pack(serialized_version - 1))
+                wrp_file.write(_APIC_UINT32.pack(_APIC_MIN_SUPPORTED_FORMAT_VERSION - 1))
             _assert_apic_load_rejected(self, format_path, device, r"Unsupported WRP version")
+
+            metadata_path = os.path.join(tmpdir, "metadata_version")
+            _save_apic_memory_validation_graph(metadata_path, device)
+            metadata = _read_apic_section(metadata_path + ".wrp", _APIC_SECTION_METADATA)
+            _APIC_UINT32.pack_into(metadata, 0, _APIC_MIN_SUPPORTED_FORMAT_VERSION)
+            _replace_apic_section(metadata_path + ".wrp", _APIC_SECTION_METADATA, metadata)
+            _assert_apic_load_rejected(self, metadata_path, device, r"metadata version.*WRP header version")
 
             warp_path = os.path.join(tmpdir, "warp_version")
             _save_apic_memory_validation_graph(warp_path, device)
@@ -1271,7 +1278,8 @@ def _mock_apic_cuda_export_graph(modules):
 _APIC_SECTION_METADATA = 1
 _APIC_SECTION_MEMORY = 2
 _APIC_SECTION_OPERATIONS = 3
-_APIC_FORMAT_VERSION = 20
+_APIC_FORMAT_VERSION = 21
+_APIC_MIN_SUPPORTED_FORMAT_VERSION = 20
 
 # These layouts mirror the packed structs in warp/native/apic_types.h. "<"
 # selects little-endian standard sizes without implicit alignment; "4s", "i",
@@ -7365,19 +7373,19 @@ add_function_test(
     TestApic,
     "test_capture_with_mesh_refit_save_rejected",
     test_capture_with_mesh_refit_save_rejected,
-    devices=[d for d in devices if d.is_cpu],
+    devices=devices,
 )
 add_function_test(
     TestApic,
     "test_capture_with_mesh_points_save_rejected",
     test_capture_with_mesh_points_save_rejected,
-    devices=[d for d in devices if d.is_cpu],
+    devices=devices,
 )
 add_function_test(
     TestApic,
     "test_capture_with_mesh_velocities_save_rejected",
     test_capture_with_mesh_velocities_save_rejected,
-    devices=[d for d in devices if d.is_cpu],
+    devices=devices,
 )
 add_function_test(
     TestApic,
