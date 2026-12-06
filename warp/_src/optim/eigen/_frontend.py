@@ -167,6 +167,9 @@ class EigenResult:
     def check(self):
         """Synchronize and raise if the requested eigenpairs were not accepted.
 
+        The wait covers work on Warp's own CUDA streams. Synchronize a caller-supplied
+        nonblocking stream before calling this method if the solve ran on it.
+
         Returns:
             This result after confirming that all requested pairs converged.
         """
@@ -289,6 +292,7 @@ class EigenSolverState:
             raise RuntimeError("Prepare eigen state outside capture")
         if self._prepared:
             return self
+        self._stream_order.acquire(self.device)
         core = self._core
         if self.device.is_cuda:
             if (
@@ -386,7 +390,8 @@ class EigenSolverState:
             raise RuntimeError("CPU eigen execution is eager; CPU graph capture is not supported")
         self._stream_order.acquire(self.device)
         if self.device.is_cuda:
-            if self.device.is_capturing:
+            # A capture on another stream of this device does not record this call.
+            if self.device.stream.is_capturing:
                 self._record()
             else:
                 wp.capture_launch(self._graph)

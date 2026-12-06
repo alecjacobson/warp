@@ -226,6 +226,26 @@ def test_shared_memory_limit(test, device):
         _check(test, result, diagonal, [1.0, 2.0, 3.0])
 
 
+def test_stream_ordering(test, device):
+    """Order construction, preparation and solves issued from different streams."""
+    diagonal = np.arange(1.0, 25.0)
+    first, second, third = wp.Stream(device), wp.Stream(device), wp.Stream(device)
+    with wp.ScopedStream(first, sync_enter=False, sync_exit=False):
+        state = eigen.LOBPCG(_array(diagonal, device), 3, maxiter=100)
+    with wp.ScopedStream(second, sync_enter=False, sync_exit=False):
+        state.prepare()
+    test.assertIs(state._stream_order.last, second)
+    with wp.ScopedStream(third, sync_enter=False, sync_exit=False):
+        result = state()
+    test.assertIs(state._stream_order.last, third)
+    _check(test, result, diagonal, [1.0, 2.0, 3.0])
+    # A capture on another stream does not record a solve issued on this one.
+    with wp.ScopedCapture(device=device, stream=first, force_module_load=False):
+        with patch.object(state, "_record", side_effect=AssertionError("Unexpected recording")):
+            result = state()
+    _check(test, result, diagonal, [1.0, 2.0, 3.0])
+
+
 def test_inner_failure_and_reset(test, device):
     """Report an inaccurate inverse and clear its failure after a value update."""
     diagonal = np.arange(1.0, 17.0)
@@ -416,7 +436,7 @@ add_function_test(
     TestEigen, "test_prepared_inverse_warmup", test_prepared_inverse_warmup, devices=get_cuda_test_devices()
 )
 add_function_test(TestEigen, "test_graph_reuse", test_graph_reuse, devices=get_cuda_test_devices())
-for test_function in (test_capture_without_conditional_nodes, test_shared_memory_limit):
+for test_function in (test_capture_without_conditional_nodes, test_shared_memory_limit, test_stream_ordering):
     add_function_test(TestEigen, test_function.__name__, test_function, devices=get_cuda_test_devices())
 
 if __name__ == "__main__":
