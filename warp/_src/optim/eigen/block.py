@@ -579,6 +579,7 @@ class BlockLOBPCG:
             branch._second_whitener = None
             if (
                 self.device.is_cuda
+                and wp.is_conditional_graph_supported()
                 and (architectures is None or self.device.arch in architectures)
                 and minimum <= branch.su.shape[0] <= 512
             ):
@@ -612,6 +613,7 @@ class BlockLOBPCG:
             if (
                 enabled
                 and self.device.is_cuda
+                and wp.is_conditional_graph_supported()
                 and (architectures is None or self.device.arch in architectures)
                 and minimum <= branch.su.shape[0] <= 512
             ):

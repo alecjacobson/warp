@@ -125,7 +125,7 @@ class ActiveSearch:
             device=owner.device,
         )
         owner.preconditioner.apply(owner.r, self.correction)
-        if wp.get_stream(owner.device).is_capturing:
+        if owner.device.is_cuda and wp.get_stream(owner.device).is_capturing:
             for i, flag in enumerate(self.conditions):
                 wp.capture_if(flag, lambda i=i: self.step_bucket(self.buckets[i], i))
         else:

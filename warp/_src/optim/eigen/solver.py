@@ -127,7 +127,9 @@ class ProjectedState:
             )
 
     def _diagonalize_projected(self):
-        if not self.device.is_cuda or self.m % 2:
+        # The shared kernel keeps two (m, m) tiles and two length-m tiles of float64 in shared memory.
+        shared_fits = 16 * self.m * (self.m + 1) + 1024 <= self.device.max_shared_memory_per_block
+        if not self.device.is_cuda or self.m % 2 or (self._global_jacobi is None and self.m <= 64 and not shared_fits):
             wp.launch(
                 K.jacobi,
                 1,
@@ -402,10 +404,10 @@ class KrylovSchur(ProjectedState):
             )
             self._orthogonalize_column(j, False)
 
-        if self.device.is_cuda and wp.get_stream(self.device).is_capturing:
+        if self.device.is_cuda and wp.get_stream(self.device).is_capturing and wp.is_conditional_graph_supported():
             wp.capture_if(self.breakdown, recover)
         else:
-            # Eager execution also keeps the decision on device.
+            # Eager execution and captures without conditional nodes keep the decision on device.
             self._recover_eager(j)
         wp.launch(K.basis_scale, self.n, [self.q, self.norm, j], device=self.device)
 

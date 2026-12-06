@@ -31,6 +31,7 @@ class RowsOperator:
     def __init__(self, source, capacity, *, allow_columns=False):
         self.source = source
         self.single = aslinearoperator(source)
+        self.requires_static_outer_capture = getattr(source, "requires_static_outer_capture", False)
         shape = _scalar_shape(self.single)
         if len(shape) == 1:
             shape = (shape[0], shape[0])

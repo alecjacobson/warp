@@ -11,6 +11,8 @@ import numpy as np
 import warp as wp
 import warp.fem as fem
 from warp._src import sparse_multi_rhs
+from warp._src.optim.eigen._operators import rows_operator
+from warp._src.optim.eigen.block import BlockLOBPCG
 from warp.optim import eigen, linear
 from warp.tests.unittest_utils import add_function_test, get_cuda_test_devices, get_test_devices
 
@@ -197,6 +199,33 @@ def test_graph_reuse(test, device):
         matrix.assign(diagonal)
 
 
+def test_capture_without_conditional_nodes(test, device):
+    """Prepare and solve where the CUDA runtime lacks conditional graph nodes."""
+    diagonal = np.arange(1.0, 25.0)
+    unexpected = AssertionError("Unexpected conditional graph node")
+    with (
+        patch.object(wp, "is_conditional_graph_supported", return_value=False),
+        patch.object(wp, "capture_if", side_effect=unexpected),
+        patch.object(wp, "capture_while", side_effect=unexpected),
+    ):
+        for factory, kwargs in ((eigen.lobpcg, {}), (eigen.krylov_schur, {"which": "SA", "ncv": 16})):
+            with test.subTest(algorithm=factory.__name__):
+                result = factory(_array(diagonal, device), 3, maxiter=30, **kwargs)
+                _check(test, result, diagonal, [1.0, 2.0, 3.0])
+
+
+def test_shared_memory_limit(test, device):
+    """Diagonalize a 64-column projection on a device with 64 KiB of shared memory per block."""
+    diagonal = np.arange(1.0, 81.0)
+    unexpected = AssertionError("The shared-memory Jacobi kernel exceeds the device limit")
+    with (
+        patch.object(device, "max_shared_memory_per_block", 65536),
+        patch("warp._src.optim.eigen.solver.jacobi_kernel", side_effect=unexpected),
+    ):
+        result = eigen.krylov_schur(_array(diagonal, device), 3, which="SA", ncv=64, maxiter=30)
+        _check(test, result, diagonal, [1.0, 2.0, 3.0])
+
+
 def test_inner_failure_and_reset(test, device):
     """Report an inaccurate inverse and clear its failure after a value update."""
     diagonal = np.arange(1.0, 17.0)
@@ -337,6 +366,24 @@ def test_prepared_inverse_warmup(test, device):
 
 
 class TestEigen(unittest.TestCase):
+    def test_cpu_search_buckets(self):
+        """Run the block solver's search buckets eagerly on CPU."""
+        diagonal = np.arange(1.0, 41.0)
+        operator = rows_operator(_array(diagonal, "cpu"), 24, allow_columns=True)
+        core = BlockLOBPCG(operator, 4, 8, tol=1e-8, reuse_operator_images=True, search_bucket_size=4)
+        core.initialize()
+        for _ in range(60):
+            core.step()
+        test_values = np.sort(core.eigenvalues.numpy())
+        np.testing.assert_allclose(test_values, diagonal[:4], rtol=1e-7)
+
+    def test_static_capture_flag(self):
+        """Keep an operator's static-capture requirement through the row wrapper."""
+        operator = linear.aslinearoperator(_array(np.arange(1.0, 9.0), "cpu"))
+        self.assertFalse(rows_operator(operator, 4).requires_static_outer_capture)
+        operator.requires_static_outer_capture = True
+        self.assertTrue(rows_operator(operator, 4).requires_static_outer_capture)
+
     def test_cpu_capture_rejection(self):
         """Reject CPU capture before reading convergence or recording partial work."""
         device = wp.get_device("cpu")
@@ -369,6 +416,8 @@ add_function_test(
     TestEigen, "test_prepared_inverse_warmup", test_prepared_inverse_warmup, devices=get_cuda_test_devices()
 )
 add_function_test(TestEigen, "test_graph_reuse", test_graph_reuse, devices=get_cuda_test_devices())
+for test_function in (test_capture_without_conditional_nodes, test_shared_memory_limit):
+    add_function_test(TestEigen, test_function.__name__, test_function, devices=get_cuda_test_devices())
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
