@@ -54,8 +54,8 @@ problem so that ``||A u||`` and ``|lambda| ||M u||`` stay between about
 solve then ends with :attr:`EigenStatus.NONFINITE`. Far below it they can
 underflow, and a solve can then report convergence for inaccurate pairs;
 :meth:`EigenResult.check` uses the same norms and does not detect this. A zero
-eigenvalue leaves the relative term with nothing to scale by, so pass a positive
-``atol`` to accept such a pair.
+eigenvalue leaves the relative term with nothing to scale by, so such a pair is
+accepted only within a positive ``atol``, unless its residual is exactly zero.
 
 Complex, nonsymmetric, singular-mass, batched independent eigenproblems and
 reverse-mode differentiation are outside this initial API. A ``warp.Tape``
