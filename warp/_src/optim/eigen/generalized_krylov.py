@@ -221,6 +221,10 @@ class GeneralizedKrylovSchur(KrylovSchur):
         self._metric_norm(j, check)
 
     def _recover_eager(self, j):
+        # CPU arrays are host memory, so reading the flag costs no synchronization. Eager CUDA
+        # keeps the decision on device and repeats the orthogonalization every time.
+        if not self.device.is_cuda and not self.breakdown.numpy()[0]:
+            return
         wp.launch(
             K.fallback_seed,
             self.n,
