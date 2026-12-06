@@ -297,6 +297,7 @@ class KrylovSchur(ProjectedState):
             raise ValueError("Krylov restart requires ncv > k")
         self.dots = wp.zeros((self.m, 1), dtype=wp.float64, device=self.device)
         self.norm = wp.zeros((1, 1), dtype=wp.float64, device=self.device)
+        self.start_magnitude = wp.zeros(1, dtype=wp.float64, device=self.device)
         self.source_norm = wp.zeros_like(self.norm)
         self.breakdown = wp.zeros(1, dtype=wp.int32, device=self.device)
         self.recoveries = wp.zeros_like(self.breakdown)
@@ -458,7 +459,7 @@ class KrylovSchur(ProjectedState):
         if self.initial_vector is None:
             wp.launch(K.random_block, (1, self.n), [self.q, seed], device=self.device)
         else:
-            wp.copy(self.views[0], self.initial_vector)
+            self._load_initial_vector()
         self.norm.zero_()
         wp.launch_tiled(
             K.basis_norm,
@@ -470,6 +471,14 @@ class KrylovSchur(ProjectedState):
         wp.launch(K.basis_scale, self.n, [self.q, self.norm, 0], device=self.device)
         for j in range(1, self.keep):
             self.expand(j)
+
+    def _load_initial_vector(self):
+        wp.copy(self.views[0], self.initial_vector)
+        # The squared norm of a very small or very large start would underflow or overflow,
+        # so bring its largest entry to one before normalizing.
+        self.start_magnitude.zero_()
+        wp.launch(K.row_magnitude, self.n, [self.q, 0, self.start_magnitude], device=self.device)
+        wp.launch(K.row_rescale, self.n, [self.q, 0, self.start_magnitude], device=self.device)
 
     def step(self):
         """Advance one outer iteration or Krylov restart cycle using existing device state.

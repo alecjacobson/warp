@@ -193,10 +193,12 @@ def evaluate(
 ):
     i = wp.tid()
     residual = wp.sqrt(norms[i, 0])
-    scale = wp.sqrt(norms[i, 1]) + wp.abs(values[i]) * wp.sqrt(norms[i, 2]) + atol / tol
+    scale = wp.sqrt(norms[i, 1]) + wp.abs(values[i]) * wp.sqrt(norms[i, 2])
+    # The error equals residual / (scale + atol / tol), written so that a tiny tol cannot overflow the ratio.
+    bound = atol + tol * scale
     err = wp.float64(wp.inf)
-    if scale > wp.float64(0.0):
-        err = residual / scale
+    if bound > wp.float64(0.0):
+        err = tol * (residual / bound)
     elif residual == wp.float64(0.0):
         err = wp.float64(0.0)
     errors[i] = err

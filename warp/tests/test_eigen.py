@@ -168,6 +168,34 @@ def test_small_scale_and_absolute_tolerance(test, device):
         test.assertLess(float(result.relative_residuals.numpy().max()), 2e-8)
 
 
+def test_absolute_tolerance_alone(test, device):
+    """Iterate down to the absolute bound when the relative tolerance is negligible."""
+    diagonal = np.arange(1.0, 25.0) * 1e12
+    result = eigen.lobpcg(_array(diagonal, device), 3, tol=1e-300, atol=1e10, maxiter=100)
+    result.check()
+    test.assertGreater(int(result.iterations.numpy()[0]), 1)
+    test.assertLessEqual(float(result.residual_norms.numpy().max()), 1e10)
+
+
+def test_small_initial_vector(test, device):
+    """Leave an eigenvector start whose squared norm underflows and find the requested mode."""
+    diagonal, mass = np.array([2.0, 4.0]), np.array([2.0, 2.0])
+    start = _array([1e-160, 0.0], device)
+    result = eigen.krylov_schur(_array(diagonal, device), 1, which="LA", ncv=2, initial_vector=start)
+    _check(test, result, diagonal, [4.0])
+    mass_inverse = linear.KrylovSolve(_array(mass, device), method="cg", tol=1e-14)
+    result = eigen.krylov_schur(
+        _array(diagonal, device),
+        1,
+        mass=_array(mass, device),
+        mass_inverse=mass_inverse,
+        which="LA",
+        ncv=2,
+        initial_vector=start,
+    )
+    _check(test, result, diagonal, [2.0], mass)
+
+
 def test_invalid_requests(test, device):
     """Reject unsupported metadata and Tape use before executing a solve."""
     a = _array(np.arange(1.0, 13.0), device)
@@ -423,6 +451,8 @@ for test_function in (
     test_shift_invert,
     test_deflation,
     test_small_scale_and_absolute_tolerance,
+    test_absolute_tolerance_alone,
+    test_small_initial_vector,
     test_invalid_requests,
     test_inner_failure_and_reset,
     test_nonfinite_and_exhaustion,

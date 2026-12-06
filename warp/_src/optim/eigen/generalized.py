@@ -36,11 +36,13 @@ def generalized_outputs(
 ):
     j = wp.tid()
     lam = vals[order[j]]
-    denominator = wp.sqrt(norms[j, 1]) + wp.abs(lam) * wp.sqrt(norms[j, 2]) + atol / tol
+    scale = wp.sqrt(norms[j, 1]) + wp.abs(lam) * wp.sqrt(norms[j, 2])
     residual = wp.sqrt(norms[j, 0])
+    # The error equals residual / (scale + atol / tol), written so that a tiny tol cannot overflow the ratio.
+    bound = atol + tol * scale
     err = wp.float64(wp.inf)
-    if denominator > wp.float64(0.0):
-        err = residual / denominator
+    if bound > wp.float64(0.0):
+        err = tol * (residual / bound)
     elif residual == wp.float64(0.0):
         err = wp.float64(0.0)
     out[j] = lam

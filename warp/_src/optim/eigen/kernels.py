@@ -13,6 +13,20 @@ def linear_residual(rhs: wp.array2d[wp.float64], ax: wp.array2d[wp.float64]):
 
 
 @wp.kernel
+def row_magnitude(q: wp.array2d[wp.float64], j: int, magnitude: wp.array[wp.float64]):
+    i = wp.tid()
+    wp.atomic_max(magnitude, 0, wp.abs(q[j, i]))
+
+
+@wp.kernel
+def row_rescale(q: wp.array2d[wp.float64], j: int, magnitude: wp.array[wp.float64]):
+    i = wp.tid()
+    # A zero or nonfinite row is left as it is, for the norm that follows to handle.
+    if magnitude[0] > wp.float64(0.0) and wp.isfinite(magnitude[0]):
+        q[j, i] = q[j, i] / magnitude[0]
+
+
+@wp.kernel
 def random_block(q: wp.array2d[wp.float64], seed: int):
     j, i = wp.tid()
     state = wp.rand_init(seed, i * q.shape[0] + j)

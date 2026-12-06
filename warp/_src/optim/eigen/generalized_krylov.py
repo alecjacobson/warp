@@ -247,7 +247,7 @@ class GeneralizedKrylovSchur(KrylovSchur):
         if self.initial_vector is None:
             wp.launch(K.random_block, (1, self.n), [self.q, seed], device=self.device)
         else:
-            wp.copy(self.views[0], self.initial_vector)
+            self._load_initial_vector()
         self._metric_norm(0)
         wp.launch(K.basis_scale, self.n, [self.q, self.norm, 0], device=self.device)
         for j in range(1, self.keep):
