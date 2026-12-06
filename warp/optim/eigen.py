@@ -53,9 +53,9 @@ problem so that ``||A u||`` and ``|lambda| ||M u||`` stay between about
 ``1e-130`` and ``1e150``. Far above that range the squares can overflow, and a
 solve then ends with :attr:`EigenStatus.NONFINITE`. Far below it they can
 underflow, and a solve can then report convergence for inaccurate pairs;
-:meth:`EigenResult.check` uses the same norms and does not detect this. A zero
-eigenvalue leaves the relative term with nothing to scale by, so pass a positive
-``atol`` when the spectrum may contain one.
+:meth:`EigenResult.check` uses the same norms and does not detect this. When
+the spectrum may contain zero, pass a positive ``atol`` to allow a nonzero
+residual for a zero eigenvalue.
 
 Complex, nonsymmetric, singular-mass, batched independent eigenproblems and
 reverse-mode differentiation are outside this initial API. A ``warp.Tape``
