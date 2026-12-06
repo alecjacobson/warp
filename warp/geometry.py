@@ -42,6 +42,7 @@ either caller setting for ``fast_math`` and ``fuse_fp``.
 
 Start with scalar calls. For guidance on when to try cooperative calls or a
 separate retry pass, see :doc:`/user_guide/execution_and_performance/geometric_predicates`.
+That guide also covers the CUDA block size and stack memory limits of binary64 scalar calls.
 
 Usage:
     This module must be explicitly imported::

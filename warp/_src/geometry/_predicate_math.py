@@ -383,6 +383,9 @@ def _make_operations(name, dim, lifted, weighted=False, dtype=wp.float32):
                 value = wp.float64(0.0)
             else:
                 result.status = int(PredicateStatus.UNCERTAIN)
+        else:
+            # A zero scale certifies a tie, but the rounded product can be -0.0.
+            value = wp.float64(0.0)
         return result, value
 
     @wp.func(name=f"_{name}_filter")

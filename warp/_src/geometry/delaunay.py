@@ -31,7 +31,7 @@ import numpy as np
 
 import warp as wp
 from warp._src.geometry.marching_cubes import IsoSurfaceMarchingCubes
-from warp._src.geometry.predicates import incircle
+from warp._src.geometry.predicates import incircle_approx
 from warp._src.types import type_repr, types_equal
 from warp._src.utils import array_scan
 
@@ -71,10 +71,11 @@ def signed_area(a: wp.vec2, b: wp.vec2, c: wp.vec2) -> float:
 def in_circle(a: wp.vec2, b: wp.vec2, c: wp.vec2, d: wp.vec2) -> bool:
     """Return ``True`` if point ``d`` lies inside the circumcircle of triangle ``abc``.
 
-    The triangle ``abc`` is assumed to be counterclockwise. For finite sites
-    the decision is exact, and a cocircular query leaves the diagonal in place.
+    The triangle ``abc`` is assumed to be counterclockwise. This currently uses
+    the approximate :func:`warp.geometry.incircle_approx` determinant, so the
+    result can be wrong near a cocircular tie.
     """
-    return incircle(a, b, c, d) > 0
+    return incircle_approx(a, b, c, d) > 0.0
 
 
 # ---------------------------------------------------------------------------
@@ -593,6 +594,11 @@ def delaunay_edge_flip(
     Note:
         Assumes a manifold mesh with consistent counterclockwise winding
         (positive signed triangle areas).
+
+        The in-circle test currently uses the approximate
+        :func:`warp.geometry.incircle_approx` rather than the exact
+        :func:`warp.geometry.incircle`, so the decision for a nearly
+        cocircular edge can be wrong.
     """
     if indices.ndim != 2 or indices.shape[1] != 3:
         raise ValueError("indices must be a (num_tris, 3) array of triangle vertex indices")

@@ -266,9 +266,8 @@ def test_flip_single_edge(test, device):
 
 
 def test_flip_across_cocircularity(test, device):
-    """One binary32 step across the circumcircle changes the diagonal."""
-    tiny = np.nextafter(np.float32(0), np.float32(1))
-    for x, flips in ((-tiny, 0), (0.0, 0), (tiny, 1)):
+    """A cocircular square keeps its diagonal, and an apex inside the circumcircle flips it."""
+    for x, flips in ((-0.25, 0), (0.0, 0), (0.25, 1)):
         points = np.array([[0, 0], [1, 0], [1, 1], [x, 1]], dtype=np.float32)
         positions = wp.array(points, dtype=wp.vec2, device=device)
         indices = wp.array([[0, 1, 2], [0, 2, 3]], dtype=int, device=device)

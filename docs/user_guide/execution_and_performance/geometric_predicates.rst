@@ -40,5 +40,33 @@ kernel can use. Keep the device, stored precision, query order and typical
 batch size the same. Count uncertain queries per block and time the complete
 operation, including queueing, the retry launch and writing signs back.
 
+.. _geometric_predicates_gpu_resources:
+
+CUDA block size and stack memory
+--------------------------------
+
+Scalar and ``*_slow_expansion`` calls keep the expansion digits in each
+thread's registers and stack. For binary64 operands this limits a launch in
+two ways:
+
+* **Block size.** A launch fails with ``CUDA error 701: too many resources
+  requested for launch`` when ``register_count * block_dim`` exceeds 65,536.
+  Binary64 ``*_with_estimate`` calls, and binary64 :func:`insphere` and
+  :func:`insphere_weighted` in their scalar and ``*_slow_expansion`` forms,
+  compile to the 255-register maximum. Launch them with ``block_dim`` of at
+  most 256, which is the default. The other calls take roughly 25 to 130
+  registers in a minimal kernel, so check before using a ``block_dim`` of 512
+  or more.
+* **Stack memory.** When a kernel is first launched, the driver reserves its
+  per-thread stack for every thread the device can run at once, even if no
+  query reaches the expansion. Binary64 :func:`insphere` needs about 10 KB per
+  thread, which reserved more than 600 MiB on a Blackwell GPU. The other
+  binary64 scalar calls need 1.4 to 8 KB, and binary32 calls about 1 KB or less.
+
+If either limit matters, use ``*_cooperative``, or ``*_fast_filter`` followed
+by ``*_slow_expansion_cooperative``. These keep the digits in block-shared
+memory and stay below 1 KB of stack per thread. Use
+:func:`warp.get_cuda_kernel_properties` to read both values for your own kernel.
+
 .. _per-predicate timings: https://github.com/alecjacobson/warp/blob/e71ef6bf6c452a851bd122dc3e1b7c9ba63c6bf0/design/exact-predicate-timings.md#warp-scalar-embedded-cooperative-and-two-pass-batches
 .. _Delaunay replay timings: https://github.com/alecjacobson/warp/blob/e71ef6bf6c452a851bd122dc3e1b7c9ba63c6bf0/design/exact-predicate-revisited.md#timing-the-original-call-streams

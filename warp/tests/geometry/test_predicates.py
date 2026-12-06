@@ -62,6 +62,10 @@ def _cases(dim, lifted, weighted, dtype=np.float32):
             sites[21, -1] = sites[21, 0]
             weights[21] = 0
             weights[21, -1] = 1
+            # Coincident sites tie for any weights, and the estimate is +0.0.
+            sites[22] = sites[16, 0]
+            weights[22] = 1
+            weights[22, -1] = 0
     if dtype == np.float64 and not lifted:
         factors = (
             (0.5, tiny),
