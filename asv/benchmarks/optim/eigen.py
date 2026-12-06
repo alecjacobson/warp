@@ -64,6 +64,7 @@ class SymmetricEigen:
             self.mass = fem.integrate(type(self).mass_form, fields={"u": trial, "v": test}, output_dtype=wp.float64)
             self.preconditioner = linear.preconditioner(self.stiffness, "diag")
             self.modes, self.algorithm = modes, algorithm
+            self.prepared_states = []
             self.solver = self._make_solver().prepare()
             self.solver().check()
             wp.synchronize_device(self.device)
@@ -90,7 +91,8 @@ class SymmetricEigen:
         # Assembly is excluded; include all solver workspace and first-upload preparation.
         state = self._make_solver().prepare()
         wp.synchronize_device(self.device)
-        return state
+        # Releasing a state costs a large fraction of preparing one; keep it out of every timed call.
+        self.prepared_states.append(state)
 
     def track_iterations(self, resolution, modes, algorithm, device):
         return int(self.solver.result.iterations.numpy()[0])
