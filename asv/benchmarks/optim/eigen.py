@@ -3,11 +3,18 @@
 
 """Measure prepared eigen solves on procedural FEM pencils."""
 
+import importlib.util
+
 import warp as wp
 import warp.fem as fem
-from warp.optim import eigen, linear
+from warp.optim import linear
 
 from ..benchmarks_utils import setup_once
+
+# Revisions that predate the module skip these benchmarks; a module that fails to import still raises.
+eigen = None
+if importlib.util.find_spec("warp.optim.eigen") is not None:
+    from warp.optim import eigen
 
 
 @fem.integrand
@@ -42,6 +49,8 @@ class SymmetricEigen:
 
     @setup_once
     def setup(self, resolution, modes, algorithm, device):
+        if eigen is None:
+            raise NotImplementedError("warp.optim.eigen is not available")
         self.device = wp.get_device(device)
         with wp.ScopedDevice(self.device):
             geometry = fem.Grid2D(res=wp.vec2i(resolution), scalar_type=wp.float64)
