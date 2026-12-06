@@ -4,6 +4,7 @@
 """Check symmetric eigen selection, metrics and prepared execution."""
 
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
@@ -471,6 +472,27 @@ class TestEigen(unittest.TestCase):
         self.assertFalse(rows_operator(operator, 4).requires_static_outer_capture)
         operator.requires_static_outer_capture = True
         self.assertTrue(rows_operator(operator, 4).requires_static_outer_capture)
+
+    def test_whitening_requires_conditional_nodes(self):
+        """Leave the wide whitening paths off where the CUDA runtime lacks conditional graph nodes."""
+        for supported in (False, True):
+            # A stand-in for an Ada solver with a 144-column projection. Neither path is constructed or run.
+            core = SimpleNamespace(
+                device=SimpleNamespace(is_cuda=True, arch=89), su=SimpleNamespace(shape=(144, 180)), _search=None
+            )
+            with (
+                self.subTest(supported=supported),
+                patch.object(wp, "is_conditional_graph_supported", return_value=supported),
+                patch.object(wp, "empty", side_effect=lambda shape, **_: SimpleNamespace(shape=shape)),
+                patch.object(wp, "zeros", return_value=None),
+                patch("warp._src.optim.eigen._block_whitening.SecondWhitening") as second,
+                patch("warp._src.optim.eigen._first_whitening.FirstWhitening") as first,
+            ):
+                BlockLOBPCG._configure_second_whitening(core)
+                BlockLOBPCG._configure_first_whitening(core)
+                self.assertEqual((second.call_count, first.call_count), (int(supported), int(supported)))
+                self.assertEqual(core._second_whitener is not None, supported)
+                self.assertEqual(core._first_whitener is not None, supported)
 
     def test_cpu_capture_rejection(self):
         """Reject CPU capture before reading convergence or recording partial work."""
