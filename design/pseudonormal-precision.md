@@ -3,7 +3,7 @@
 
 # Pseudonormal precision and FP32 performance
 
-`wp.geometry.mesh_pseudonormal_test()` accepts either FP32 or FP64 positions,
+`wp.geometry.pseudonormal_test()` accepts either FP32 or FP64 positions,
 barycentrics, and offsets. All three must use the same precision. The returned
 sign has that scalar precision. The two public overloads call one generic,
 inlined implementation that specializes at compile time. `wp.Mesh` and its
@@ -125,6 +125,10 @@ source snapshot, `compare.py`, paired samples and orderings, input/source
 provenance, kernel properties, extracted PTX, and `ptx-verification.json`.
 `verify_results.py` performs the label/comment normalization, audits paired
 round order, checks source hashes, and reconciles the full-corpus CSV.
+The retained timing and audit scripts target commit `c3d208108`, before the
+helper was renamed to `pseudonormal_test`; run those scripts at that revision
+to reproduce the archived measurements. The reusable validator below uses
+the current public name.
 The baseline import omits only API registration to avoid registering two
 functions under the same public name; its function bodies are unchanged.
 `check_baseline_rejection.py` verifies that the old API rejects FP64 inputs.

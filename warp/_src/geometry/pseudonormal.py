@@ -17,7 +17,7 @@ def _face_normal(points: wp.array[Any], indices: wp.array[int], face: int):
 
 
 @wp.func(inline=True)
-def _mesh_pseudonormal_test(
+def _pseudonormal_test(
     points: wp.array[Any],
     indices: wp.array[int],
     triangle_neighbors: wp.array[int],
@@ -27,7 +27,7 @@ def _mesh_pseudonormal_test(
 ):
     zero = type(offset[0])(0.0)
     if triangle_neighbors.shape[0] != indices.shape[0]:
-        wp.printf("mesh_pseudonormal_test: triangle_neighbors must have the same length as indices\n")
+        wp.printf("pseudonormal_test: triangle_neighbors must have the same length as indices\n")
         return type(offset[0])(wp.nan)
     positive = int(bary[0] > zero) + int(bary[1] > zero) + int(bary[2] > zero)
     normal = type(offset)(zero)
@@ -90,17 +90,17 @@ def _mesh_pseudonormal_test(
                 if current == -1:
                     break
             if step == indices.shape[0] // 3 - 1:
-                wp.printf("mesh_pseudonormal_test: invalid triangle adjacency fan\n")
+                wp.printf("pseudonormal_test: invalid triangle adjacency fan\n")
                 return type(offset[0])(wp.nan)
 
     if not wp.isfinite(normal) or wp.length_sq(normal) == zero:
-        wp.printf("mesh_pseudonormal_test: undefined pseudonormal\n")
+        wp.printf("pseudonormal_test: undefined pseudonormal\n")
         return type(offset[0])(wp.nan)
     return wp.where(wp.dot(normal, offset) >= zero, type(offset[0])(1.0), type(offset[0])(-1.0))
 
 
 @wp.func(inline=True)
-def mesh_pseudonormal_test(
+def pseudonormal_test(
     points: wp.array[wp.vec3],
     indices: wp.array[int],
     triangle_neighbors: wp.array[int],
@@ -155,7 +155,7 @@ def mesh_pseudonormal_test(
                 points: wp.array[wp.vec3], indices: wp.array[int],
                 neighbors: wp.array[int], signs: wp.array[float],
             ):
-                signs[0] = wp.geometry.mesh_pseudonormal_test(
+                signs[0] = wp.geometry.pseudonormal_test(
                     points, indices, neighbors, 0,
                     wp.vec3(0.5, 0.25, 0.25), wp.vec3(0.0, 0.0, 1.0)
                 )
@@ -182,7 +182,7 @@ def mesh_pseudonormal_test(
                 points: wp.array[wp.vec3d], indices: wp.array[int],
                 neighbors: wp.array[int], signs: wp.array[wp.float64],
             ):
-                signs[0] = wp.geometry.mesh_pseudonormal_test(
+                signs[0] = wp.geometry.pseudonormal_test(
                     points, indices, neighbors, 0,
                     wp.vec3d(0.5, 0.25, 0.25), wp.vec3d(0.0, 0.0, 1.0)
                 )
@@ -196,11 +196,11 @@ def mesh_pseudonormal_test(
 
             [1.]
     """
-    return _mesh_pseudonormal_test(points, indices, triangle_neighbors, face, bary, offset)
+    return _pseudonormal_test(points, indices, triangle_neighbors, face, bary, offset)
 
 
 @wp.func(inline=True)
-def mesh_pseudonormal_test(
+def pseudonormal_test(
     points: wp.array[wp.vec3d],
     indices: wp.array[int],
     triangle_neighbors: wp.array[int],
@@ -212,9 +212,9 @@ def mesh_pseudonormal_test(
 
     Pass ``vec3d`` positions, barycentrics, and offset; receive a ``float64`` sign.
     The topology requirements and diagnostic behavior are the same as for the
-    single-precision overload of :func:`warp.geometry.mesh_pseudonormal_test`.
+    single-precision overload of :func:`warp.geometry.pseudonormal_test`.
     """
-    return _mesh_pseudonormal_test(points, indices, triangle_neighbors, face, bary, offset)
+    return _pseudonormal_test(points, indices, triangle_neighbors, face, bary, offset)
 
 
 @wp.func(inline=True)
@@ -269,9 +269,9 @@ def mesh_query_point_sign_normal_with_topology(id: wp.uint64, point: wp.vec3, ma
 
             [-1.]"""
     # Bind the callable locally so its implementation participates in the kernel cache key.
-    pseudonormal_test = mesh_pseudonormal_test
-    return wp._mesh_query_point_sign_normal_with_topology(id, point, max_dist, pseudonormal_test)
+    pseudonormal_callback = pseudonormal_test
+    return wp._mesh_query_point_sign_normal_with_topology(id, point, max_dist, pseudonormal_callback)
 
 
-wp._src.context.register_api_function(mesh_pseudonormal_test, module="warp.geometry", differentiable=False)
+wp._src.context.register_api_function(pseudonormal_test, module="warp.geometry", differentiable=False)
 wp._src.context.register_api_function(mesh_query_point_sign_normal_with_topology, module="warp.geometry")

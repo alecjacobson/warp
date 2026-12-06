@@ -43,7 +43,7 @@ Kernel API
    intersect_tri_aabb
    intersect_tri_tri
    intersect_tri_tri_self
-   mesh_pseudonormal_test
    mesh_query_point_sign_normal_with_topology
+   pseudonormal_test
    super_fibonacci
    swept_volume_sdf

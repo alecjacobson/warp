@@ -34,7 +34,7 @@ def pseudonormal_double_kernel(
     signs: wp.array[wp.float64],
 ):
     query = wp.tid()
-    signs[query] = wp.geometry.mesh_pseudonormal_test(
+    signs[query] = wp.geometry.pseudonormal_test(
         points, indices, neighbors, faces[query], barycentrics[query], offsets[query]
     )
 

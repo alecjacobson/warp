@@ -63,7 +63,7 @@ def pseudonormal_kernel(
     signs: wp.array[Any],
 ):
     tid = wp.tid()
-    signs[tid] = wp.geometry.mesh_pseudonormal_test(points, indices, neighbors, faces[tid], bary[tid], offsets[tid])
+    signs[tid] = wp.geometry.pseudonormal_test(points, indices, neighbors, faces[tid], bary[tid], offsets[tid])
 
 
 def make_tetrahedron(device):
@@ -409,7 +409,7 @@ class TestMeshQueryPointTopology(unittest.TestCase):
             wp.config.enable_cuda = False
 
             @wp.func(inline=True)
-            def mesh_pseudonormal_test(
+            def pseudonormal_test(
                 points: wp.array[wp.vec3], indices: wp.array[int], neighbors: wp.array[int],
                 face: int, bary: wp.vec3, offset: wp.vec3,
             ):

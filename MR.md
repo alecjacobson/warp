@@ -27,7 +27,7 @@ def mesh_query_point_sign_normal_with_topology(
 
 
 @wp.func(inline=True)
-def mesh_pseudonormal_test(
+def pseudonormal_test(
     points: wp.array[wp.vec3],
     indices: wp.array[int],
     triangle_neighbors: wp.array[int],
@@ -38,7 +38,7 @@ def mesh_pseudonormal_test(
 
 
 @wp.func(inline=True)
-def mesh_pseudonormal_test(
+def pseudonormal_test(
     points: wp.array[wp.vec3d],
     indices: wp.array[int],
     triangle_neighbors: wp.array[int],
@@ -112,7 +112,7 @@ def classify_feature_kernel(
     # Closest feature: face 0, with closest point (0.25, 0.25, 0).
     bary = wp.vec3(0.5, 0.25, 0.25)
     offset = wp.vec3(0.0, 0.0, 1.0)  # Query point minus closest point.
-    signs[0] = wp.geometry.mesh_pseudonormal_test(points, indices, triangle_neighbors, 0, bary, offset)
+    signs[0] = wp.geometry.pseudonormal_test(points, indices, triangle_neighbors, 0, bary, offset)
 
 
 points = wp.array([[0, 0, 0], [1, 0, 0], [0, 1, 0]], dtype=wp.vec3)
@@ -134,7 +134,7 @@ For FP64, pass `wp.array[wp.vec3d]` positions and `wp.vec3d` barycentrics and of
 ```python
 bary = wp.vec3d(0.5, 0.25, 0.25)
 offset = wp.vec3d(0.0, 0.0, 1.0)
-signs_double[0] = wp.geometry.mesh_pseudonormal_test(points_double, indices, triangle_neighbors, 0, bary, offset)
+signs_double[0] = wp.geometry.pseudonormal_test(points_double, indices, triangle_neighbors, 0, bary, offset)
 ```
 
 This overload takes a closest feature supplied by the caller. `wp.Mesh` and the native closest-point query remain FP32. Both overloads specialize the same inlined implementation at compile time.
@@ -147,7 +147,7 @@ FP32 before/after comparisons show identical normalized PTX instructions and unc
 
 - Build and retain adjacency with `wp.geometry.tri_tri_adjacency` at mesh construction; refresh it with `refit(rebuild_topology=True)` after in-place index changes. Ordinary refits and points assignment preserve adjacency. Retained adjacency costs 12 bytes per triangle.
 - Carry the closest face, Cartesian point, and barycentric coordinates with exact feature zeros through the native BVH traversal. Accumulate only the incident faces of the selected face, edge, or vertex, without a geometric epsilon.
-- Compute unit normals and vertex corner angles on demand in the pure, inlined Warp function `wp.geometry.mesh_pseudonormal_test(points, indices, triangle_neighbors, face, bary, offset)`. The native query invokes it as a statically known callable; it is also usable without a `Mesh`.
+- Compute unit normals and vertex corner angles on demand in the pure, inlined Warp function `wp.geometry.pseudonormal_test(points, indices, triangle_neighbors, face, bary, offset)`. The native query invokes it as a statically known callable; it is also usable without a `Mesh`.
 - Preserve existing query APIs and propagate barycentric derivatives with respect to the query point. Sign and feature selection are discrete. Include the callback implementation in the kernel cache key.
 
 ## Validation
