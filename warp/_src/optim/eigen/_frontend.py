@@ -521,6 +521,12 @@ class LOBPCG(EigenSolverState):
                 else rows_operator(preconditioner, width)
             )
         use_buckets = device.is_cuda and wp.is_conditional_graph_supported()
+        # Buckets solve fewer right-hand sides at once. A partitioned M is prepared for one capacity only.
+        bucket_solves = (
+            use_buckets
+            and isinstance(preconditioner, KrylovSolve)
+            and (preconditioner._M is None or aslinearoperator(preconditioner._M).batch_offsets is None)
+        )
         self._core = BlockLOBPCG(
             operator,
             k,
@@ -537,7 +543,7 @@ class LOBPCG(EigenSolverState):
             paired_rotation=True,
             reuse_operator_images=True,
             search_bucket_size=4 if use_buckets else 0,
-            preconditioner_bucket_size=4 if use_buckets and isinstance(preconditioner, KrylovSolve) else 0,
+            preconditioner_bucket_size=4 if bucket_solves else 0,
         )
         self._finish_construction(operator, metric, k, tol, atol, maxiter)
 

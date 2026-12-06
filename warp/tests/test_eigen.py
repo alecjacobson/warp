@@ -11,6 +11,7 @@ import numpy as np
 import warp as wp
 import warp.fem as fem
 from warp._src import sparse_multi_rhs
+from warp._src.optim._multi_rhs import MultiRHSOperator
 from warp._src.optim.eigen._operators import rows_operator
 from warp._src.optim.eigen.block import BlockLOBPCG
 from warp.optim import eigen, linear
@@ -194,6 +195,16 @@ def test_small_initial_vector(test, device):
         initial_vector=start,
     )
     _check(test, result, diagonal, [2.0], mass)
+
+
+def test_partitioned_preconditioner(test, device):
+    """Accept a block preconditioner whose own preconditioner is prepared for one capacity."""
+    diagonal = np.arange(1.0, 41.0)
+    matrix = wp.sparse.bsr_diag(_array(diagonal, device))
+    partitioned = MultiRHSOperator(linear.preconditioner(matrix, "diag"), 8)
+    correction = linear.KrylovSolve(matrix, 8, method="cg", M=partitioned, tol=1e-2, maxiter=20)
+    result = eigen.lobpcg(matrix, 3, preconditioner=correction, block_size=8, maxiter=100)
+    _check(test, result, diagonal, [1.0, 2.0, 3.0])
 
 
 def test_invalid_requests(test, device):
@@ -453,6 +464,7 @@ for test_function in (
     test_small_scale_and_absolute_tolerance,
     test_absolute_tolerance_alone,
     test_small_initial_vector,
+    test_partitioned_preconditioner,
     test_invalid_requests,
     test_inner_failure_and_reset,
     test_nonfinite_and_exhaustion,
