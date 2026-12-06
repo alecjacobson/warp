@@ -235,7 +235,7 @@ Loading generated source does not introduce a new trust boundary: a ``.wrp`` art
 
 ### Compatibility and rollout
 
-The reader accepts only its current ``APIC_FORMAT_VERSION`` and a file produced by the exact same Warp version. There is no legacy read window, version-dependent module default, or source-compatibility negotiation in this proposal. Users must regenerate captures after changing Warp versions.
+The reader accepts APIC formats 20 and 21 from the exact same Warp version; format 21 adds mesh adjacency for topology queries. Captured topology queries support saving and loading on CPU and CUDA. Graphs containing mesh refits or assignments to mesh points or velocities remain replay-only. This source-fallback proposal adds no further legacy read window, version-dependent module default, or source-compatibility negotiation. Users must regenerate captures after changing Warp versions.
 
 For a CUDA graph, the captured target architecture is provenance and a packaged-binary hint, not a requirement that the guest have the same architecture. Files saved with the default ``source_fallback=False`` remain binary-only; opted-in saves reject known source-rebuildability blockers before publishing the artifact. This produces four expected load outcomes:
 

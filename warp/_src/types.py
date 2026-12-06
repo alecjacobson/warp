@@ -6831,7 +6831,8 @@ class Mesh:
         Args:
             points: Array of vertex positions of data type :class:`warp.vec3`.
             indices: Array of triangle indices of data type :class:`warp.int32`.
-              Should be a 1D array with shape ``(num_tris * 3)``.
+              Should be a 1D array with shape ``(num_tris * 3)``. The array can be
+              edited in place, but :attr:`indices` cannot be rebound to a different array.
             velocities: Optional array of vertex velocities of data type :class:`warp.vec3`.
             support_winding_number: If ``True``, the mesh will build additional
               data structures to support ``wp.mesh_query_point_sign_winding_number()`` queries.
@@ -6847,13 +6848,13 @@ class Mesh:
             groups: Optional array of triangle group indices of data type :class:`warp.int32`.
               Should be a 1D array with shape ``(num_tris)``.
             support_sign_normal_with_topology: Build triangle adjacency for
-              :func:`warp.mesh_query_point_sign_normal_with_topology`. Requires indexed,
+              :func:`warp.geometry.mesh_query_point_sign_normal_with_topology`. Requires indexed,
               consistently oriented, vertex- and edge-manifold triangles. Coincident
               vertices with different indices are not welded. Adjacency uses three
               ``int32`` values per triangle. After changing triangle indices, call
               ``refit(rebuild_topology=True)`` to refresh adjacency.
-              CPU/CUDA graph replay is supported; :func:`warp.capture_save`
-              does not support meshes with this flag.
+              Captured queries support CPU/CUDA graph replay and serialization with
+              :func:`warp.capture_save` and :func:`warp.capture_load`.
 
         Raises:
             NotImplementedError: If called during CPU graph capture, which cannot record the build. Build the mesh
@@ -6887,7 +6888,7 @@ class Mesh:
         self.device = points.device
         self._points = points
         self._velocities = velocities
-        self.indices = indices
+        self._indices = indices
         self.groups = groups
         self.support_winding_number = support_winding_number
         """Whether the mesh was built with the data structures that
@@ -7053,6 +7054,17 @@ class Mesh:
             for capture_ref, arr in self._capture_retained_arrays
             if capture_ref() is not None or arr.ptr in read_ptrs
         ]
+
+    @property
+    def indices(self):
+        """Return the mesh's original flattened array of ``int32`` triangle indices.
+
+        This property is read-only; modify the array in place and call :meth:`refit`
+        before querying. For meshes with topology support, use
+        ``refit(rebuild_topology=True)`` after index edits. The array's shape must
+        remain unchanged. Construct a new mesh to use a different index array.
+        """
+        return self._indices
 
     @property
     def points(self):

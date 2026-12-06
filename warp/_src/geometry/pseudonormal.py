@@ -35,9 +35,9 @@ def _pseudonormal_test(
         normal = _face_normal(points, indices, face)
     elif positive == 2:
         edge = int(0)
-        if bary[1] == zero:
+        if not (bary[1] > zero):
             edge = 1
-        elif bary[2] == zero:
+        elif not (bary[2] > zero):
             edge = 2
         normal = _face_normal(points, indices, face)
         neighbor = triangle_neighbors[3 * face + edge]
@@ -110,9 +110,11 @@ def pseudonormal_test(
 ) -> float:
     """Classify a point using the pseudonormal of its closest mesh feature.
 
-    Supply the nonnegative barycentric coordinates produced by the closest-point
-    search, preserving exact zeros for edges and vertices. Recomputing them from
-    a rounded Cartesian point can select a different feature. Triangles must be
+    Supply the barycentric coordinates produced by the closest-point
+    search, preserving exact zeros for edges and vertices. Nonpositive coordinates
+    are treated as zero, including small negative roundoff; positive coordinates
+    are never rounded to zero. Recomputing coordinates from a rounded Cartesian
+    point can select a different feature. Triangles must be
     consistently oriented and vertex- and edge-manifold. Closed, nonintersecting
     surfaces are required for inside/outside classification; on an open surface
     the result describes the local oriented side. No geometric epsilon is used.
@@ -231,6 +233,8 @@ def mesh_query_point_sign_normal_with_topology(id: wp.uint64, point: wp.vec3, ma
     epsilon. Normals and vertex angles are evaluated at query time. Call
     :meth:`warp.Mesh.refit` after editing points or indices. Floating-point
     degeneracies and nearly equal distances can still affect classification.
+    Sliver triangles can cause cancellation in the single-precision closest-feature
+    calculation and produce incorrect signs, even on otherwise valid closed meshes.
     Gradients of the barycentric coordinates with respect to ``point`` are
     supported away from feature transitions; the sign is discrete.
 

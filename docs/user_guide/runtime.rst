@@ -2571,7 +2571,7 @@ Current limitations of API Capture:
 
 - Only :class:`wp.Mesh <warp.Mesh>` object handles are serialized.
   Mesh triangle adjacency is saved and restored when present, so queries using
-  :func:`wp.mesh_query_point_sign_normal_with_topology() <warp.mesh_query_point_sign_normal_with_topology>`
+  :func:`wp.mesh_query_point_sign_normal_with_topology() <warp.geometry.mesh_query_point_sign_normal_with_topology>`
   can replay after loading. Refits and assignments to mesh points or velocities
   inside the captured graph cannot be saved on either CPU or CUDA.
   Serialization of :class:`wp.Volume <warp.Volume>`, :class:`wp.Bvh <warp.Bvh>`, and
@@ -2751,6 +2751,10 @@ constructing the mesh. The closest-point query then gathers only the faces
 incident to its selected face, edge, or vertex, without a geometric epsilon.
 Normals and corner angles are computed at query time. Consistent orientation
 and a closed, nonintersecting surface are required for inside/outside signs.
+Sliver triangles can still produce incorrect signs: floating-point cancellation
+in the single-precision closest-feature calculation can select the wrong feature,
+even on an otherwise valid closed mesh. Topology-based accumulation does not
+remove this numerical limitation.
 Captured queries support :func:`wp.capture_save() <warp.capture_save>` and
 :func:`wp.capture_load() <warp.capture_load>` on CPU and CUDA; stored adjacency
 is restored with the mesh. Prepare and refit the mesh before capture when the
@@ -2794,14 +2798,17 @@ order, call ``topology_mesh.refit(rebuild_topology=True)`` before querying:
 
     [-1.]
 
-Vertex and triangle counts must stay fixed. Assigning a new array to
+Vertex and triangle counts must stay fixed. ``mesh.indices`` is read-only:
+edit its contents in place, or construct a new mesh to use a different index array.
+Assigning a new array to
 ``topology_mesh.points`` automatically refits the BVH and preserves adjacency;
 it does not replace the explicit topology rebuild required after index edits.
 BVH bounds and any winding-number data are refreshed regardless of
 ``rebuild_topology``. Meshes without topology support ignore that argument.
 The mesh retains an additional 12 bytes per triangle for adjacency.
-CPU and CUDA graph replay are supported;
-saving these meshes with ``wp.capture_save()`` is currently unsupported.
+Captured queries support CPU and CUDA graph replay and serialization with
+``wp.capture_save()`` and ``wp.capture_load()``. Graphs containing mesh refits or
+assignments to mesh points or velocities support replay but cannot be serialized.
 The core test can also be called directly as
 ``wp.geometry.pseudonormal_test(points, indices, triangle_neighbors, face, bary, offset)``
 without constructing a mesh. Pass flattened index and adjacency arrays, a closest

@@ -91,7 +91,7 @@ mesh.refit(rebuild_topology=True)  # Index edits: also rebuild adjacency.
 mesh.points = new_points  # Automatically refit the BVH, preserving adjacency.
 ```
 
-Keep vertex and triangle counts fixed. Index edits include reordering faces or corners. Assigning points does not replace the explicit topology rebuild required after index edits. Bounds and any winding-number data are refreshed regardless of `rebuild_topology`; meshes without topology support ignore the flag. Keep the mesh alive while its ID is in use.
+Keep vertex and triangle counts fixed. `mesh.indices` is read-only: edit its contents in place or construct a new mesh to use a different array. This keeps the original buffer alive without copying it or adding device memory. Index edits include reordering faces or corners. Assigning points does not replace the explicit topology rebuild required after index edits. Bounds and any winding-number data are refreshed regardless of `rebuild_topology`; meshes without topology support ignore the flag. Keep the mesh alive while its ID is in use.
 
 ### Pseudonormal test with arrays directly
 
@@ -219,9 +219,27 @@ These are kernel timings with controlled inputs, not whole-simulation speedups. 
 - Performance measurements use focused benchmarks, not new ASV coverage. Hardware: NVIDIA RTX PRO 6000 Blackwell MIG 2g.48gb, 94 SMs, Linux x86-64, CUDA toolkit 12.9.1, driver 595.58. No performance claim is made for CPU or other GPU architectures.
 - Each timing batch held the machine-wide cooperative exclusive GPU lock. GPU process visibility is restricted in this MIG environment, so hardware-wide isolation cannot be established. CPU quota and throttling are recorded in the benchmark report.
 
+### Review-fix validation
+
+The edge classifier now treats a nonpositive barycentric coordinate consistently when counting and selecting the closest feature. This fixes small negative roundoff such as `(0.5, -1e-9, 0.5)` without adding an epsilon. Regression coverage exercises all three edges in FP32 and FP64. Both that regression and the read-only `Mesh.indices` regression failed before their fixes; the 48 mesh/topology tests pass on CPU and CUDA.
+
+Against commit `8625ebaf6`, full-query results are unchanged on all 4,963 retained Thingi10K meshes and 49,630,000 query points, including the existing five invalid results and 84 failures after the `1e-5 * bbox_diagonal` cutoff. The FP64 helper also remains unchanged and agrees with every retained libigl FP64 sign using shared closest features, with no undefined results.
+
+Paired CUDA-event measurements use the same old/new inputs in one process, warmup and calibrated CUDA graphs, and 12 balanced rounds per case:
+
+| Workload | Cases | Median paired time change | Per-case range |
+| --- | ---: | ---: | ---: |
+| Retained 128-mesh cohort, 10,000 uniform points | 128 | +0.001% | −0.156% to +0.122% |
+| Same cohort, 10,000 near-surface points | 128 | +0.012% | −0.156% to +0.155% |
+| Cube/torus proximity queries, 1,024/16,384 points | 24 | −0.022% | −0.099% to +0.048% |
+| Standalone FP32 helper, face/edge/vertex features | 18 | +0.055% | −0.143% to +0.194% |
+| Standalone FP64 helper, face/edge/vertex features | 18 | +0.001% | −1.241% to +0.286% |
+
+These changes show no material performance regression. Full-query register/local-memory usage remains 75 registers / 128 bytes; standalone FP32 remains 42 / 0, and FP64 remains 66 / 0. The proximity cases use the query directly, not complete Newton kernels. All timing batches held the exclusive cooperative GPU lock; process visibility remains restricted by MIG. CPU quota was four cores and throttling counters did not advance. Reproduction scripts, source snapshots, per-case timings, and the aggregate `summary.json` are retained under `outputs/sign-normal-topology/review-fixes/`.
+
 ## Costs and remaining limitations
 
-Triangles must be consistently oriented and vertex- and edge-manifold, sharing indices at shared vertices. Closed, non-self-intersecting surfaces are required for inside/outside classification; open surfaces provide an oriented local side. Topology selection does not make the FP32 closest-point calculation exact, and the remaining finite sign failures have not all been individually diagnosed.
+Triangles must be consistently oriented and vertex- and edge-manifold, sharing indices at shared vertices. Closed, non-self-intersecting surfaces are required for inside/outside classification; open surfaces provide an oriented local side. Topology selection does not make the FP32 closest-point calculation exact. Sliver triangles can cause cancellation in closest-feature selection and return incorrect signs even on otherwise valid closed meshes; matching libigl's FP32 behavior does not guarantee correct signs for these cases. The remaining finite sign failures have not all been individually diagnosed.
 
 Position-only refits and points assignment reuse adjacency. The earlier construction benchmark rebuilt adjacency on every refit, corresponding to the current `refit(rebuild_topology=True)` path. On its 2.45-million-triangle mesh, retained adjacency is 29.4 MB; median build time increased from 4.211 to 5.379 ms and refit with rebuilding from 0.927 to 2.530 ms. These measurements do not time the new default refit path. Temporary adjacency-construction storage adds to the retained footprint when building or rebuilding topology. The full-corpus run's winding-enabled setup had unexplained outliers, up to 2.591 s per mesh; those are outside the query timing totals.
 

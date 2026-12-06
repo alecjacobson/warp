@@ -158,7 +158,19 @@ def test_pseudonormal_precision(test, device):
     neighbors = wp.geometry.tri_tri_adjacency(
         indices.reshape((-1, 3)), vertex_count=len(vertices), return_neighbor_edge_indices=False
     ).flatten()
-    barycentrics = np.array([[0.5, 0.25, 0.25], [0, 0.5, 0.5], [0.5, 0, 0.5], [0.5, 0.5, 0], *np.eye(3)])
+    barycentrics = np.array(
+        [
+            [0.5, 0.25, 0.25],
+            [0, 0.5, 0.5],
+            [0.5, 0, 0.5],
+            [0.5, 0.5, 0],
+            # Reconstructing a zero coordinate as 1 - u - v can round below zero.
+            [-1.0e-9, 0.5, 0.5],
+            [0.5, -1.0e-9, 0.5],
+            [0.5, 0.5, -1.0e-9],
+            *np.eye(3),
+        ]
+    )
     offsets = np.vstack((np.random.default_rng(17).normal(size=(8, 3)), np.zeros((1, 3))))
     query_faces = []
     query_barycentrics = []

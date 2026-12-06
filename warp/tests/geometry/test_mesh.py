@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2023 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 import gc
 import itertools
@@ -84,6 +84,27 @@ def read_indices_kernel(
     out_indices[tid * 3 + 0] = mesh.indices[tid * 3 + 0]
     out_indices[tid * 3 + 1] = mesh.indices[tid * 3 + 1]
     out_indices[tid * 3 + 2] = mesh.indices[tid * 3 + 2]
+
+
+def test_mesh_indices_read_only(test, device):
+    """Reject index-buffer replacement while allowing in-place edits and refits."""
+    for topology in (False, True):
+        points = wp.array(POINT_POSITIONS, dtype=wp.vec3, device=device)
+        indices = wp.array(RIGHT_HANDED_FACE_VERTEX_INDICES, dtype=int, device=device)
+        mesh = wp.Mesh(points, indices, support_sign_normal_with_topology=topology)
+        replacement = wp.array(LEFT_HANDED_FACE_VERTEX_INDICES, dtype=int, device=device)
+        with test.assertRaises(AttributeError):
+            mesh.indices = replacement
+        test.assertIs(mesh.indices, indices)
+        reference = weakref.ref(indices)
+        del indices
+        gc.collect()
+        test.assertIs(mesh.indices, reference())
+        mesh.indices.assign(replacement)
+        mesh.refit(rebuild_topology=topology)
+        actual = wp.empty(VERTEX_COUNT, dtype=int, device=device)
+        wp.launch(read_indices_kernel, FACE_COUNT, inputs=[mesh.id, actual], device=device)
+        np.testing.assert_array_equal(actual.numpy(), LEFT_HANDED_FACE_VERTEX_INDICES)
 
 
 def test_mesh_read_properties(test, device):
@@ -900,6 +921,7 @@ class TestMesh(unittest.TestCase):
 
 
 add_function_test(TestMesh, "test_mesh_read_properties", test_mesh_read_properties, devices=devices)
+add_function_test(TestMesh, "test_mesh_indices_read_only", test_mesh_indices_read_only, devices=devices)
 add_function_test(TestMesh, "test_mesh_query_point", test_mesh_query_point, devices=devices)
 add_function_test(TestMesh, "test_mesh_query_ray", test_mesh_query_ray, devices=devices)
 add_function_test(TestMesh, "test_grouped_mesh_query_ray", test_grouped_mesh_query_ray, devices=devices)
