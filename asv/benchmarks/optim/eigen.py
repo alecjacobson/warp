@@ -3,6 +3,7 @@
 
 """Measure prepared eigen solves on procedural FEM pencils."""
 
+import gc
 import importlib.util
 
 import warp as wp
@@ -91,8 +92,14 @@ class SymmetricEigen:
         # Assembly is excluded; include all solver workspace and first-upload preparation.
         state = self._make_solver().prepare()
         wp.synchronize_device(self.device)
-        # Releasing a state costs a large fraction of preparing one; keep it out of every timed call.
+        # Releasing a state costs a large fraction of preparing one; teardown does it outside the timed call.
         self.prepared_states.append(state)
+
+    def teardown(self, resolution, modes, algorithm, device):
+        # ASV calls teardown between timed calls, and after a skipped setup that created no list.
+        getattr(self, "prepared_states", []).clear()
+        # The states sit in reference cycles, so dropping the references does not free them.
+        gc.collect()
 
     def track_iterations(self, resolution, modes, algorithm, device):
         return int(self.solver.result.iterations.numpy()[0])
