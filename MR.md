@@ -168,7 +168,7 @@ A focused regression reproduces a sign error in the existing query and passes wi
 
 ### Paired query timings across the complete corpus
 
-All three methods are freshly measured on **4,963 meshes and 49.63 million query points per method**. Each case uses the same topology-enabled mesh, LBVH, FP32 query points, radius, stream, and five output arrays. Twelve CUDA-event timing rounds use warmed graphs and randomized/reversed method order. Public query defaults are compiled into the kernels; winding storage is disabled. Mesh and adjacency construction, transfers, compilation, validation, and refitting are excluded. The following totals sum per-mesh timing medians:
+All three methods are freshly measured on **4,963 Thingi10K meshes and 49.63 million query points per method**. These are real, closed manifold meshes with 4–2,451,710 triangles. Each mesh receives 10,000 uniformly sampled bounding-box volume queries with a search radius of twice its bounding-box diagonal. Each case uses the same topology-enabled mesh, LBVH, FP32 query points, radius, stream, and five output arrays. Twelve CUDA-event timing rounds use warmed graphs and randomized/reversed method order. Public query defaults are compiled into the kernels; winding storage is disabled. Mesh and adjacency construction, transfers, compilation, validation, and refitting are excluded. The following totals sum per-mesh timing medians:
 
 | Method | Summed query time | Time / topology time |
 | --- | --- | --- |
@@ -180,7 +180,16 @@ Topology is faster on **4,963/4,963 meshes versus normal** and **4,956/4,963 ver
 
 The seven parity wins comprise six tetrahedra and a 452-triangle mesh with three connected components. The latter takes 7.5% longer with topology, a difference of 4.81 microseconds per 10,000-query batch.
 
-On the same stratified 128-mesh sample, near-surface queries give topology aggregate speedups of **1.63× versus normal** and **2.10× versus parity**. The controlled cube, torus, and fixed-triangle-count slab sweeps show dependence on resolution, query location, and surface layout. Topology's aggregate advantage persists in the 32-mesh controls with winding storage, 100,000-query batches, and SAH construction. The independent 128-mesh repeat preserves the topology/normal winner on 128 meshes and the topology/parity winner on 128.
+**Query distribution reverses the normal/parity ordering on the same meshes.** A matched, stratified 128-mesh sample holds the mesh set, query kernels, 10,000-query batch size, and search radius fixed while changing query placement. Near-surface points are sampled by triangle area and offset to either side by `1e-4 * bbox_diagonal`:
+
+| Query distribution | Normal time / parity time | Normal time / topology time | Parity time / topology time |
+| --- | ---: | ---: | ---: |
+| Bounding-box volume | 1.058× | 1.435× | 1.356× |
+| Near surface | 0.776× | 1.627× | 2.097× |
+
+Normal takes **5.8% more time than parity** for the volume queries, but **22.4% less time** near the surface. Topology is fastest on all 128 meshes under both distributions. These results establish distribution dependence without changing to synthetic geometry or Newton kernels.
+
+The controlled cube, torus, and fixed-triangle-count slab sweeps also show dependence on resolution and surface layout. Topology's aggregate advantage persists in the 32-mesh controls with winding storage, 100,000-query batches, and SAH construction. The independent 128-mesh repeat preserves the topology/normal winner on 128 meshes and the topology/parity winner on 128.
 
 Out of 49.63 million primary queries per method, invalid-result counts are **normal: 0; parity: 0; topology: 5**. The additional cohorts and controls contain 0 invalid results across the three primary methods. Restricting the primary aggregate to the 4,962 meshes with all queries valid gives topology speedups of 1.403× versus normal and 1.344× versus parity. All five primary invalid results occur on mesh 423825, matching the earlier robustness study's count for that mesh.
 
@@ -192,7 +201,11 @@ The [benchmark report](design/sign-normal-parity-benchmark.md) includes the [six
 
 Newton at `45916101008ed9c39637c09f84c911bcfd506465` already selects parity for watertight runtime meshes and normal for open meshes. Normal also supports explicit normal-based SDF baking; the default bake uses parity or winding. Replacing normal with parity is generally not a valid optimization for its open-surface semantics.
 
-On four synthetic geometries at two resolutions, topology signing is fastest in all **104 Newton kernel cases**, repeated independently with the same result. For the open meshes where runtime normal is currently selected, aggregate speedups over normal are **1.38× for particle contacts**, **1.05× for the full-surface vertex pass**, and **1.43× for mesh distance/gradient sampling**. Parity takes 1.49×, 1.27×, and 1.61× as long as normal in those respective groups. Coarse SDF grid sampling reverses the normal/parity ordering; topology remains faster than both.
+The Newton experiments use four synthetic geometries—an open flat sheet, an open folded sheet, a closed cube, and a closed torus—at two resolutions, spanning 512–262,144 triangles. Contact batches contain 1,024 or 16,384 area-weighted surface samples offset to either side by `0.001 * bbox_diagonal`; mixed batches place half the samples at an offset of `0.004 * bbox_diagonal`. The initial search radius is `0.002 * bbox_diagonal`, with larger-radius retries where the Newton path provides recovery. Timings include the surrounding contact or sampling work in the measured Newton kernels. Actual Newton asset collections and recorded simulation query traces remain untested.
+
+Topology signing is fastest in all **104 Newton kernel cases**, repeated independently with the same result. For the open meshes where runtime normal is currently selected, aggregate speedups over normal are **1.38× for particle contacts**, **1.05× for the full-surface vertex pass**, and **1.43× for mesh distance/gradient sampling**. Parity takes 1.49×, 1.27×, and 1.61× as long as normal in those respective groups. Coarse SDF grid sampling restores parity's advantage over normal; topology remains faster than both.
+
+The contact results agree with the matched Thingi10K near-surface experiment. A plausible mechanism is that distant queries admit more nearly equidistant candidate triangles into normal's tolerance-based accumulation, while successful parity queries still require a ray-intersection traversal. Newton's tighter initial radius, different geometry, and surrounding kernel work introduce additional effects that these measurements do not isolate. The two studies therefore support workload-dependent ordering; their aggregate speedups should not be treated as directly interchangeable.
 
 These are kernel timings with controlled inputs, not whole-simulation speedups. Newton's geometric watertightness check does not guarantee the shared indexed connectivity required by topology signing, and integration must retain its open-boundary corrections. The [Newton report](design/newton-mesh-sign-benchmark.md) records call sites, closed-mesh controls, numerical differences, integration constraints, and the [208-row timing table](design/newton-mesh-sign-timings.csv). No Newton production source is changed.
 
