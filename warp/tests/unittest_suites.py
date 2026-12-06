@@ -1130,6 +1130,7 @@ def llvm_cuda_suite(test_loader: unittest.TestLoader = unittest.defaultTestLoade
         "warp.tests.test_atomic_bitwise.TestAtomicBitwise": [no_atomic_bitwise],
         "warp.tests.test_codegen.TestCodeGen": [ulp],
         "warp.tests.test_composite_component_adjoint.TestCompositeComponentAdjoint": [no_atomic_bitwise],
+        "warp.tests.test_eigen.TestEigen": [no_shfl_64, mathdx],
         "warp.tests.test_examples.TestCoreExamples": [child_process],
         "warp.tests.test_examples.TestGeometryExamples": [child_process],
         "warp.tests.test_examples.TestInteropExamples": [child_process],
