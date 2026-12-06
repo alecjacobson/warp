@@ -34,7 +34,7 @@ from .block_products import (
     wide_paired_ritz_rotation,
 )
 from .constraints import MassOrthogonalComplementInverse
-from .generalized import generalized_residual
+from .generalized import generalized_residual, normalized_error
 from .projected import jacobi_kernel
 from .solver import ProjectedState
 
@@ -194,13 +194,7 @@ def evaluate(
     i = wp.tid()
     residual = wp.sqrt(norms[i, 0])
     scale = wp.sqrt(norms[i, 1]) + wp.abs(values[i]) * wp.sqrt(norms[i, 2])
-    # The error equals residual / (scale + atol / tol), written so that a tiny tol cannot overflow the ratio.
-    bound = atol + tol * scale
-    err = wp.float64(wp.inf)
-    if bound > wp.float64(0.0):
-        err = tol * (residual / bound)
-    elif residual == wp.float64(0.0):
-        err = wp.float64(0.0)
+    err = normalized_error(residual, scale, tol, atol)
     errors[i] = err
     if not wp.isfinite(err):
         wp.atomic_max(status, 0, 1)

@@ -178,6 +178,20 @@ def test_absolute_tolerance_alone(test, device):
     test.assertLessEqual(float(result.residual_norms.numpy().max()), 1e10)
 
 
+def test_subnormal_tolerance(test, device):
+    """Hold a subnormal relative tolerance to the bound that the result check uses."""
+    matrix = _array(np.arange(1.0, 25.0), device)
+    result = eigen.lobpcg(matrix, 3, tol=1e-320, maxiter=4)
+    test.assertEqual(int(result.status.numpy()[0]), eigen.EigenStatus.ITERATION_LIMIT)
+    test.assertEqual(int(result.iterations.numpy()[0]), 4)
+    # A residual above the absolute bound by less than the spacing of tol must not count as converged.
+    partial = eigen.lobpcg(matrix, 1, tol=5e-324, maxiter=4)
+    bound = float(partial.residual_norms.numpy()[0]) / 1.2
+    result = eigen.lobpcg(matrix, 1, tol=5e-324, atol=bound, maxiter=100)
+    result.check()
+    test.assertLessEqual(float(result.residual_norms.numpy()[0]), bound)
+
+
 def test_small_initial_vector(test, device):
     """Leave an eigenvector start whose squared norm underflows and find the requested mode."""
     diagonal, mass = np.array([2.0, 4.0]), np.array([2.0, 2.0])
@@ -463,6 +477,7 @@ for test_function in (
     test_deflation,
     test_small_scale_and_absolute_tolerance,
     test_absolute_tolerance_alone,
+    test_subnormal_tolerance,
     test_small_initial_vector,
     test_partitioned_preconditioner,
     test_invalid_requests,
