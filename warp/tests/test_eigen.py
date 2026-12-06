@@ -211,6 +211,15 @@ def test_small_initial_vector(test, device):
     _check(test, result, diagonal, [2.0], mass)
 
 
+def test_small_mass_scale(test, device):
+    """Normalize the Krylov basis under a mass matrix near the bottom of the float64 range."""
+    diagonal, mass = np.array([2.0e-151, 4.0e-151]), np.full(2, 1.0e-302)
+    metric = _array(mass, device)
+    mass_inverse = linear.KrylovSolve(metric, method="cg", tol=1e-14)
+    result = eigen.krylov_schur(_array(diagonal, device), 1, mass=metric, mass_inverse=mass_inverse, which="LA", ncv=2)
+    _check(test, result, diagonal, [4.0e151], mass)
+
+
 def test_partitioned_preconditioner(test, device):
     """Accept a block preconditioner whose own preconditioner is prepared for one capacity."""
     diagonal = np.arange(1.0, 41.0)
@@ -479,6 +488,7 @@ for test_function in (
     test_absolute_tolerance_alone,
     test_subnormal_tolerance,
     test_small_initial_vector,
+    test_small_mass_scale,
     test_partitioned_preconditioner,
     test_invalid_requests,
     test_inner_failure_and_reset,

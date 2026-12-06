@@ -174,7 +174,9 @@ def basis_norm(q: wp.array2d[wp.float64], norm: wp.array2d[wp.float64], j: int):
 @wp.kernel
 def basis_scale(q: wp.array2d[wp.float64], norm: wp.array2d[wp.float64], j: int):
     i = wp.tid()
-    q[j, i] = q[j, i] / wp.sqrt(wp.max(norm[0, 0], wp.float64(1.0e-300)))
+    # A zero, negative or NaN squared norm gives nothing valid to divide by, so the row stays as it is.
+    if norm[0, 0] > wp.float64(0.0):
+        q[j, i] = q[j, i] / wp.sqrt(norm[0, 0])
 
 
 @wp.kernel
