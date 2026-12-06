@@ -48,11 +48,14 @@ Results are sorted by ascending eigenvalue and mass-normalized. Inspect
 :meth:`EigenResult.check` outside capture to raise on failure. Small residuals
 alone do not prove spectral completeness for an arbitrary starting subspace.
 
-These norms are accumulated as sums of squares in float64. Scale the problem so
-that ``||A u||`` and ``|lambda| ||M u||`` stay between about ``1e-130`` and
-``1e150``. Above that range the squares overflow and a solve ends with
-:attr:`EigenStatus.NONFINITE`. Below it they underflow, and a solve can report
-convergence for inaccurate pairs.
+These norms are accumulated as sums of squares in float64. As a guide, scale the
+problem so that ``||A u||`` and ``|lambda| ||M u||`` stay between about
+``1e-130`` and ``1e150``. Far above that range the squares can overflow, and a
+solve then ends with :attr:`EigenStatus.NONFINITE`. Far below it they can
+underflow, and a solve can then report convergence for inaccurate pairs;
+:meth:`EigenResult.check` uses the same norms and does not detect this. A zero
+eigenvalue leaves the relative term with nothing to scale by, so pass a positive
+``atol`` to accept such a pair.
 
 Complex, nonsymmetric, singular-mass, batched independent eigenproblems and
 reverse-mode differentiation are outside this initial API. A ``warp.Tape``
