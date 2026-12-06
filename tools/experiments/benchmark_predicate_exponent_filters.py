@@ -359,6 +359,12 @@ def edge_flip(device, repeats):
                     return quick
             return predicates._incircle.sign(points)
 
+        sign = geo.incircle if label == "native" else predicate
+
+        @wp.func(name=f"in_circle_flip_{label}")
+        def in_circle(a: wp.vec2, b: wp.vec2, c: wp.vec2, d: wp.vec2):
+            return sign(a, b, c, d) > 0
+
         # Give each copy of the unmodified caller its own Warp module so its
         # kernels compile with the selected predicate and can be timed in pairs.
         alias = f"delaunay_exponent_benchmark_{label}"
@@ -370,7 +376,8 @@ def edge_flip(device, repeats):
         lines, start = inspect.getsourcelines(delaunay.delaunay_edge_flip)
         source = inspect.getsourcelines(delaunay)[0][: start - 1 + len(lines)]
         exec(compile("".join(source), delaunay.__file__, "exec"), module.__dict__)
-        module.incircle = geo.incircle if label == "native" else predicate
+        # The flipper's own test is approximate. Substitute the exact decision.
+        module.in_circle = in_circle
         return module.delaunay_edge_flip
 
     callers = {k: caller(k, dt) for k, dt in (("baseline", wp.float32), ("native", wp.float32), ("wide", wp.float64))}

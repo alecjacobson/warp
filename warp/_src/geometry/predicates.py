@@ -191,6 +191,9 @@ def orient2d_with_estimate(a: wp.vec2, b: wp.vec2, c: wp.vec2) -> PredicateEstim
     The estimate can round to signed zero or infinity for binary64 inputs.
     Both fields are nondifferentiable.
 
+    On CUDA, binary64 operands require ``block_dim <= 256`` and reserve extra
+    stack memory. See :ref:`geometric_predicates_gpu_resources`.
+
     .. testcode::
 
         import warp.geometry as geo
@@ -426,6 +429,9 @@ def orient3d_with_estimate(a: wp.vec3, b: wp.vec3, c: wp.vec3, d: wp.vec3) -> Pr
     The estimate can round to signed zero or infinity for binary64 inputs.
     Both fields are nondifferentiable.
 
+    On CUDA, binary64 operands require ``block_dim <= 256`` and reserve extra
+    stack memory. See :ref:`geometric_predicates_gpu_resources`.
+
     .. testcode::
 
         import warp.geometry as geo
@@ -646,6 +652,9 @@ def incircle_with_estimate(a: wp.vec2, b: wp.vec2, c: wp.vec2, q: wp.vec2) -> Pr
     All sites must be finite and have the same precision (binary32 or binary64).
     The estimate can round to signed zero or infinity for binary64 inputs.
     Both fields are nondifferentiable.
+
+    On CUDA, binary64 operands require ``block_dim <= 256`` and reserve extra
+    stack memory. See :ref:`geometric_predicates_gpu_resources`.
 
     .. testcode::
 
@@ -902,6 +911,9 @@ def incircle_weighted_with_estimate(
     The estimate can round to signed zero or infinity for binary64 inputs.
     Both fields are nondifferentiable.
 
+    On CUDA, binary64 operands require ``block_dim <= 256`` and reserve extra
+    stack memory. See :ref:`geometric_predicates_gpu_resources`.
+
     .. testcode::
 
         import warp.geometry as geo
@@ -1001,6 +1013,9 @@ def insphere(a: wp.vec3, b: wp.vec3, c: wp.vec3, d: wp.vec3, q: wp.vec3) -> wp.i
     All sites must be finite and have the same precision (binary32 or binary64).
     The sign is nondifferentiable.
 
+    On CUDA, binary64 operands require ``block_dim <= 256`` and reserve extra
+    stack memory. See :ref:`geometric_predicates_gpu_resources`.
+
     .. testcode::
 
         import warp.geometry as geo
@@ -1083,6 +1098,9 @@ def insphere_slow_expansion(a: wp.vec3, b: wp.vec3, c: wp.vec3, d: wp.vec3, q: w
 
     All sites must be finite and have the same precision (binary32 or binary64).
 
+    On CUDA, binary64 operands require ``block_dim <= 256`` and reserve extra
+    stack memory. See :ref:`geometric_predicates_gpu_resources`.
+
     .. testcode::
 
         import warp.geometry as geo
@@ -1148,6 +1166,9 @@ def insphere_with_estimate(a: wp.vec3, b: wp.vec3, c: wp.vec3, d: wp.vec3, q: wp
     All sites must be finite and have the same precision (binary32 or binary64).
     The estimate can round to signed zero or infinity for binary64 inputs.
     Both fields are nondifferentiable.
+
+    On CUDA, binary64 operands require ``block_dim <= 256`` and reserve extra
+    stack memory. See :ref:`geometric_predicates_gpu_resources`.
 
     .. testcode::
 
@@ -1273,6 +1294,9 @@ def insphere_weighted(
     All sites and squared-distance weights must be finite and have the same precision (binary32 or binary64).
     A positive query weight lowers its power distance.
     The sign is nondifferentiable.
+
+    On CUDA, binary64 operands require ``block_dim <= 256`` and reserve extra
+    stack memory. See :ref:`geometric_predicates_gpu_resources`.
 
     .. testcode::
 
@@ -1422,6 +1446,9 @@ def insphere_weighted_slow_expansion(
 
     All sites and squared-distance weights must be finite and have the same precision (binary32 or binary64).
 
+    On CUDA, binary64 operands require ``block_dim <= 256`` and reserve extra
+    stack memory. See :ref:`geometric_predicates_gpu_resources`.
+
     .. testcode::
 
         import warp.geometry as geo
@@ -1531,6 +1558,9 @@ def insphere_weighted_with_estimate(
     A positive query weight lowers its power distance.
     The estimate can round to signed zero or infinity for binary64 inputs.
     Both fields are nondifferentiable.
+
+    On CUDA, binary64 operands require ``block_dim <= 256`` and reserve extra
+    stack memory. See :ref:`geometric_predicates_gpu_resources`.
 
     .. testcode::
 
