@@ -413,7 +413,7 @@ class KrylovSchur(ProjectedState):
         wp.launch(K.basis_scale, self.n, [self.q, self.norm, j], device=self.device)
 
     def _recover_eager(self, j):
-        # Gated kernels are only used outside captured replay.
+        # Gated kernels decide on device, so a capture without conditional nodes can record them too.
         wp.launch(
             K.fallback_seed,
             self.n,

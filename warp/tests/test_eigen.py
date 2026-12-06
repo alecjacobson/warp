@@ -270,10 +270,14 @@ def test_capture_without_conditional_nodes(test, device):
         patch.object(wp, "capture_if", side_effect=unexpected),
         patch.object(wp, "capture_while", side_effect=unexpected),
     ):
-        for factory, kwargs in ((eigen.lobpcg, {}), (eigen.krylov_schur, {"which": "SA", "ncv": 16})):
-            with test.subTest(algorithm=factory.__name__):
-                result = factory(_array(diagonal, device), 3, maxiter=30, **kwargs)
-                _check(test, result, diagonal, [1.0, 2.0, 3.0])
+        for solver, kwargs in ((eigen.LOBPCG, {}), (eigen.KrylovSchur, {"which": "SA", "ncv": 16})):
+            with test.subTest(algorithm=solver.__name__):
+                state = solver(_array(diagonal, device), 3, maxiter=30, **kwargs).prepare()
+                _check(test, state(), diagonal, [1.0, 2.0, 3.0])
+                if solver is eigen.KrylovSchur:
+                    # Its restarts go through breakdown recovery, so the kernels recorded in place of a
+                    # conditional node have acted.
+                    test.assertGreater(int(state._core.recoveries.numpy()[0]), 0)
 
 
 def test_shared_memory_limit(test, device):
@@ -283,6 +287,8 @@ def test_shared_memory_limit(test, device):
     with (
         patch.object(device, "max_shared_memory_per_block", 65536),
         patch("warp._src.optim.eigen.solver.jacobi_kernel", side_effect=unexpected),
+        # Ada devices would otherwise take the global rounds at this size and never meet the limit.
+        patch("warp._src.optim.eigen.solver.GlobalJacobi", return_value=None),
     ):
         result = eigen.krylov_schur(_array(diagonal, device), 3, which="SA", ncv=64, maxiter=30)
         _check(test, result, diagonal, [1.0, 2.0, 3.0])
