@@ -8,6 +8,7 @@ corrections, solver settings, and contact capacities remain those of the example
 Run baseline before topology so matched-state timings can load its checkpoints.
 Use bolt_topology to change only the nut/bolt example's bolt bake; optionally
 preserve its original collision-edge filtering to isolate the query substitution.
+Weld exactly coincident bolt vertices with --weld-bolt; retain the nut unchanged.
 """
 
 import argparse
@@ -35,7 +36,9 @@ EXAMPLES = {
     "rj45": ("contacts.example_contacts_rj45_plug", 100, []),
     "nut_bolt": ("contacts.example_nut_bolt_sdf", 120, ["--solver", "xpbd", "--world-count", "1"]),
 }
-SOURCE_FILES = ["kernels.py", "soft_contacts_mesh.py", "types.py", "sdf_utils.py"]
+SOURCE_FILES = [
+    f"newton/_src/geometry/{name}" for name in ("kernels.py", "soft_contacts_mesh.py", "types.py", "sdf_utils.py")
+] + ["newton/examples/contacts/example_nut_bolt_sdf.py"]
 
 PARTITION_SIGN = '''@wp.func_native("""
 #if defined(__CUDA_ARCH__)
@@ -81,7 +84,7 @@ def _mesh_partition_sign(
 '''
 
 
-def prepare_source(root, mode, preserve_sdf_edge_policy=False):
+def prepare_source(root, mode, preserve_sdf_edge_policy=False, weld_bolt=False):
     """Restore this study's source files from the pin, then apply the requested variant."""
     head = subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"], text=True).strip()
     if head != NEWTON_REVISION:
@@ -89,8 +92,8 @@ def prepare_source(root, mode, preserve_sdf_edge_policy=False):
     manifest_path = root / ".topology-sign-benchmark-files.json"
     previous = json.loads(manifest_path.read_text()) if manifest_path.exists() else {}
     updates = {}
-    for name in SOURCE_FILES:
-        relative = f"newton/_src/geometry/{name}"
+    for relative in SOURCE_FILES:
+        name = Path(relative).name
         source = subprocess.check_output(["git", "-C", str(root), "show", f"HEAD:{relative}"], text=True)
         current = (root / relative).read_text()
         if current != source and hashlib.sha256(current.encode()).hexdigest() != previous.get(relative):
@@ -146,13 +149,26 @@ def prepare_source(root, mode, preserve_sdf_edge_policy=False):
                 f"res = wp.mesh_query_point_sign_{query_method}(mesh, point, max_dist)",
                 "res = wp.mesh_query_point_sign_normal_with_topology(mesh, point, max_dist)",
             )
+        if weld_bolt and name == "example_nut_bolt_sdf.py":
+            old = "    mesh = newton.Mesh(vertices, indices)"
+            if source.count(old) != 1:
+                raise ValueError("Nut/bolt mesh loading source changed")
+            source = source.replace(
+                old,
+                """    if Path(mesh_file).name == "factory_bolt_m20_loose.obj":
+        vertices, inverse = np.unique(vertices, axis=0, return_inverse=True)
+        indices = np.asarray(inverse[indices], dtype=np.int32)
+
+"""
+                + old,
+            )
         updates[relative] = source
     for relative, source in updates.items():
         (root / relative).write_text(source)
     manifest_path.write_text(
         json.dumps({path: hashlib.sha256(source.encode()).hexdigest() for path, source in updates.items()})
     )
-    return subprocess.check_output(["git", "-C", str(root), "diff", "--", "newton/_src/geometry"], text=True)
+    return subprocess.check_output(["git", "-C", str(root), "diff", "--", *SOURCE_FILES], text=True)
 
 
 def state_arrays(state):
@@ -197,6 +213,7 @@ def mesh_summary(mesh):
         "inconsistent_paired_edges": int(np.count_nonzero((counts == 2) & (orientation != 0))),
         "vertices_sha256": hashlib.sha256(np.asarray(mesh.vertices).tobytes()).hexdigest(),
         "indices_sha256": hashlib.sha256(faces.tobytes()).hexdigest(),
+        "triangle_positions_sha256": hashlib.sha256(np.asarray(mesh.vertices)[faces].tobytes()).hexdigest(),
     }
 
 
@@ -278,17 +295,22 @@ def main():
     parser.add_argument(
         "--preserve-sdf-edge-policy", action="store_true", help="Keep the bolt's original collision-edge filtering."
     )
+    parser.add_argument(
+        "--weld-bolt", action="store_true", help="Merge exactly coincident bolt vertices before baking."
+    )
     parser.add_argument("--prepare-only", action="store_true")
     args = parser.parse_args()
     if args.mode == "bolt_topology" and args.example != "nut_bolt":
         parser.error("bolt_topology requires --example nut_bolt")
     if args.preserve_sdf_edge_policy and args.mode != "bolt_topology":
         parser.error("--preserve-sdf-edge-policy requires --mode bolt_topology")
+    if args.weld_bolt and (args.example != "nut_bolt" or args.mode not in ("baseline", "bolt_topology")):
+        parser.error("--weld-bolt requires --example nut_bolt and --mode baseline or bolt_topology")
     args.newton = args.newton.resolve()
     args.output = args.output.resolve()
     reference_output = args.reference_output.resolve() if args.reference_output else args.output
     args.output.mkdir(parents=True, exist_ok=True)
-    patch = prepare_source(args.newton, args.mode, args.preserve_sdf_edge_policy)
+    patch = prepare_source(args.newton, args.mode, args.preserve_sdf_edge_policy, args.weld_bolt)
     (args.output / f"{args.mode}.patch").write_text(patch)
     if args.prepare_only:
         return
@@ -307,6 +329,7 @@ def main():
             "auto" if args.preserve_sdf_edge_policy else "normal" if args.mode != "baseline" else None
         ),
         "preserve_sdf_edge_policy": args.preserve_sdf_edge_policy,
+        "weld_bolt": args.weld_bolt,
     }
     out = args.output / f"{args.example}-{args.mode}.json"
     try:
@@ -468,6 +491,7 @@ def main():
                         }
             result["trajectory_differences"] = differences
         result["collision_timings"] = []
+        result["simulation_graph_timings"] = []
         pipeline = getattr(example, "collision_pipeline", getattr(example, "pipeline", None))
         for frame in checkpoints:
             reference_path = reference_output / f"{args.example}-baseline-frame-{frame}.npz"
@@ -503,6 +527,28 @@ def main():
                     "contact_counts": counts,
                 }
             )
+            if args.example == "nut_bolt":
+                # Time the existing physics graph without the example's host-side test tracking.
+                if example.graph is None:
+                    raise ValueError("Nut/bolt example did not capture its simulation graph")
+                with np.load(reference_path) as reference:
+                    arrays = {name: reference[name] for name in reference.files}
+                graph_times = []
+                for iteration in range(args.rounds + 3):
+                    for state in (example.state_0, example.state_1):
+                        for name, values in arrays.items():
+                            getattr(state, name).assign(values)
+                    elapsed = float(timed_graph(example.graph, wp.get_device(), begin, end))
+                    if iteration >= 3:
+                        graph_times.append(elapsed)
+                result["simulation_graph_timings"].append(
+                    {
+                        "baseline_frame": frame,
+                        "reference_sha256": hashlib.sha256(reference_path.read_bytes()).hexdigest(),
+                        "ms": graph_times,
+                        "median_ms": float(np.median(graph_times)),
+                    }
+                )
         result["completed"] = True
         viewer.close()
     except Exception as error:

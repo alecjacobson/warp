@@ -25,6 +25,7 @@ to the measured work, not to the entire simulation.
 | RJ45 socket/plug/latch | Winding | GPU SDF construction | 44.29 | 3.064 | 14.5× | Stability tests pass, but scripted insertion stops 4.22 mm earlier and changes latch deflection. **Material behavioral change.** |
 | M20 nut/bolt | Nut: winding; bolt: parity | GPU SDF construction | 2098.9 | 163.35 | 12.9× | Built-in tests pass, but sampled mesh penetration increases substantially at both 120 and 240 frames. **Material behavioral change.** |
 | M20 bolt only, nut unchanged | Bolt: parity; nut retains winding | Bolt GPU SDF construction | 105.2 | 66.74 | 1.58× | Original collision-edge policy retained; simulation becomes nonfinite by frame 160. **Unsuitable as a drop-in switch.** |
+| M20 bolt welded, nut unchanged | Bolt: parity; nut retains winding | Bolt GPU SDF construction | 104.9 | 68.08 | 1.54× | Both pass 120/240 frames; sampled penetration stays below 0.008 mm and final body positions differ by at most 0.041 mm. |
 
 The runtime advantage is clearest for the bear/cloth and Style3D cases. The
 small gripper improvement repeated, but signing occupies only part of its
@@ -142,9 +143,8 @@ variants; the variant retaining original edge filtering has one five-bake run.
 Full simulations follow baking. All timing windows held the exclusive GPU lock;
 CPU quota/throttling and limited MIG process visibility are recorded as before.
 An audit merging exactly equal float32 vertex positions produces closed,
-consistently oriented indexed connectivity for the bolt, but no welded-geometry
-simulation was run. This identifies a possible next experiment, not a validated
-repair.
+consistently oriented indexed connectivity for the bolt. The following experiment
+tests that repair while retaining the original SDF collision-edge policy.
 
 Individual measurements are in
 [`newton-bolt-only-sign-timings.csv`](newton-bolt-only-sign-timings.csv).
@@ -152,15 +152,80 @@ Local `bolt-only-summary.json`, `bolt-only-penetration.json`, and the
 `bolt-only/`, `bolt-only-long/`, and `bolt-only-solid/` directories retain the
 results, checkpoints, geometry audits, and source patches.
 
+## Welded bolt, original policies retained
+
+This experiment changes only the bolt's vertex sharing and SDF signing. It
+merges exactly equal float32 positions before constructing the Newton mesh,
+reducing 31,830 vertices to 18,381. All 36,758 triangles retain exactly the same
+coordinates, winding, and order; triangle-coordinate hashes match the unchanged
+baseline. The welded bolt has no boundary, nonmanifold, or inconsistently oriented
+paired edges. The nut's vertex/index hashes and winding bake remain unchanged.
+Runtime queries, the original solid-SDF collision-edge filtering, solver settings,
+SDF resolution, and narrow-band settings also remain unchanged.
+
+Both independent runs complete all 120/240 frames and pass the example's original
+rotation/descent checks. The same seven-ray parity validation against the original
+bolt geometry gives:
+
+| Frames | Baseline maximum sampled penetration (mm) | Welded topology (mm) | Samples deeper than 0.1 mm, either variant |
+| ---: | ---: | ---: | ---: |
+| 120 | 0.00327 | 0.00789 | 0 |
+| 240 | 0.00303 | 0.00292 | 0 |
+
+Final nut-position differences are 0.0315 and 0.0381 mm; across both bodies the
+largest final position difference is 0.0403 mm. Nut orientation differs by 1.23
+and 2.02 degrees, respectively, so the trajectories are close rather than
+identical. These tests find no substantial behavioral regression for this
+configuration; they do not certify all solvers, scene sizes, or trajectories.
+
+Five warm uncached bakes per mesh in each run, with the variant order reversed
+for the second run, give:
+
+| Work | Original bolt/parity | Welded bolt/topology | Speedup |
+| --- | ---: | ---: | ---: |
+| Bolt GPU SDF construction | 104.9 ms | 68.08 ms | 1.54× |
+| Bolt `build_sdf()` wall time | 293.0 ms | 250.1 ms | 1.17× |
+| Combined bolt/nut GPU construction | 2057 ms | 2031 ms | 1.01× |
+
+The standalone exact-weld operation costs about 11.7 ms on the CPU (median of ten
+warm measurements), once per loaded bolt. That cost is outside the bake timings.
+The unchanged nut still costs about 1,950 ms, so the 36.9 ms bolt GPU saving
+corresponds to about 1.8% of combined GPU bake cost if the nut cost is held fixed.
+The measured combined difference remains comparable to variation in the nut's
+unchanged winding bake. This is primarily an improvement in bolt preparation,
+not an established whole-demo speedup.
+
+There is a small possible runtime cost. A separate matched-state check of the
+example's existing collision-plus-solver graph measures **0.916→0.928 ms (+1.3%)**;
+an event-instrumented repeat in reverse variant order measures
+**0.920→0.967 ms (+5.1%)**. Both state buffers are restored before each of 11
+measurements at each of four baseline checkpoints, following three warmups.
+During the latter independently evolving simulation, events immediately around
+the physics graph give median **0.940→0.957 ms (+1.8%)**. These runs also pass the
+full 240-frame example checks. The original whole-step timer includes host-side
+test tracking and follows different trajectories: it showed a roughly 10%
+difference in some runs, which reduced to 1.8% in the instrumented repeat.
+We do not dismiss the smaller GPU-time increase as noise or claim a simulation
+speedup. The scope is the welded bolt's faster bake and the successful tested
+simulation behavior.
+
+Warp was `7468b3f50`, with the same pinned Newton and assets. The two warmed
+campaigns are retained in `welded-bolt/` and `welded-bolt-long/`, with summary,
+penetration, and standalone weld-cost JSON alongside them. The timing CSV linked
+above includes these runs and records whether the bolt was welded. The runtime
+checks are retained in `welded-bolt-step/` and `welded-bolt-trace/`, including the
+individual graph timings; `profile_step_graph.py` alongside them contains the
+diagnostic event instrumentation.
+
 ## Integration and measurement
 
-The experiment enables `support_sign_normal_with_topology=True` on runtime and
+The original all-mesh experiment enables `support_sign_normal_with_topology=True` on runtime and
 bake meshes; substitutes the common signed-query dispatcher and the cooperative
 full-surface helper; and replaces the normal SDF distance helper. The cooperative
 helper retains its lane grouping, recovery query, and broadcast. Existing runtime
 boundary corrections and mesh-property classifications remain in place.
 
-SDF examples explicitly select `sign_method="normal"`, whose distance helper is
+Its SDF examples explicitly select `sign_method="normal"`, whose distance helper is
 backed by topology signing in the modified checkout. This also applies Newton's
 existing normal-bake collision-edge policy. A query-only substitution initially
 left the solid-SDF edge policy in place and produced catastrophic nut/bolt
@@ -200,8 +265,9 @@ collision graphs avoid host submission gaps within the timed pass.
 ## Reproduction and retained data
 
 The runner requires the Warp feature branch and a **disposable checkout** of the
-pinned Newton revision. It restores and modifies four Newton geometry files per
-variant. Extra Python packages used by these examples/checks are `usd-core`,
+pinned Newton revision. It restores four Newton geometry files and the nut/bolt
+example's loading function, then applies the selected variant. Extra Python
+packages used by these examples/checks are `usd-core`,
 `trimesh`, `scipy`, `GitPython`, and `networkx`; install them into the existing
 project environment. Asset URLs and SHA-256 hashes are in
 [`newton-example-sign-assets.json`](newton-example-sign-assets.json). Predownload
@@ -264,6 +330,29 @@ uv run --no-sync tools/verify_newton_nut_penetration.py --root <root> \
     --campaigns bolt-only bolt-only-long --modes baseline bolt_topology \
     --output <root>/bolt-only-penetration.json
 ```
+
+For the welded comparison, use new output directories `welded-bolt` and
+`welded-bolt-long`. Leave the baseline command unchanged and run the variant with:
+
+```bash
+uv run --no-sync tools/benchmark_newton_examples_topology.py \
+    --newton <disposable-newton-checkout> --assets <root>/assets \
+    --output <root>/welded-bolt --example nut_bolt --mode bolt_topology \
+    --preserve-sdf-edge-policy --weld-bolt --bake-repeats 5
+
+uv run --no-sync tools/verify_newton_nut_penetration.py --root <root> \
+    --campaigns welded-bolt welded-bolt-long --modes baseline bolt_topology \
+    --output <root>/welded-bolt-penetration.json
+```
+
+Repeat baseline and variant with `--frames 240` into `welded-bolt-long` before
+running the validator. Welding adds a guarded change to the disposable nut/bolt
+example's mesh-loading function; restoring baseline removes it along with the
+signing changes. The runner also records matched-state simulation-graph timings
+for nut/bolt. For the separate runtime check, use `--frames 240 --bake-repeats 0`
+and `--reference-output <root>/welded-bolt-long` for both variants, with a new
+output directory. Zero bake repeats still performs the initial bake and full
+simulation.
 
 The [timing CSV](newton-example-sign-timings.csv) contains individual final GPU
 measurements and SDF wall times. Detailed JSON, geometry audits, source patches,
