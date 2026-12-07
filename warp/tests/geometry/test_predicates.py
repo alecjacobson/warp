@@ -169,6 +169,7 @@ def _cases(dim, lifted, weighted, dtype=np.float32):
 
 
 def _check_family(test, device, predicate, dim, lifted, weighted, fast_math, fuse_fp, dtype):
+    """Check every call form of one predicate family against rational determinants."""
     name = predicate
     count = dim + 1 + lifted
     Points = wp.types.matrix((count, dim), dtype)
@@ -295,7 +296,7 @@ class TestGeometryPredicates(unittest.TestCase):
 
 
 def _check_slow_cooperative(test, device, predicate, dim, lifted, weighted, dtype):
-    """Each block repeatedly reuses its workspace and broadcasts each exact sign to every lane."""
+    """Check that each block reuses its workspace and broadcasts each exact sign to every lane."""
     count = dim + 1 + lifted
     Points = wp.types.matrix((count, dim), dtype)
     Weights = wp.types.vector(count, dtype)
@@ -321,6 +322,7 @@ def _check_slow_cooperative(test, device, predicate, dim, lifted, weighted, dtyp
 
 
 def test_predicate_gradients(test, device, dtype):
+    """Check that ``orient2d_approx`` propagates gradients and the exact estimate adds none."""
     Vec = wp.vec2d if dtype == wp.float64 else wp.vec2
 
     @wp.kernel(module="unique")
