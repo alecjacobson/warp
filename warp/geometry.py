@@ -35,6 +35,9 @@ a signed FP64 magnitude in determinant units and ``_approx`` for a determinant
 in the input precision. For FP64 sites the estimate may round to signed zero
 or infinity. Read the separate ``sign`` field for decisions. Only a certified ``_fast_filter`` result carries a usable
 sign. Retry uncertain cases with ``_slow_expansion`` on the original operands.
+Nonfinite sites and weights are outside the contract: ``_fast_filter`` reports
+``PredicateStatus.INVALID`` for them, and every other call returns an unspecified
+result.
 For the filtered ``_cooperative`` calls, every lane supplies its own query
 or passes ``active=False`` for padding. With ``*_slow_expansion_cooperative``,
 all lanes supply the same query and receive the same exact sign. Exact calls accept
