@@ -3,7 +3,7 @@
 
 # Replaying Shewchuk Revisited in Warp
 
-Shewchuk Revisited supplies binary64 inputs for `orient2d`, `orient3d`, `incircle` and `insphere`. Its exact integer determinant gives a per-call oracle, including exact zero. A Warp experiment reads the original operands and replays each predicate's calls in order, preserving duplicates. The normal Warp test suite also includes two self-contained cancellation cases per overload, in opposite point orders. [Pinned upstream tree][upstream] · [Warp replay](../tools/experiments/revisited/replay.py) · [Unit tests](../warp/tests/geometry/test_predicates.py)
+Shewchuk Revisited supplies binary64 inputs for `orient2d`, `orient3d`, `incircle` and `insphere`. Its exact integer determinant gives a per-call oracle, including exact zero. A Warp experiment reads the original operands and replays each predicate's calls in order, preserving duplicates. The normal Warp test suite also includes two self-contained cancellation cases per overload, in opposite point orders. [Pinned upstream tree][upstream] · [Warp replay](https://github.com/alecjacobson/warp/blob/9a90af93c8c4f032dcaa93a880f384a4f1f5dfc3/tools/experiments/revisited/replay.py) · [Unit tests](../warp/tests/geometry/test_predicates.py)
 
 ## Which inputs are worth borrowing?
 
@@ -36,7 +36,7 @@ The optional weighted replay sets each power weight to the site's stored x coord
 
 ## Timing the original call streams
 
-Warp ran 60,069 binary64 rows per device from five synthetic workloads and ten Delaunay triangulations, including a separate 1,024-call prefix per predicate from the sphere triangulation. Of those rows, 55,973 also had finite FP32 projections. The other 4,096 came from the shifted wide-sliver workload. The [measurement CSV](exact-predicate-revisited.csv) gives all four schedules for both precisions on CPU and CUDA, source-operand hashes and paired scalar/split-cooperative ratios. Empty timings indicate zero finite calls.
+Warp ran 60,069 binary64 rows per device from five synthetic workloads and ten Delaunay triangulations, including a separate 1,024-call prefix per predicate from the sphere triangulation. Of those rows, 55,973 also had finite FP32 projections. The other 4,096 came from the shifted wide-sliver workload. The [measurement CSV](https://github.com/alecjacobson/warp/blob/9a90af93c8c4f032dcaa93a880f384a4f1f5dfc3/design/exact-predicate-revisited.csv) gives all four schedules for both precisions on CPU and CUDA, source-operand hashes and paired scalar/split-cooperative ratios. Empty timings indicate zero finite calls.
 
 The table gives median **microseconds per FP64 batch on CUDA**. The grids, clusters and uniform triangulations used 64 sites. The circle and sphere used 512 sites. Each full trace includes every recorded call of its predicate, including exact ties.
 
@@ -53,11 +53,11 @@ The table gives median **microseconds per FP64 batch on CUDA**. The grids, clust
 
 The integer-grid filter certified all 256 cospherical ties. All 8,656 rounded-sphere queries had nonzero exact determinants and went to the retry queue. On the first 1,024 sphere queries, split cooperative was 1.98× faster than scalar (paired 95% interval 1.98–1.99×). On the full trace, scalar was 3.09× faster. This runner assigns at most 256 cooperative retry groups to `insphere`. The ranking applies to that launch policy and batch size. On the FP32 projection of the full sphere, 4,265 signs changed and every query certified. The binary64 trace is the one that reproduces upstream's triangulation decisions.
 
-Each device used the same contiguous stored operands and default Warp caller flags. Timings are medians of 11 paired rounds on warmed kernels and resident data, with host synchronization after every schedule. They include queue reset, filtering, retries and scatter. Generation, oracle evaluation, transfers and mesh construction precede timing. CUDA used graph replay with 32 lanes on the RTX PRO 6000 Blackwell Server Edition MIG 1g.24gb and NVRTC 13.2. CPU used one pinned AMD EPYC 9B45 core and a tile width of one. The four-core cgroup recorded zero throttled time during the timed runs. The exporter was built with GCC 11.4. These timings measure Warp schedules on Revisited's inputs. [Timing harness](../tools/experiments/benchmark_predicates.py)
+Each device used the same contiguous stored operands and default Warp caller flags. Timings are medians of 11 paired rounds on warmed kernels and resident data, with host synchronization after every schedule. They include queue reset, filtering, retries and scatter. Generation, oracle evaluation, transfers and mesh construction precede timing. CUDA used graph replay with 32 lanes on the RTX PRO 6000 Blackwell Server Edition MIG 1g.24gb and NVRTC 13.2. CPU used one pinned AMD EPYC 9B45 core and a tile width of one. The four-core cgroup recorded zero throttled time during the timed runs. The exporter was built with GCC 11.4. These timings measure Warp schedules on Revisited's inputs. [Timing harness](https://github.com/alecjacobson/warp/blob/9a90af93c8c4f032dcaa93a880f384a4f1f5dfc3/tools/experiments/benchmark_predicates.py)
 
 ## Reproduction
 
-From the Warp checkout, set `run_dir` to an empty directory. The exporter uses the upstream generator, stage classifier and triangulator directly. Building it requires CMake and a C++20 compiler. The upstream `differential` executable already exports its correctness corpus.
+The benchmark harnesses and measurement CSVs are not part of the Warp repository. They are kept on the development branch at [alecjacobson/warp@9a90af93c](https://github.com/alecjacobson/warp/tree/9a90af93c8c4f032dcaa93a880f384a4f1f5dfc3/tools/experiments), and the `tools.experiments` commands below run from a checkout of that commit. Set `run_dir` to an empty directory. The exporter uses the upstream generator, stage classifier and triangulator directly. Building it requires CMake and a C++20 compiler. The upstream `differential` executable already exports its correctness corpus.
 
 ```bash
 run_dir=$(mktemp -d)
