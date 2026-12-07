@@ -24,6 +24,7 @@ to the measured work, not to the entire simulation.
 | Mesh gripper/soft grid | Parity | Collision pass | 0.1565 | 0.1539 | 1.02× | Both pass the complete 360-frame grip/lift/hold sequence. |
 | RJ45 socket/plug/latch | Winding | GPU SDF construction | 44.29 | 3.064 | 14.5× | Stability tests pass, but scripted insertion stops 4.22 mm earlier and changes latch deflection. **Material behavioral change.** |
 | M20 nut/bolt | Nut: winding; bolt: parity | GPU SDF construction | 2098.9 | 163.35 | 12.9× | Built-in tests pass, but sampled mesh penetration increases substantially at both 120 and 240 frames. **Material behavioral change.** |
+| M20 bolt only, nut unchanged | Bolt: parity; nut retains winding | Bolt GPU SDF construction | 105.2 | 66.74 | 1.58× | Original collision-edge policy retained; simulation becomes nonfinite by frame 160. **Unsuitable as a drop-in switch.** |
 
 The runtime advantage is clearest for the bear/cloth and Style3D cases. The
 small gripper improvement repeated, but signing occupies only part of its
@@ -100,6 +101,56 @@ cloth displacement is 1.19 mm maximum and its hold-in-air check passes. The bag
 case has 0.35 mm maximum body-position difference and 0.0165 mm maximum cloth
 position difference. Contact solvers also show small run-to-run differences with
 an unchanged signing method.
+
+## Bolt-only follow-up
+
+The automatic SDF selection is a useful conservative filter: the nut and all
+RJ45 parts select winding, so their replacement changes the intended solid
+classification. However, selecting parity does not establish eligibility for
+topology signing either. The bolt passes Newton's geometric watertightness check
+while its imported shared-index connectivity has 26,892 boundary edges.
+
+This follow-up keeps the nut on winding and leaves all runtime queries unchanged.
+Only the bolt's bake uses topology signing, with adjacency constructed for that
+bake mesh. Geometry and solver settings remain unchanged. With the original
+solid-SDF collision-edge filtering retained, the bolt's GPU bake improves from
+**105.2 to 66.74 ms (1.58×)** and its warmed `build_sdf()` wall time from
+**292.3 to 255.5 ms (1.14×)**. The attempted 240-frame simulation becomes nonfinite
+by checkpoint 160, so the faster bake is not an acceptable replacement.
+
+Two additional runs use Newton's normal-SDF edge policy for the bolt while still
+keeping the nut on winding. They also fail: nonfinite state is observed by
+checkpoints 120 and 240, respectively. Their mean bolt GPU bake is 66.93 ms.
+Thus retaining the original edge filtering does not remove the regression.
+Both fresh unchanged baselines pass their full 120/240-frame runs and original
+rotation/descent checks. The independent seven-ray parity check finds maximum
+sampled penetration of 0.0020 and 0.0027 mm, with no samples deeper than 0.1 mm.
+Failed runs are reported as failures rather than assigned final penetration
+statistics; their last requested frames may not be reached.
+
+The nut's unchanged winding bake dominates the combined cost at about 1,950 ms.
+Holding that cost fixed, saving 38.5 ms on the bolt would reduce the combined GPU
+bake by only about **1.9%**. Actual combined sums are 2051 ms for the baselines
+and 2026 ms for the variant retaining original edge filtering, but run-to-run
+variation in the unchanged nut cost is comparable to this small difference.
+These measurements do not establish a robust end-to-end speedup.
+
+The follow-up used Warp `7883afd59` (unchanged signing implementation), the same
+pinned Newton/assets, and five warm uncached bakes per mesh after one warmup.
+Baseline values average two runs in opposite order relative to the normal-policy
+variants; the variant retaining original edge filtering has one five-bake run.
+Full simulations follow baking. All timing windows held the exclusive GPU lock;
+CPU quota/throttling and limited MIG process visibility are recorded as before.
+An audit merging exactly equal float32 vertex positions produces closed,
+consistently oriented indexed connectivity for the bolt, but no welded-geometry
+simulation was run. This identifies a possible next experiment, not a validated
+repair.
+
+Individual measurements are in
+[`newton-bolt-only-sign-timings.csv`](newton-bolt-only-sign-timings.csv).
+Local `bolt-only-summary.json`, `bolt-only-penetration.json`, and the
+`bolt-only/`, `bolt-only-long/`, and `bolt-only-solid/` directories retain the
+results, checkpoints, geometry audits, and source patches.
 
 ## Integration and measurement
 
@@ -182,6 +233,36 @@ run:
 
 ```bash
 uv run --no-sync tools/verify_newton_nut_penetration.py --root <root>
+```
+
+For the bolt-only follow-up, first run the unchanged baseline into `<root>/bolt-only`
+using `--example nut_bolt --mode baseline --bake-repeats 5`. Then run:
+
+```bash
+uv run --no-sync tools/benchmark_newton_examples_topology.py \
+    --newton <disposable-newton-checkout> --assets <root>/assets \
+    --output <root>/bolt-only --example nut_bolt \
+    --mode bolt_topology --bake-repeats 5
+```
+
+Repeat both modes with `--frames 240` into `<root>/bolt-only-long`. To retain the
+bolt's original edge filtering, run:
+
+```bash
+uv run --no-sync tools/benchmark_newton_examples_topology.py \
+    --newton <disposable-newton-checkout> --assets <root>/assets \
+    --output <root>/bolt-only-solid --reference-output <root>/bolt-only-long \
+    --example nut_bolt --mode bolt_topology --preserve-sdf-edge-policy \
+    --frames 240 --bake-repeats 5
+```
+
+Failed simulations exit nonzero and retain their metadata and checkpoints. Check
+the two baseline/normal-policy campaigns with:
+
+```bash
+uv run --no-sync tools/verify_newton_nut_penetration.py --root <root> \
+    --campaigns bolt-only bolt-only-long --modes baseline bolt_topology \
+    --output <root>/bolt-only-penetration.json
 ```
 
 The [timing CSV](newton-example-sign-timings.csv) contains individual final GPU

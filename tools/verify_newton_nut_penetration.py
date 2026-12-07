@@ -31,6 +31,8 @@ def main():
         "--root", type=Path, required=True, help="Example benchmark output root containing assets and run directories."
     )
     parser.add_argument("--campaigns", nargs="+", default=["normal-policy", "normal-policy-long"])
+    parser.add_argument("--modes", nargs="+", default=["baseline", "topology"])
+    parser.add_argument("--output", type=Path, help="Write results here instead of <root>/nut-penetration.json.")
     args = parser.parse_args()
     root = args.root.resolve()
     parts = []
@@ -51,13 +53,24 @@ def main():
     bolt = wp.Mesh(wp.array(parts[0][0], dtype=wp.vec3), wp.array(parts[0][1].ravel(), dtype=wp.int32))
     records = {}
     for campaign in args.campaigns:
-        for mode in ("baseline", "topology"):
+        for mode in args.modes:
             metadata = json.loads((root / campaign / f"nut_bolt-{mode}.json").read_text())
+            if not metadata["completed"]:
+                records[f"{campaign}/{mode}"] = {
+                    "simulation_completed": False,
+                    "error": metadata.get("error"),
+                }
+                continue
             frames = metadata["frames"]
             path = root / campaign / f"nut_bolt-{mode}-frame-{frames}.npz"
-            pose = np.load(path)["body_q"]
-            if not np.isfinite(pose).all():
-                records[f"{campaign}/{mode}"] = {"finite_pose": False}
+            with np.load(path) as state:
+                pose = state["body_q"]
+                finite_state = all(np.isfinite(state[name]).all() for name in state.files)
+            if not finite_state:
+                records[f"{campaign}/{mode}"] = {
+                    "finite_state": False,
+                    "finite_pose": bool(np.isfinite(pose).all()),
+                }
                 continue
             world = samples @ Rotation.from_quat(pose[1, 3:]).as_matrix().T + pose[1, :3]
             in_bolt = (world - pose[0, :3]) @ Rotation.from_quat(pose[0, 3:]).as_matrix()
@@ -66,6 +79,7 @@ def main():
             wp.launch(distance_kernel, dim=len(samples), inputs=[bolt.id, points, distances])
             d = distances.numpy()
             record = {
+                "finite_state": True,
                 "samples": len(d),
                 "finite": bool(np.isfinite(d).all()),
                 "minimum_distance_mm": float(np.min(d) * 1000),
@@ -75,7 +89,8 @@ def main():
             }
             records[f"{campaign}/{mode}"] = record
             print(campaign, mode, record, flush=True)
-    (root / "nut-penetration.json").write_text(json.dumps(records, indent=2) + "\n")
+    output = args.output or root / "nut-penetration.json"
+    output.write_text(json.dumps(records, indent=2) + "\n")
 
 
 if __name__ == "__main__":

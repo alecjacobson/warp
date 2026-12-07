@@ -6,6 +6,8 @@
 The source patch replaces mesh signing and enables adjacency; geometry, boundary
 corrections, solver settings, and contact capacities remain those of the examples.
 Run baseline before topology so matched-state timings can load its checkpoints.
+Use bolt_topology to change only the nut/bolt example's bolt bake; optionally
+preserve its original collision-edge filtering to isolate the query substitution.
 """
 
 import argparse
@@ -79,7 +81,7 @@ def _mesh_partition_sign(
 '''
 
 
-def prepare_source(root, mode):
+def prepare_source(root, mode, preserve_sdf_edge_policy=False):
     """Restore this study's source files from the pin, then apply the requested variant."""
     head = subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"], text=True).strip()
     if head != NEWTON_REVISION:
@@ -128,6 +130,22 @@ def prepare_source(root, mode):
                     "res = wp.mesh_query_point_sign_normal(mesh, point, max_dist)",
                     "res = wp.mesh_query_point_sign_normal_with_topology(mesh, point, max_dist)",
                 )
+        elif mode == "bolt_topology" and name == "sdf_utils.py":
+            # Leave runtime queries and the nut's winding bake unchanged.
+            query_method = "parity" if preserve_sdf_edge_policy else "normal"
+            if (
+                source.count("tex_mesh = wp.Mesh(points=pos, indices=indices)") != 1
+                or source.count(f"res = wp.mesh_query_point_sign_{query_method}(mesh, point, max_dist)") != 1
+            ):
+                raise ValueError("SDF construction or distance-query source changed")
+            source = source.replace(
+                "tex_mesh = wp.Mesh(points=pos, indices=indices)",
+                f'tex_mesh = wp.Mesh(points=pos, indices=indices, support_sign_normal_with_topology=sign_method_resolved == "{query_method}")',
+            )
+            source = source.replace(
+                f"res = wp.mesh_query_point_sign_{query_method}(mesh, point, max_dist)",
+                "res = wp.mesh_query_point_sign_normal_with_topology(mesh, point, max_dist)",
+            )
         updates[relative] = source
     for relative, source in updates.items():
         (root / relative).write_text(source)
@@ -249,7 +267,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--newton", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--mode", choices=("baseline", "topology"), required=True)
+    parser.add_argument("--mode", choices=("baseline", "topology", "bolt_topology"), required=True)
     parser.add_argument("--example", choices=EXAMPLES, required=True)
     parser.add_argument("--assets", type=Path)
     parser.add_argument("--reference-output", type=Path, help="Immutable baseline checkpoint directory for repeats.")
@@ -257,13 +275,20 @@ def main():
     parser.add_argument("--rounds", type=int, default=11)
     parser.add_argument("--launches", type=int, default=20)
     parser.add_argument("--bake-repeats", type=int, default=2)
+    parser.add_argument(
+        "--preserve-sdf-edge-policy", action="store_true", help="Keep the bolt's original collision-edge filtering."
+    )
     parser.add_argument("--prepare-only", action="store_true")
     args = parser.parse_args()
+    if args.mode == "bolt_topology" and args.example != "nut_bolt":
+        parser.error("bolt_topology requires --example nut_bolt")
+    if args.preserve_sdf_edge_policy and args.mode != "bolt_topology":
+        parser.error("--preserve-sdf-edge-policy requires --mode bolt_topology")
     args.newton = args.newton.resolve()
     args.output = args.output.resolve()
     reference_output = args.reference_output.resolve() if args.reference_output else args.output
     args.output.mkdir(parents=True, exist_ok=True)
-    patch = prepare_source(args.newton, args.mode)
+    patch = prepare_source(args.newton, args.mode, args.preserve_sdf_edge_policy)
     (args.output / f"{args.mode}.patch").write_text(patch)
     if args.prepare_only:
         return
@@ -278,7 +303,10 @@ def main():
         "bakes": [],
         "reference_output": str(reference_output),
         "runner_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
-        "topology_bake_sign_method": "normal" if args.mode == "topology" else None,
+        "topology_bake_sign_method": (
+            "auto" if args.preserve_sdf_edge_policy else "normal" if args.mode != "baseline" else None
+        ),
+        "preserve_sdf_edge_policy": args.preserve_sdf_edge_policy,
     }
     out = args.output / f"{args.example}-{args.mode}.json"
     try:
@@ -301,15 +329,24 @@ def main():
         def measured_build_sdf(mesh, *positional, **keywords):
             # Disable disk cache in both variants; otherwise a hit skips the work being compared.
             keywords["cache_dir"] = None
-            if args.mode == "topology":
+            is_bolt = args.example == "nut_bolt" and len(result["bakes"]) == 0
+            if args.example == "nut_bolt":
+                expected_triangles = 36758 if is_bolt else 14872
+                if len(mesh.indices) // 3 != expected_triangles or bool(mesh.is_watertight) != is_bolt:
+                    raise ValueError("Nut/bolt import or construction order changed")
+            topology_bake = args.mode == "topology" or (args.mode == "bolt_topology" and is_bolt)
+            if topology_bake and not args.preserve_sdf_edge_policy:
                 # Match Newton's normal-bake edge policy as well as its sign queries.
                 keywords["sign_method"] = "normal"
             record = {
                 "triangles": len(mesh.indices) // 3,
                 "vertices": len(mesh.vertices),
                 "watertight": bool(mesh.is_watertight),
+                "sign_query": "topology" if topology_bake else "parity" if mesh.is_watertight else "winding",
                 "samples": [],
             }
+            if args.example == "nut_bolt":
+                record["part"] = "bolt" if is_bolt else "nut"
             for iteration in range(args.bake_repeats + 1):
                 if iteration:
                     mesh.clear_sdf()
@@ -418,7 +455,7 @@ def main():
             np.savez_compressed(
                 args.output / f"{args.example}-{args.mode}-frame-{extra_frame}.npz", **saved[extra_frame]
             )
-        if args.mode == "topology":
+        if args.mode != "baseline":
             differences = {}
             for frame in checkpoints:
                 with np.load(reference_output / f"{args.example}-baseline-frame-{frame}.npz") as reference:
