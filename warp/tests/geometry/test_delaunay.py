@@ -266,7 +266,7 @@ def test_flip_single_edge(test, device):
 
 
 def test_flip_across_cocircularity(test, device):
-    """A cocircular square keeps its diagonal, and an apex inside the circumcircle flips it."""
+    """Keep the diagonal of a cocircular square and flip it once the apex moves inside the circumcircle."""
     for x, flips in ((-0.25, 0), (0.0, 0), (0.25, 1)):
         points = np.array([[0, 0], [1, 0], [1, 1], [x, 1]], dtype=np.float32)
         positions = wp.array(points, dtype=wp.vec2, device=device)
