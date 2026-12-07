@@ -3,7 +3,7 @@
 
 # Exact predicate timing refresh, December 4, 2026
 
-This run uses the [weighted-circle implementation at `d3c9e59c2`](https://github.com/alecjacobson/warp/commit/d3c9e59c2a9204327cd5662449047937986f4f02). Times cover the completed operation, including its fallback. The [measurement CSV](exact-predicate-timings.csv) gives absolute times, paired ratios and bootstrap intervals for individual runs. Its ratios always divide the variant time by the named reference time. The [design](exact-geometric-predicates.md#which-other-scalar-signs-benefit-from-an-exponent-test) gives the error bounds and the public API.
+This run uses the [weighted-circle implementation at `d3c9e59c2`](https://github.com/alecjacobson/warp/commit/d3c9e59c2a9204327cd5662449047937986f4f02). Times cover the completed operation, including its fallback. The [measurement CSV](https://github.com/alecjacobson/warp/blob/9a90af93c8c4f032dcaa93a880f384a4f1f5dfc3/design/exact-predicate-timings.csv) gives absolute times, paired ratios and bootstrap intervals for individual runs. Its ratios always divide the variant time by the named reference time. The [design](exact-geometric-predicates.md#which-other-scalar-signs-benefit-from-an-exponent-test) gives the error bounds and the public API.
 
 ## Weighted power-circle result
 
@@ -157,7 +157,7 @@ The cgroup had a four-core quota. Its additional CPU throttling totaled 220.9 ms
 
 The schedule sweep used 21 paired rounds for easy and 1% batches and 11 for all-residual batches. The cross-family exponent sweep, power-edge validation and unweighted Delaunay calls each ran in three fresh processes. Tables report the median of their process medians. The exponent sweep used eight launches per CUDA graph replay. Applications and native comparisons use their own launch boundaries. The CSV preserves process-level medians and within-process paired 95% bootstrap intervals. Values near parity should be read with those intervals.
 
-Run from the Warp checkout with a CUDA 13+ kernel cache and the machine GPU lock. Pass `--device cpu` for the CPU runs and omit `--graph` on CPU. For FP64 schedule runs substitute `--dtype float64 --count 1024`. The [native split adapter](../tools/experiments/compare_mesh_insphere.py) takes a local mesh-experiments checkout. The [Warpower comparison](../tools/experiments/compare_warpower_predicates.py) imports its checkout through `PYTHONPATH`.
+The benchmark harnesses and measurement CSVs are not part of the Warp repository. They are kept on the development branch at [alecjacobson/warp@9a90af93c](https://github.com/alecjacobson/warp/tree/9a90af93c8c4f032dcaa93a880f384a4f1f5dfc3/tools/experiments), and the `tools.experiments` commands below run from a checkout of that commit. Use a CUDA 13+ kernel cache and the machine GPU lock. Pass `--device cpu` for the CPU runs and omit `--graph` on CPU. For FP64 schedule runs substitute `--dtype float64 --count 1024`. The [native split adapter](https://github.com/alecjacobson/warp/blob/9a90af93c8c4f032dcaa93a880f384a4f1f5dfc3/tools/experiments/compare_mesh_insphere.py) takes a local mesh-experiments checkout. The [Warpower comparison](https://github.com/alecjacobson/warp/blob/9a90af93c8c4f032dcaa93a880f384a4f1f5dfc3/tools/experiments/compare_warpower_predicates.py) imports its checkout through `PYTHONPATH`.
 
 ```bash
 gpu_run shared uv run --with scipy -m tools.experiments.benchmark_predicate_exponent_filters --device cuda:0 --verify
