@@ -33,7 +33,8 @@ the cheaper :func:`orient2d` took 10, 11 and 13 µs respectively.
 On an FP64 sphere trace every call needed a retry. Split cooperative was about
 2× faster than scalar for the first 1,024 queries, while scalar was about 3×
 faster for all 8,656 with the same 256 retry blocks.
-See the `per-predicate timings`_ and `Delaunay replay timings`_.
+See the :github:`per-predicate timings <design/exact-predicate-timings.md#warp-scalar-embedded-cooperative-and-two-pass-batches>`
+and :github:`Delaunay replay timings <design/exact-predicate-revisited.md#timing-the-original-call-streams>`.
 
 When predicate time matters, compare the scalar call with the schedule your
 kernel can use. Keep the device, stored precision, query order and typical
@@ -67,6 +68,3 @@ If either limit matters, use ``*_cooperative``, or ``*_fast_filter`` followed
 by ``*_slow_expansion_cooperative``. These keep the digits in block-shared
 memory and stay below 1 KB of stack per thread. Use
 :func:`warp.get_cuda_kernel_properties` to read both values for your own kernel.
-
-.. _per-predicate timings: https://github.com/alecjacobson/warp/blob/e71ef6bf6c452a851bd122dc3e1b7c9ba63c6bf0/design/exact-predicate-timings.md#warp-scalar-embedded-cooperative-and-two-pass-batches
-.. _Delaunay replay timings: https://github.com/alecjacobson/warp/blob/e71ef6bf6c452a851bd122dc3e1b7c9ba63c6bf0/design/exact-predicate-revisited.md#timing-the-original-call-streams
