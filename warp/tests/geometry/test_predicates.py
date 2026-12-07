@@ -385,3 +385,7 @@ for _name, _dim, _lifted, _weighted in (
                 fast_math=_fast,
                 fuse_fp=_fuse,
             )
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
