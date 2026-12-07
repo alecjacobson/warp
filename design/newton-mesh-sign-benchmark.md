@@ -6,7 +6,9 @@
 Investigated and measured on 2026-12-06. Newton is pinned to
 [`45916101008ed9c39637c09f84c911bcfd506465`](https://github.com/newton-physics/newton/tree/45916101008ed9c39637c09f84c911bcfd506465),
 and Warp to `230a8236f636770d0fa1f2f428369178e00114c3` plus the benchmark script.
-This study changes no Newton production source.
+This study changes no Newton production source. A subsequent
+[full-example study](newton-example-sign-benchmark.md) measures real assets and
+simulations, including cases where a fast substitution changes contact behavior.
 
 ## Findings
 

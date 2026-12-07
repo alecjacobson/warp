@@ -1,0 +1,26 @@
+[
+  {
+    "path": "style3d/avatars/Female.usd",
+    "url": "https://raw.githubusercontent.com/newton-physics/newton-assets/50157c6f6a19a179d7205586a6609da84f01665c/style3d/avatars/Female.usd",
+    "bytes": 3238215,
+    "sha256": "7b1298809abc33bc333ddf46c1a6dac9d43c352e2a64faa0f4e9b138f15ec50c"
+  },
+  {
+    "path": "style3d/garments/Women_Sweatshirt.usd",
+    "url": "https://raw.githubusercontent.com/newton-physics/newton-assets/50157c6f6a19a179d7205586a6609da84f01665c/style3d/garments/Women_Sweatshirt.usd",
+    "bytes": 1301010,
+    "sha256": "c0fbcbf8f5db0b58ce50830a41d76df9f04796c4edb545e18174f40b2ad32174"
+  },
+  {
+    "path": "factory_nut_bolt/factory_bolt_m20_loose.obj",
+    "url": "https://raw.githubusercontent.com/isaac-sim/IsaacGymEnvs/aeed298638a1f7b5421b38f5f3cc2d1079b6d9c3/assets/factory/mesh/factory_nut_bolt/factory_bolt_m20_loose.obj",
+    "bytes": 3550732,
+    "sha256": "83915bb229635c4e822fc45d721f502b54cbfbe6c76736e5fd4cfb53a24f572a"
+  },
+  {
+    "path": "factory_nut_bolt/factory_nut_m20_loose_subdiv_3x.obj",
+    "url": "https://raw.githubusercontent.com/isaac-sim/IsaacGymEnvs/aeed298638a1f7b5421b38f5f3cc2d1079b6d9c3/assets/factory/mesh/factory_nut_bolt/factory_nut_m20_loose_subdiv_3x.obj",
+    "bytes": 1129307,
+    "sha256": "ed64a5f282c4abe680ef112c6085704ee7ba0637a2cda0659fd1f1025fa8ab94"
+  }
+]
