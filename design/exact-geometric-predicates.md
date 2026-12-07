@@ -5,7 +5,7 @@
 
 **Status.** The finite-FP32 and finite-FP64 APIs are implemented. See the [public API](#proposed-api), [implemented arithmetic](#implemented-arithmetic) and [measurements](#measurements), including the [direct FP64 ffHull replacement](#direct-fp64-replacement-in-ffhull), [FP64 batch and native comparisons](#fp64-batch-and-native-comparisons), and the [caller compiler-flag timings](#caller-compiler-flag-timings) and [head-to-head with Nick Leaf](#native-cuda-benchmark-with-nick-leaf).
 
-**Related issues**: [GH-2150, intersection predicates and constructions](https://github.com/NVIDIA/warp/issues/2150) and [GH-2497, function-local floating-point options][func-fp-issue]
+**Related issues**: [GH-2524, exact geometric predicates](https://github.com/NVIDIA/warp/issues/2524), [GH-2150, intersection predicates and constructions](https://github.com/NVIDIA/warp/issues/2150) and [GH-2497, function-local floating-point options][func-fp-issue]
 
 ## Motivation
 
