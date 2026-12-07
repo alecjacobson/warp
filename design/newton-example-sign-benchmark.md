@@ -25,7 +25,7 @@ to the measured work, not to the entire simulation.
 | RJ45 socket/plug/latch | Winding | GPU SDF construction | 44.29 | 3.064 | 14.5× | Stability tests pass, but scripted insertion stops 4.22 mm earlier and changes latch deflection. **Material behavioral change.** |
 | M20 nut/bolt | Nut: winding; bolt: parity | GPU SDF construction | 2098.9 | 163.35 | 12.9× | Built-in tests pass, but sampled mesh penetration increases substantially at both 120 and 240 frames. **Material behavioral change.** |
 | M20 bolt only, nut unchanged | Bolt: parity; nut retains winding | Bolt GPU SDF construction | 105.2 | 66.74 | 1.58× | Original collision-edge policy retained; simulation becomes nonfinite by frame 160. **Unsuitable as a drop-in switch.** |
-| M20 bolt welded, nut unchanged | Bolt: parity; nut retains winding | Bolt GPU SDF construction | 104.9 | 68.08 | 1.54× | Both pass 120/240 frames; sampled penetration stays below 0.008 mm and final body positions differ by at most 0.041 mm. |
+| M20 bolt welded, nut unchanged | Bolt: parity; nut retains winding | Bolt GPU SDF construction | 104.9 | 68.08 | 1.54× | Both variants pass separate 120-frame and 240-frame simulation runs; sampled penetration stays below 0.008 mm and final body positions differ by at most 0.041 mm. |
 
 The runtime advantage is clearest for the bear/cloth and Style3D cases. The
 small gripper improvement repeated, but signing occupies only part of its
@@ -163,7 +163,8 @@ paired edges. The nut's vertex/index hashes and winding bake remain unchanged.
 Runtime queries, the original solid-SDF collision-edge filtering, solver settings,
 SDF resolution, and narrow-band settings also remain unchanged.
 
-Both independent runs complete all 120/240 frames and pass the example's original
+The parity baseline and welded-bolt topology variant each complete separate
+120-frame and 240-frame simulation runs. All four runs pass the example's original
 rotation/descent checks. The same seven-ray parity validation against the original
 bolt geometry gives:
 
