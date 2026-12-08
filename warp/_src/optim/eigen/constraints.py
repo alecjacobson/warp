@@ -96,14 +96,14 @@ class MassOrthogonalComplementInverse:
     Args:
         inverse: Borrowed one-RHS real inverse. The wrapper serializes multiple RHSs through it.
         mass: SPD mass/metric operator on the same device and dimension as operator.
-        basis: Borrowed independent FP64 device rows (q, n). Must be mass-orthonormal unless
-            normalize=True.
+        basis: Borrowed independent FP64 device rows ``(q, n)``. Must be mass-orthonormal unless
+            ``normalize=True``.
         basis_tolerance: Positive finite tolerance for entrywise mass-Gram error.
         normalize: Normalize an owned copy using device CholeskyQR at construction and
-            refresh().
+            ``refresh()``.
 
     Attributes:
-        basis_status: int32 device array (1,): 0 valid, 1 invalid basis. Invalid application
+        basis_status: int32 device array ``(1,)``: 0 valid, 1 invalid basis. Invalid application
             produces NaNs.
     """
 
@@ -152,7 +152,7 @@ class MassOrthogonalComplementInverse:
         """Refresh the metric basis and its status, including optional normalization.
 
         Returns:
-            None. Results are written to the documented device arrays.
+            ``None``. Results are written to the documented device arrays.
         """
         self.basis_status.zero_()
         rank = self.basis.shape[0]
@@ -180,7 +180,7 @@ class MassOrthogonalComplementInverse:
         """Reset any wrapped inverse history on device before a new solve.
 
         Returns:
-            None. Results are written to the documented device arrays.
+            ``None``. Results are written to the documented device arrays.
         """
         if hasattr(self.inverse, "reset_history"):
             self.inverse.reset_history()
@@ -206,11 +206,11 @@ class MassOrthogonalComplementInverse:
 
         Args:
             x: Input device rows of the dtype and shape required by this operator.
-            y: Output device rows, matching x. Follow the class-specific aliasing rules; do not
+            y: Output device rows, matching ``x``. Follow the class-specific aliasing rules; do not
                 assume overlapping views are supported.
 
         Returns:
-            None. Results are written to the documented device arrays.
+            ``None``. Results are written to the documented device arrays.
         """
         if x.ndim != 2 or x.shape[1] != self.n or x.shape != y.shape:
             raise ValueError("RHS/output must have matching shape (count, n)")

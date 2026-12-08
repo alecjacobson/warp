@@ -252,25 +252,25 @@ class KrylovSchur(ProjectedState):
     with fresh original-operator products before reporting acceptance.
 
     Args:
-        operator: Real symmetric operator exposing n, device and apply(x, y) on FP64 row arrays.
+        operator: Real symmetric operator exposing ``n``, ``device`` and ``apply(x, y)`` on FP64 row arrays.
         k: Number of requested eigenpairs (positive integer).
-        ncv: Maximum basis dimension. None uses min(n, max(2*k, k+8)); require k < ncv <= n
-            after clipping.
-        which: Selection: LM/SM (largest/smallest magnitude), LA/SA (largest/smallest
-            algebraic), or BE (both ends).
-        tol: Positive tolerance for ||A*x-lambda*x|| / (||A*x||+abs(lambda)*||x||); cached-product
-            residuals are estimates.
-        initial_vector: Optional finite nonzero FP64 device array of shape (n,). Read on each
+        ncv: Maximum basis dimension. ``None`` uses ``min(n, max(2*k, k+8))``; require
+            ``k < ncv <= n`` after clipping.
+        which: Selection: ``"LM"``/``"SM"`` (largest/smallest magnitude), ``"LA"``/``"SA"``
+            (largest/smallest algebraic), or ``"BE"`` (both ends).
+        tol: Positive tolerance for ``||A*x-lambda*x|| / (||A*x||+abs(lambda)*||x||)``;
+            cached-product residuals are estimates.
+        initial_vector: Optional finite nonzero FP64 device array of shape ``(n,)``. Read on each
             initialization; not modified.
 
     Attributes:
-        eigenvalues: FP64 device array (k,) of original-problem eigenvalues.
-        eigenvectors: FP64 device array (k, n); one eigenvector per row.
-        residuals: FP64 device array (k,) of normalized eigenpair residuals.
-        converged: int32 device array (1,); number of residual-passing requested pairs.
-        status: int32 device array (1,); zero means no recorded numerical failure, not
+        eigenvalues: FP64 device array ``(k,)`` of original-problem eigenvalues.
+        eigenvectors: FP64 device array ``(k, n)``; one eigenvector per row.
+        residuals: FP64 device array ``(k,)`` of normalized eigenpair residuals.
+        converged: int32 device array ``(1,)``; number of residual-passing requested pairs.
+        status: int32 device array ``(1,)``; zero means no recorded numerical failure, not
             convergence.
-        iterations: int32 device array (1,); executed outer iterations/restart cycles.
+        iterations: int32 device array ``(1,)``; executed outer iterations/restart cycles.
     """
 
     def __init__(self, operator, k, ncv=None, which="LM", tol=1.0e-9, initial_vector=None):
@@ -451,7 +451,7 @@ class KrylovSchur(ProjectedState):
             seed: Integer seed used for generated start directions.
 
         Returns:
-            None. Results are written to the documented device arrays.
+            ``None``. Results are written to the documented device arrays.
         """
         self.recoveries.zero_()
         self.g.zero_()
@@ -484,7 +484,7 @@ class KrylovSchur(ProjectedState):
         """Advance one outer iteration or Krylov restart cycle using existing device state.
 
         Returns:
-            None. Results are written to the documented device arrays.
+            ``None``. Results are written to the documented device arrays.
         """
         for j in range(self.keep, self.m):
             self.expand(j)

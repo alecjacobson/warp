@@ -465,19 +465,20 @@ def _validate_operand(source, n, device, name):
 class LOBPCG(EigenSolverState):
     """Compute the smallest algebraic eigenpairs of a symmetric problem.
 
-    Solve ``A u = lambda mass u`` with a symmetric A and SPD mass, or identity
-    mass when omitted. Inputs and outputs use float64. Optional KrylovSolve
-    preconditioning can use float32 internally. Matrix assembly belongs to the
-    caller. Call ``prepare()`` once before executing the state.
+    Solve ``A u = lambda mass u`` with a symmetric ``A`` and SPD ``mass``, or
+    identity mass when omitted. Inputs and outputs use float64. Optional
+    :class:`warp.optim.linear.KrylovSolve` preconditioning can use float32
+    internally. Matrix assembly belongs to the caller. Call ``prepare()`` once
+    before executing the state.
 
     Args:
-        A: Symmetric Warp sparse matrix, array or LinearOperator.
+        A: Symmetric Warp sparse matrix, array or :class:`warp.optim.linear.LinearOperator`.
         k: Number of requested modes, strictly between zero and system size.
-        mass: SPD metric with the same dimensions, dtype and device as A.
+        mass: SPD metric with the same dimensions, dtype and device as ``A``.
         preconditioner: SPD correction operator or prepared multi-RHS solve.
         initial_vectors: Optional independent contiguous starting rows.
         deflation: Known invariant subspace rows to mass-orthonormalize and exclude.
-        block_size: Working width, at least k and at most one third of the dimension.
+        block_size: Working width, at least ``k`` and at most one third of the dimension.
         tol: Positive relative original-equation residual tolerance.
         atol: Nonnegative absolute original-equation residual tolerance.
         maxiter: Positive maximum number of block updates per invocation.
@@ -553,8 +554,8 @@ class KrylovSchur(EigenSolverState):
 
     Supply a prepared solve of ``A - sigma mass`` for shift-invert, or a mass
     solve for an SPD generalized regular problem. The caller assembles shifted
-    matrices and owns inverse resources. Residuals always use the original A
-    and mass. Call ``prepare()`` before execution.
+    matrices and owns inverse resources. Residuals always use the original ``A``
+    and ``mass``. Call ``prepare()`` before execution.
 
     The iteration starts from one vector, so it finds further copies of a
     repeated eigenvalue only through the random directions it adds once the
@@ -564,16 +565,16 @@ class KrylovSchur(EigenSolverState):
     size.
 
     Args:
-        A: Symmetric float64 sparse matrix, array or LinearOperator.
+        A: Symmetric float64 sparse matrix, array or :class:`warp.optim.linear.LinearOperator`.
         k: Number of requested eigenpairs, strictly between zero and system size.
         mass: Optional SPD metric on the same device.
-        which: Selection: LM, SM, LA, SA or BE for standard problems; LM, LA or SA
-            for generalized regular problems; LM for shift-invert.
-        sigma: Finite real shift, supplied together with inverse.
+        which: Selection: ``"LM"``, ``"SM"``, ``"LA"``, ``"SA"`` or ``"BE"`` for standard problems;
+            ``"LM"``, ``"LA"`` or ``"SA"`` for generalized regular problems; ``"LM"`` for shift-invert.
+        sigma: Finite real shift, supplied together with ``inverse``.
         inverse: Prepared one-RHS solve of the caller's shifted system.
         mass_inverse: Prepared one-RHS mass solve for generalized regular mode.
-        initial_vector: Optional contiguous float64 starting vector of length n.
-        ncv: Search dimension, greater than k and no greater than n.
+        initial_vector: Optional contiguous float64 starting vector of the system size.
+        ncv: Search dimension, greater than ``k`` and no greater than the system size.
         tol: Positive relative original-equation residual tolerance.
         atol: Nonnegative absolute original-equation residual tolerance.
         maxiter: Positive maximum number of restart cycles per invocation.
@@ -674,7 +675,7 @@ def lobpcg(
         run: Execute after preparation; otherwise return the constructed state.
 
     Returns:
-        An EigenResult when run is true, otherwise an unprepared LOBPCG state.
+        An :class:`EigenResult` when ``run`` is true, otherwise an unprepared :class:`LOBPCG` state.
     """
     state = LOBPCG(
         A,
@@ -714,7 +715,7 @@ def krylov_schur(
         k: Number of requested eigenpairs.
         mass: Optional SPD metric.
         which: Requested spectral selection.
-        sigma: Optional real shift, paired with inverse.
+        sigma: Optional real shift, paired with ``inverse``.
         inverse: Optional prepared shifted solve.
         mass_inverse: Prepared mass solve for generalized regular mode.
         initial_vector: Optional starting vector.
@@ -725,7 +726,7 @@ def krylov_schur(
         run: Execute after preparation; otherwise return the constructed state.
 
     Returns:
-        An EigenResult when run is true, otherwise an unprepared KrylovSchur state.
+        An :class:`EigenResult` when ``run`` is true, otherwise an unprepared :class:`KrylovSchur` state.
     """
     state = KrylovSchur(
         A,

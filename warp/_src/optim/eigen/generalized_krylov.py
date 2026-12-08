@@ -91,29 +91,29 @@ class GeneralizedKrylovSchur(KrylovSchur):
     capture rejects such compositions before warmup or graph construction.
 
     Args:
-        operator: Real symmetric operator exposing n, device and apply(x, y) on FP64 row arrays.
-        mass: SPD mass/metric operator on the same device and dimension as operator.
-        inverse: One-RHS inverse of A-target*M in shift-invert mode, or of M in regular
+        operator: Real symmetric operator exposing ``n``, ``device`` and ``apply(x, y)`` on FP64 row arrays.
+        mass: SPD mass/metric operator on the same device and dimension as ``operator``.
+        inverse: One-RHS inverse of ``A-target*M`` in shift-invert mode, or of ``M`` in regular
             mode. Caller owns factors and updates.
         k: Number of requested eigenpairs (positive integer).
-        ncv: Maximum basis dimension. None uses min(n, max(2*k, k+8)); require k < ncv <= n
-            after clipping.
-        tol: Positive tolerance for ||A*x-lambda*M*x|| / (||A*x||+abs(lambda)*||M*x||);
+        ncv: Maximum basis dimension. ``None`` uses ``min(n, max(2*k, k+8))``; require
+            ``k < ncv <= n`` after clipping.
+        tol: Positive tolerance for ``||A*x-lambda*M*x|| / (||A*x||+abs(lambda)*||M*x||)``;
             residual convergence alone does not certify spectrum completeness.
-        target: Real shift. Must match the supplied inverse; ignored for regular mode.
-        mode: One of shift-invert or regular.
-        which: LM only in transformed modes; LM, LA, or SA in regular mode.
-        initial_vector: Optional finite nonzero FP64 device array of shape (n,). Read on each
+        target: Real shift. Must match the supplied ``inverse``; ignored for regular mode.
+        mode: One of ``"shift-invert"`` or ``"regular"``.
+        which: ``"LM"`` only in transformed modes; ``"LM"``, ``"LA"``, or ``"SA"`` in regular mode.
+        initial_vector: Optional finite nonzero FP64 device array of shape ``(n,)``. Read on each
             initialization; not modified.
 
     Attributes:
-        eigenvalues: FP64 device array (k,) of original-problem eigenvalues.
-        eigenvectors: FP64 device array (k, n); one eigenvector per row.
-        residuals: FP64 device array (k,) of normalized eigenpair residuals.
-        converged: int32 device array (1,); number of residual-passing requested pairs.
-        status: int32 device array (1,); zero means no recorded numerical failure, not
+        eigenvalues: FP64 device array ``(k,)`` of original-problem eigenvalues.
+        eigenvectors: FP64 device array ``(k, n)``; one eigenvector per row.
+        residuals: FP64 device array ``(k,)`` of normalized eigenpair residuals.
+        converged: int32 device array ``(1,)``; number of residual-passing requested pairs.
+        status: int32 device array ``(1,)``; zero means no recorded numerical failure, not
             convergence.
-        iterations: int32 device array (1,); executed outer iterations/restart cycles.
+        iterations: int32 device array ``(1,)``; executed outer iterations/restart cycles.
     """
 
     def __init__(
@@ -240,7 +240,7 @@ class GeneralizedKrylovSchur(KrylovSchur):
             seed: Integer seed used for generated start directions.
 
         Returns:
-            None. Results are written to the documented device arrays.
+            ``None``. Results are written to the documented device arrays.
         """
         self.op.reset_history()
         if self._identity_metric:
@@ -280,7 +280,7 @@ class GeneralizedKrylovSchur(KrylovSchur):
         """Update the documented device outputs from the current iteration state.
 
         Returns:
-            None. Results are written to the documented device arrays.
+            ``None``. Results are written to the documented device arrays.
         """
         wp.copy(self.eigenvectors, self.retained, count=self.k * self.n)
         self.original.apply(self.eigenvectors, self.ax)
