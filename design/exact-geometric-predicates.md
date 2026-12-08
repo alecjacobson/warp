@@ -191,7 +191,13 @@ def resolve_spheres(
 
 # The filter kernel has filled pending and count on the same stream.
 workers = 256
-wp.launch_tiled(resolve_spheres, dim=workers, block_dim=64, inputs=[sites, signs, pending, count, workers])
+wp.launch_tiled(
+    resolve_spheres,
+    dim=workers,
+    block_dim=64,
+    inputs=[sites, signs, pending, count, workers],
+    device=sites.device,
+)
 ```
 
 The loop bounds are uniform across each block, including when its queue is empty. Worker count and block width are launch choices. The embedded `insphere_cooperative` still takes one query per lane, elects a pending owner, and broadcasts its sites. Both paths call the same underlying expansion on one common query. For a weighted query, every lane supplies the same original sites and the same weights. [Retry benchmark](#cooperative-retries-on-the-split-queue)
@@ -204,11 +210,14 @@ Each active lane calls `orient3d_cooperative(a, b, c, d, active)` with **its own
 @wp.kernel
 def mark_visible(tets: wp.array2d[wp.vec3], visible: wp.array[bool]):
     block, lane = wp.tid()
-    i = 32 * block + lane
+    i = wp.block_dim() * block + lane
     active = i < tets.shape[0]
     a, b, c, d = wp.vec3(), wp.vec3(), wp.vec3(), wp.vec3()
     if active:
-        a, b, c, d = tets[i, 0], tets[i, 1], tets[i, 2], tets[i, 3]
+        a = tets[i, 0]
+        b = tets[i, 1]
+        c = tets[i, 2]
+        d = tets[i, 3]
     side = geo.orient3d_cooperative(a, b, c, d, active)
     if active:
         visible[i] = side > 0
@@ -216,7 +225,10 @@ def mark_visible(tets: wp.array2d[wp.vec3], visible: wp.array[bool]):
 
 n = tets.shape[0]
 visible = wp.empty(n, dtype=bool, device=tets.device)
-wp.launch_tiled(mark_visible, dim=(n + 31) // 32, block_dim=32, inputs=[tets, visible], device=tets.device)
+# A CPU launch runs one lane per block unless wp.config.enable_cpu_blocks is set.
+width = 32 if tets.device.is_cuda or wp.config.enable_cpu_blocks else 1
+blocks = (n + width - 1) // width
+wp.launch_tiled(mark_visible, dim=blocks, block_dim=width, inputs=[tets, visible], device=tets.device)
 ```
 
 One way to implement the public `orient3d_cooperative` is to elect an owner each round. The name `_extra_cooperative` below denotes a private pseudocode helper inside that implementation. The public function selects the owner, shares its operands and returns each lane's result. In this sketch, `lane` is the block-local lane index, and `a, b, c, d` are the per-lane inputs from the call above. A batch-oriented caller could use a global row ID to reload a selected tetrahedron. Here the points may have been computed in registers, so the helper reads them from tiles by owner lane.
