@@ -1134,6 +1134,7 @@ def llvm_cuda_suite(test_loader: unittest.TestLoader = unittest.defaultTestLoade
         "warp.tests.fem.test_fem_matrix_free.TestFemMatrixFree": [no_shfl_64],
         "warp.tests.fem.test_fem_multi_env.TestFemMultiEnv": [no_atomic_bitwise],
         "warp.tests.fem.test_fem_quadrature.TestFemQuadrature": [no_shfl_64],
+        "warp.tests.geometry.test_predicates.TestGeometryPredicates": [no_shfl_up],
         "warp.tests.test_apic.TestApic": [mathdx, aot_apic],
         "warp.tests.test_atomic_bitwise.TestAtomicBitwise": [no_atomic_bitwise],
         "warp.tests.test_codegen.TestCodeGen": [ulp],
