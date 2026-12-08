@@ -36,6 +36,7 @@ Kernel API
    :nosignatures:
    :toctree: _generated
 
+   SegmentFeature
    TriangleFeature
    closest_point_point_tri
    closest_point_seg_seg
@@ -49,4 +50,3 @@ Kernel API
    intersect_tri_tri_self
    super_fibonacci
    swept_volume_sdf
-   tri_feature

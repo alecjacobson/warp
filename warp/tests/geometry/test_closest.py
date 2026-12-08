@@ -19,21 +19,41 @@ from warp.tests.unittest_utils import add_function_test, get_test_devices
 def pairs_kernel(points: wp.array2d[Any], coordinates: wp.array2d[Any], distances: wp.array[Any], triangle: bool):
     i = wp.tid()
     if triangle:
-        t, bary, d2 = wp.geometry.closest_point_seg_tri(
+        t, bary, d2, _seg_feature, _tri_feature = wp.geometry.closest_point_seg_tri(
             points[i, 3], points[i, 4], points[i, 0], points[i, 1], points[i, 2]
         )
+        # The weights of the second and third triangle vertex, then the segment parameter.
         coordinates[i, 0] = bary[0]
         coordinates[i, 1] = bary[1]
-        coordinates[i, 2] = bary[2]
+        coordinates[i, 2] = type(t)(0.0)
         coordinates[i, 3] = t
         distances[i] = d2
     else:
-        s, t, d2 = wp.geometry.closest_point_seg_seg(points[i, 0], points[i, 1], points[i, 2], points[i, 3])
+        s, t, d2, _p_feature, _q_feature = wp.geometry.closest_point_seg_seg(
+            points[i, 0], points[i, 1], points[i, 2], points[i, 3]
+        )
         coordinates[i, 0] = s
         coordinates[i, 1] = t
         coordinates[i, 2] = type(points[i, 0][0])(0.0)
         coordinates[i, 3] = type(points[i, 0][0])(0.0)
         distances[i] = d2
+
+
+@wp.kernel
+def features_kernel(points: wp.array2d[Any], features: wp.array2d[int], triangle: bool):
+    i = wp.tid()
+    if triangle:
+        _t, _bary, _d2, seg_feature, tri_feature = wp.geometry.closest_point_seg_tri(
+            points[i, 3], points[i, 4], points[i, 0], points[i, 1], points[i, 2]
+        )
+        features[i, 0] = seg_feature
+        features[i, 1] = tri_feature
+    else:
+        _s, _t, _d2, p_feature, q_feature = wp.geometry.closest_point_seg_seg(
+            points[i, 0], points[i, 1], points[i, 2], points[i, 3]
+        )
+        features[i, 0] = p_feature
+        features[i, 1] = q_feature
 
 
 @wp.kernel
@@ -54,6 +74,7 @@ def scaled_objective(coordinates: wp.array2d[Any], distances: wp.array[Any], los
 
 for vector, scalar in ((wp.vec3, wp.float32), (wp.vec3d, wp.float64)):
     wp.overload(pairs_kernel, [wp.array2d[vector], wp.array2d[scalar], wp.array[scalar], bool])
+    wp.overload(features_kernel, [wp.array2d[vector], wp.array2d[int], bool])
     wp.overload(objective, [wp.array2d[scalar], wp.array[scalar], wp.array[scalar]])
     wp.overload(scaled_objective, [wp.array2d[scalar], wp.array[scalar], wp.array[scalar], bool])
 
@@ -114,6 +135,15 @@ def evaluate(points, triangle, device, dtype=np.float64, requires_grad=False):
     return data, coords, d2
 
 
+def evaluate_features(points, triangle, device, dtype=np.float64):
+    """Return the features of both witnesses: the two segments, or the segment and then the triangle."""
+    vector = wp.vec3 if dtype == np.float32 else wp.vec3d
+    data = wp.array(np.asarray(points, dtype=dtype), dtype=vector, device=device)
+    features = wp.empty((len(points), 2), dtype=int, device=device)
+    wp.launch(features_kernel, len(points), inputs=[data, features, triangle], device=device)
+    return features.numpy()
+
+
 def check_cases(test, points, triangle, device, exact=False):
     n = 3 if triangle else 2
     for dtype in (np.float32, np.float64):
@@ -136,9 +166,24 @@ def check_cases(test, points, triangle, device, exact=False):
         test.assertTrue(np.isfinite(coords).all())
         test.assertTrue(np.isfinite(d2).all())
         test.assertTrue((coords >= 0).all() and (coords <= 1).all())
+        features = evaluate_features(p, triangle, device, dtype)
+        # A segment feature is its parameter: exactly zero, exactly one, or between.
+        parameters = coords[:, 3:] if triangle else coords[:, :2]
+        np.testing.assert_array_equal(
+            features[:, : parameters.shape[1]], np.where(parameters == 0, 0, np.where(parameters == 1, 1, 2))
+        )
         if triangle:
-            np.testing.assert_allclose(coords[:, :3].sum(axis=1), 1, atol=tolerance, rtol=0)
-            x = np.sum(coords[:, :3, None] * p[:, :3], axis=1)
+            test.assertTrue((coords[:, :2].sum(axis=1) <= 1 + tolerance).all())
+            # A triangle weight is exactly zero where the feature does not involve its vertex.
+            feature = wp.geometry.TriangleFeature
+            test.assertTrue(np.isin(features[:, 1], [int(value) for value in feature]).all())
+            test.assertFalse(
+                coords[np.isin(features[:, 1], (feature.VERTEX_0, feature.VERTEX_2, feature.EDGE_02)), 0].any()
+            )
+            test.assertFalse(
+                coords[np.isin(features[:, 1], (feature.VERTEX_0, feature.VERTEX_1, feature.EDGE_01)), 1].any()
+            )
+            x = p[:, 0] + coords[:, 0, None] * (p[:, 1] - p[:, 0]) + coords[:, 1, None] * (p[:, 2] - p[:, 0])
             y = p[:, 3] + coords[:, 3, None] * (p[:, 4] - p[:, 3])
         else:
             x = p[:, 0] + coords[:, 0, None] * (p[:, 1] - p[:, 0])
@@ -211,6 +256,30 @@ def test_closest_features(test, device):
                 np.testing.assert_allclose(coords.numpy()[0, :2], [0.5, 0.5], atol=1e-6)
 
 
+def test_closest_segment_features(test, device):
+    """Return the feature that holds each closest point of a segment pair."""
+    feature = wp.geometry.SegmentFeature
+    cases = [
+        # Skew segments that cross over their interiors.
+        ([[-1, 0, 0], [1, 0, 0], [0, -1, 1], [0, 1, 1]], feature.EDGE, feature.EDGE),
+        # An endpoint of the second segment over the interior of the first.
+        ([[-1, 0, 0], [1, 0, 0], [0, 0, 1], [0, 0, 2]], feature.EDGE, feature.VERTEX_0),
+        ([[-1, 0, 0], [1, 0, 0], [0, 0, 2], [0, 0, 1]], feature.EDGE, feature.VERTEX_1),
+        # Two endpoints closest to each other.
+        ([[-2, 0, 0], [-1, 0, 0], [1, 0, 1], [2, 0, 1]], feature.VERTEX_1, feature.VERTEX_0),
+        ([[-1, 0, 0], [-2, 0, 0], [2, 0, 1], [1, 0, 1]], feature.VERTEX_0, feature.VERTEX_1),
+        # A zero-length segment is its start.
+        ([[0, 0, 0], [0, 0, 0], [-1, 0, 1], [1, 0, 1]], feature.VERTEX_0, feature.EDGE),
+        ([[1, 2, 3], [1, 2, 3], [1, 2, 3], [1, 2, 3]], feature.VERTEX_0, feature.VERTEX_0),
+    ]
+    for dtype in (np.float32, np.float64):
+        features = evaluate_features([case[0] for case in cases], False, device, dtype)
+        np.testing.assert_array_equal(features, [[int(case[1]), int(case[2])] for case in cases])
+    # The query is also callable from Python.
+    result = wp.geometry.closest_point_seg_seg(wp.vec3(-1, 0, 0), wp.vec3(1, 0, 0), wp.vec3(0, 0, 1), wp.vec3(0, 0, 2))
+    test.assertEqual(result[3:], (feature.EDGE, feature.VERTEX_0))
+
+
 def test_closest_near_parallel(test, device):
     rng = np.random.default_rng(2026)
     points = []
@@ -275,7 +344,7 @@ def test_closest_subnormal_face_denominator(test, device):
     point = [0.25, height / 4, 0]
     points = [[[0, 0, 0], [1, 0, 0], [0, height, 0], point, point]]
     _, coordinates, d2 = evaluate(points, True, device, np.float32)
-    np.testing.assert_array_equal(coordinates.numpy()[0, :3], [0.5, 0.25, 0.25])
+    np.testing.assert_array_equal(coordinates.numpy()[0, :2], [0.25, 0.25])
     np.testing.assert_array_equal(d2.numpy(), [0.0])
 
 
@@ -300,9 +369,11 @@ def test_closest_edge_next_to_vertex(test, device):
     # the last place of the edge length, below which the edge parameter itself
     # rounds to the vertex.
     far, corner, third = (-1.0, 0.0, 0.0), (0.0, 0.0, 0.0), (-1.0, 1.0, 0.0)
+    feature = wp.geometry.TriangleFeature
+    opposite_edge = (int(feature.EDGE_12), int(feature.EDGE_02), int(feature.EDGE_01))
     for dtype, exponents in ((np.float32, (-12, -16, -20)), (np.float64, (-28, -40, -48))):
         cases = []
-        on_edge = []
+        edges = []
         for tri in permutations((far, corner, third)):
             for exponent in exponents:
                 for y in (0.125, 0.3, 1.0):
@@ -310,12 +381,12 @@ def test_closest_edge_next_to_vertex(test, device):
                         start = (-(2.0**exponent), -y, z)
                         end = (start[0], -y - 1.0, z + np.sign(z))
                         cases.append([*tri, start, end])
-                        on_edge.append([vertex != third for vertex in tri])
+                        # The edge far-corner is the one opposite third.
+                        edges.append(opposite_edge[tri.index(third)])
         check_cases(test, cases, True, device, exact=True)
-        _, coordinates, _ = evaluate(cases, True, device, dtype)
-        coordinates = coordinates.numpy()
-        np.testing.assert_array_equal(coordinates[:, :3] > 0, on_edge)
-        np.testing.assert_array_equal(coordinates[:, 3], 0)
+        features = evaluate_features(cases, True, device, dtype)
+        np.testing.assert_array_equal(features[:, 0], wp.geometry.SegmentFeature.VERTEX_0)
+        np.testing.assert_array_equal(features[:, 1], edges)
 
 
 def test_closest_capsule_witnesses(test, device):
@@ -346,7 +417,7 @@ def test_closest_capsule_witnesses(test, device):
                     coords = coordinates.numpy().astype(float)
                     p = quantized.astype(float)
                     if triangle:
-                        x = np.sum(coords[:, :3, None] * p[:, :3], axis=1)
+                        x = p[:, 0] + coords[:, :1] * (p[:, 1] - p[:, 0]) + coords[:, 1:2] * (p[:, 2] - p[:, 0])
                         t = coords[:, 3, None]
                     else:
                         x = p[:, 0] + coords[:, :1] * (p[:, 1] - p[:, 0])
@@ -436,6 +507,7 @@ for fn in (
     test_closest_random,
     test_closest_exact,
     test_closest_features,
+    test_closest_segment_features,
     test_closest_gradients,
     test_closest_scale_gradients,
     test_closest_near_parallel,

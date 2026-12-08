@@ -128,8 +128,10 @@ def make_kernel(method, features=True, newton_function=triangle_closest_point):
         i = wp.tid()
         p, a, b, c = points[0, i], points[1, i], points[2, i], points[3, i]
         if wp.static(method == "warp"):
-            bary, distance = wp.geometry.closest_point_point_tri(p, a, b, c)
-            feature = wp.geometry.tri_feature(bary)
+            weights, distance, feature = wp.geometry.closest_point_point_tri(p, a, b, c)
+            # Write three weights like the other implementations. The first is
+            # implied by the two returned ones and can round just below zero.
+            bary = wp.vec3(wp.max(1.0 - weights[0] - weights[1], 0.0), weights[0], weights[1])
         elif wp.static(method == "newton"):
             closest, bary, feature = newton_function(a, b, c, p)
             distance = wp.length_sq(closest - p)
@@ -228,9 +230,8 @@ class PointTriangle:
     repeat = 5
 
     def setup(self, name, method):
-        for query in ("closest_point_point_tri", "tri_feature"):
-            if method == "warp" and not hasattr(wp.geometry, query):
-                raise NotImplementedError(f"wp.geometry.{query}() is not available in this Warp version")
+        if method == "warp" and not hasattr(wp.geometry, "closest_point_point_tri"):
+            raise NotImplementedError("wp.geometry.closest_point_point_tri() is not available in this Warp version")
         n = 262144
         self.inputs = [
             wp.array(workload(n, name), dtype=wp.vec3, device="cuda:0"),

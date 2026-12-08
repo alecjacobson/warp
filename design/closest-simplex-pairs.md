@@ -25,17 +25,33 @@ minimum translation distance.
 
 Two pure Warp, inline, float32/float64 functions:
 
-- `closest_point_seg_seg(p0,p1,q0,q1)` returns `(s,t,distance_squared)`.
-- `closest_point_seg_tri(p0,p1,v0,v1,v2)` returns `(t,bary,distance_squared)`.
+- `closest_point_seg_seg(p0,p1,q0,q1)` returns
+  `(s,t,distance_squared,p_feature,q_feature)`.
+- `closest_point_seg_tri(p0,p1,v0,v1,v2)` returns
+  `(t,bary,distance_squared,seg_feature,tri_feature)`.
 
 Names, argument order, and parameter names follow `intersect_seg_tri` and the
 singular `wp.closest_point_edge_edge`.
 
 The parameters reconstruct witnesses without adding redundant coordinate outputs.
-The triangle feature that holds the closest point is not a separate output
-either: `tri_feature(bary)` reads it from the exact zeros of the returned
-coordinates, as described in the point–triangle design note.
-They remain differentiable for consumers that need more than distance. No
+`bary` holds the barycentric weights of `v1` and `v2`, so the triangle witness is
+`v0 + bary[0] * (v1 - v0) + bary[1] * (v2 - v0)`.
+The parameters and weights remain differentiable for consumers that need more
+than distance.
+
+Each query also returns the feature that holds each witness. A `SegmentFeature`
+(start, end, or open segment) is read from the parameter, which the clamps set
+to exactly zero or one at an endpoint. A `TriangleFeature` (vertex, open edge,
+or open face) is selected along with the winning triangle edge; a plane
+projection exactly on the triangle boundary gets the lower-dimensional feature.
+The features are return values because the third triangle weight,
+`1 - bary[0] - bary[1]`, need not be exactly zero on the edge opposite `v0`, so
+the weights alone do not name the feature. The point–triangle design note
+describes the earlier encoding in the zeros of three weights and why it was
+dropped. A caller that ignores the features does not pay for them: the functions
+are inlined and the unused computation is removed, and a kernel that repeats
+either query in each thread then takes the same time as before the features
+were added. No
 intersection plane tolerance or absolute segment-length cutoff is used. Exactly
 collapsed segments are points; zero-area triangles reduce to their edges.
 Deterministic ties follow input order, so permutations need not preserve the
@@ -90,7 +106,7 @@ closest point is a triangle vertex is never strictly closer than the other edge
 through that vertex, but next to a vertex the two rounded squared distances agree
 to within rounding and can order either way. Those pairs are decided by the rule
 instead. The selected pair is unchanged in exact arithmetic, and the returned
-barycentric coordinates then name the open edge, not the vertex, when the closest
+triangle feature then names the open edge, not the vertex, when the closest
 point lies next to a vertex. An edge point within one unit in the last place of
 the edge's end vertex still rounds to that vertex.
 

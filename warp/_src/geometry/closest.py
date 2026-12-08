@@ -10,6 +10,59 @@ import warp as wp
 from warp._src.context import register_api_function
 
 
+class SegmentFeature(enum.IntEnum):
+    """Segment feature containing a closest point in its relative interior.
+
+    :func:`closest_point_seg_seg` and :func:`closest_point_seg_tri` return these values.
+    """
+
+    VERTEX_0 = 0
+    """Segment start."""
+    VERTEX_1 = 1
+    """Segment end."""
+    EDGE = 2
+    """Open segment between the two endpoints."""
+
+
+class TriangleFeature(enum.IntEnum):
+    """Triangle feature containing a closest point in its relative interior.
+
+    :func:`closest_point_point_tri` and :func:`closest_point_seg_tri` return these values.
+    """
+
+    VERTEX_0 = 0
+    """Vertex ``v0``."""
+    VERTEX_1 = 1
+    """Vertex ``v1``."""
+    VERTEX_2 = 2
+    """Vertex ``v2``."""
+    EDGE_01 = 3
+    """Open edge between ``v0`` and ``v1``."""
+    EDGE_02 = 4
+    """Open edge between ``v0`` and ``v2``."""
+    EDGE_12 = 5
+    """Open edge between ``v1`` and ``v2``."""
+    FACE = 6
+    """Open face interior."""
+
+
+@wp.func(inline=True)
+def _segment_feature(s: Any):
+    # Clamping returns its bounds exactly, so an endpoint is a parameter of
+    # exactly zero (VERTEX_0, 0) or one (VERTEX_1, 1). Anything else is EDGE (2).
+    # Arithmetic keeps the queries callable from Python, where wp.where is not.
+    return int(s > type(s)(0.0)) * (2 - int(s == type(s)(1.0)))
+
+
+@wp.func(inline=True)
+def _triangle_feature(u: Any, v: Any, w: Any):
+    # The feature spanned by the vertices with a positive weight.
+    zero = type(u)(0.0)
+    # Support masks 1, 2, 4 name vertices; 3, 5, 6 name edges; 7 names the face.
+    mask = int(u > zero) + 2 * int(v > zero) + 4 * int(w > zero)
+    return mask - 1 + int(mask == 3) - int(mask == 4)
+
+
 @wp.func(inline=True)
 def _segment_pair_directed(p0: Any, p1: Any, q0: Any, v: Any, e: Any):
     # The second segment is q0 + t * v, with squared length e.
@@ -50,12 +103,13 @@ def _segment_pair_directed(p0: Any, p1: Any, q0: Any, v: Any, e: Any):
 @wp.func(inline=True)
 def _segment_pair(p0: Any, p1: Any, q0: Any, q1: Any):
     v = q1 - q0
-    return _segment_pair_directed(p0, p1, q0, v, wp.dot(v, v))
+    s, t, d2 = _segment_pair_directed(p0, p1, q0, v, wp.dot(v, v))
+    return s, t, d2, _segment_feature(s), _segment_feature(t)
 
 
 @wp.func(inline=True)
 def closest_point_seg_seg(p0: wp.vec3, p1: wp.vec3, q0: wp.vec3, q1: wp.vec3):
-    """Return closest-point parameters and squared distance between two closed segments.
+    """Return closest-point parameters, squared distance and features between two closed segments.
 
     Args:
         p0: First segment start.
@@ -64,20 +118,25 @@ def closest_point_seg_seg(p0: wp.vec3, p1: wp.vec3, q0: wp.vec3, q1: wp.vec3):
         q1: Second segment end.
 
     Returns:
-        Tuple ``(s, t, distance_squared)``. The witnesses are
-        ``p0 + s * (p1 - p0)`` and ``q0 + t * (q1 - q0)``, with both
+        Tuple ``(s, t, distance_squared, p_feature, q_feature)``. The witnesses
+        are ``p0 + s * (p1 - p0)`` and ``q0 + t * (q1 - q0)``, with both
         parameters in [0, 1]. A zero-length segment has parameter zero.
         Nonunique solutions select a deterministic pair for fixed input order.
+        ``p_feature`` and ``q_feature`` are integer :class:`SegmentFeature`
+        values for the first and second witness: ``VERTEX_0`` where the
+        parameter is exactly zero, ``VERTEX_1`` where it is exactly one, and
+        ``EDGE`` otherwise.
 
-    The selected branch is differentiable away from feature changes and ties.
-    Derivatives at nonunique minima are branch derivatives, not unique geometric
-    derivatives. No positive distance or length cutoff is applied. Inputs and
-    intermediate products must be representable in the chosen precision. The
-    query multiplies four input lengths together. In float32, segment lengths
-    below about 1e-10 or above about 1e9 can make those products underflow or
-    overflow, and the returned pair may then not be the closest one; use the
-    float64 overload for such inputs. Finite forward results do not guarantee
-    finite intermediate products in reverse mode, particularly at extreme scales.
+    The selected branch is differentiable away from feature changes and ties;
+    the integer features are not differentiable. Derivatives at nonunique minima
+    are branch derivatives, not unique geometric derivatives. No positive
+    distance or length cutoff is applied. Inputs and intermediate products must
+    be representable in the chosen precision. The query multiplies four input
+    lengths together. In float32, segment lengths below about 1e-10 or above
+    about 1e9 can make those products underflow or overflow, and the returned
+    pair may then not be the closest one; use the float64 overload for such
+    inputs. Finite forward results do not guarantee finite intermediate products
+    in reverse mode, particularly at extreme scales.
     """
     return _segment_pair(p0, p1, q0, q1)
 
@@ -89,6 +148,7 @@ def closest_point_seg_seg(p0: wp.vec3d, p1: wp.vec3d, q0: wp.vec3d, q1: wp.vec3d
 
 @wp.func(inline=True)
 def _segment_triangle(p: Any, q: Any, a: Any, b: Any, c: Any):
+    # Returns the weights of b and c as two scalars; the public overloads pack them.
     zero = type(a[0])(0.0)
     one = type(a[0])(1.0)
     ab = b - a
@@ -108,19 +168,24 @@ def _segment_triangle(p: Any, q: Any, a: Any, b: Any, c: Any):
         offset = (p - a) + t * direction
         v = wp.dot(wp.cross(offset, ac), n) / nn
         w = wp.dot(wp.cross(ab, offset), n) / nn
-        # Test the returned weight itself: v + w <= 1 can hold after rounding
+        # Test the weight of a itself: v + w <= 1 can hold after rounding
         # while one - v - w is still slightly negative.
         u = one - v - w
         if u >= zero and v >= zero and w >= zero:
-            bary = type(a)(u, v, w)
             delta = v * ab + w * ac - offset
-            return t, bary, wp.dot(delta, delta)
+            # A projection exactly on the boundary has a zero weight, and with
+            # it the lower-dimensional feature.
+            return t, v, w, wp.dot(delta, delta), _segment_feature(t), _triangle_feature(u, v, w)
 
     # The three edge queries share the segment. Form its squared length once
     # instead of once per edge.
     length_sq = wp.dot(direction, direction)
     s, t, best = _segment_pair_directed(a, b, p, direction, length_sq)
-    bary = type(a)(one - s, s, zero)
+    v = s
+    w = zero
+    feature = wp.where(
+        s == zero, TriangleFeature.VERTEX_0, wp.where(s == one, TriangleFeature.VERTEX_1, TriangleFeature.EDGE_01)
+    )
     # An edge's closest point at a triangle vertex is never strictly closer
     # than the closest point of the other edge through that vertex. Decide
     # those pairs by this rule, not by comparing their rounded squared
@@ -129,21 +194,25 @@ def _segment_triangle(p: Any, q: Any, a: Any, b: Any, c: Any):
     # the added tests free of branches.
     edge_s, edge_t, d2 = _segment_pair_directed(b, c, p, direction, length_sq)
     take = edge_s > zero and (s == one or d2 < best)
-    bary = wp.where(take, type(a)(zero, one - edge_s, edge_s), bary)
+    v = wp.where(take, one - edge_s, v)
+    w = wp.where(take, edge_s, w)
+    feature = wp.where(take, wp.where(edge_s == one, TriangleFeature.VERTEX_2, TriangleFeature.EDGE_12), feature)
     t = wp.where(take, edge_t, t)
     best = wp.where(take, d2, best)
-    # Before edge ca, the middle weight is zero only at vertex a or c.
+    # Before edge ca, the weight of b is zero only at vertex a or c.
     edge_s, edge_t, d2 = _segment_pair_directed(c, a, p, direction, length_sq)
-    take = edge_s > zero and edge_s < one and (bary[1] == zero or d2 < best)
-    bary = wp.where(take, type(a)(edge_s, zero, one - edge_s), bary)
+    take = edge_s > zero and edge_s < one and (v == zero or d2 < best)
+    v = wp.where(take, zero, v)
+    w = wp.where(take, one - edge_s, w)
+    feature = wp.where(take, TriangleFeature.EDGE_02, feature)
     t = wp.where(take, edge_t, t)
     best = wp.where(take, d2, best)
-    return t, bary, best
+    return t, v, w, best, _segment_feature(t), feature
 
 
 @wp.func(inline=True)
 def closest_point_seg_tri(p0: wp.vec3, p1: wp.vec3, v0: wp.vec3, v1: wp.vec3, v2: wp.vec3):
-    """Return closest-point coordinates and squared distance for a segment and triangle.
+    """Return closest-point coordinates, squared distance and features for a segment and triangle.
 
     Args:
         p0: Segment start.
@@ -153,113 +222,54 @@ def closest_point_seg_tri(p0: wp.vec3, p1: wp.vec3, v0: wp.vec3, v1: wp.vec3, v2
         v2: Third triangle vertex.
 
     Returns:
-        Tuple ``(t, bary, distance_squared)``. The witnesses are
-        ``p0 + t * (p1 - p0)`` and ``bary[0] * v0 + bary[1] * v1 + bary[2] * v2``.
-        ``t`` lies in [0, 1]; barycentric coordinates are nonnegative and sum to
-        one. Degenerate triangles are treated as the union of their edges.
-        A weight is exactly zero where the closest point does not involve that
-        vertex, so :func:`tri_feature` reads the vertex, open edge, or open face
-        containing the closest triangle point from ``bary``.
+        Tuple ``(t, bary, distance_squared, seg_feature, tri_feature)``. The
+        witnesses are ``p0 + t * (p1 - p0)`` and
+        ``v0 + bary[0] * (v1 - v0) + bary[1] * (v2 - v0)``. ``t`` lies in
+        [0, 1]. ``bary`` holds the barycentric weights of ``v1`` and ``v2``;
+        they are nonnegative, their sum is at most one up to rounding, and the
+        weight of ``v0`` is ``1 - bary[0] - bary[1]``. Degenerate triangles are
+        treated as the union of their edges. ``seg_feature`` is the integer
+        :class:`SegmentFeature` of the segment witness: ``VERTEX_0`` where
+        ``t`` is exactly zero, ``VERTEX_1`` where it is exactly one, and
+        ``EDGE`` otherwise. ``tri_feature`` is the integer
+        :class:`TriangleFeature` of the vertex, open edge, or open face that
+        holds the triangle witness.
 
-    Next to a triangle vertex, a closest point on an open edge is resolved down
-    to about one unit in the last place of the edge length. Closer to the vertex
-    than that, the query can return the vertex itself.
+    Read the triangle feature from ``tri_feature``, not from the weights:
+    ``1 - bary[0] - bary[1]`` need not be exactly zero on the edge opposite
+    ``v0``. Next to a triangle vertex, a closest point on an open edge is
+    resolved down to about one unit in the last place of the edge length. Closer
+    to the vertex than that, the query can return the vertex itself.
 
     This finite feature query includes piercing, coplanar, and boundary cases.
     Nonunique minima use deterministic input-order tie breaking. Derivatives
     follow the selected branch away from feature changes; they are not unique
-    at ties. No geometric tolerance is applied. Inputs and intermediate products
-    must be representable in the chosen precision. The query multiplies four
-    input lengths together. In float32, segment or triangle edge lengths below
-    about 1e-10 or above about 1e9 can make those products underflow or
-    overflow, and the returned pair may then not be the closest one; use the
-    float64 overload for such inputs. Finite forward results do not guarantee
-    finite intermediate products in reverse mode, particularly at extreme scales.
+    at ties, and the integer features are not differentiable. No geometric
+    tolerance is applied. Inputs and intermediate products must be representable
+    in the chosen precision. The query multiplies four input lengths together.
+    In float32, segment or triangle edge lengths below about 1e-10 or above
+    about 1e9 can make those products underflow or overflow, and the returned
+    pair may then not be the closest one; use the float64 overload for such
+    inputs. Finite forward results do not guarantee finite intermediate products
+    in reverse mode, particularly at extreme scales.
     """
-    return _segment_triangle(p0, p1, v0, v1, v2)
+    t, v, w, d2, seg_feature, tri_feature = _segment_triangle(p0, p1, v0, v1, v2)
+    return t, wp.vec2(v, w), d2, seg_feature, tri_feature
 
 
 @wp.func(inline=True)
 def closest_point_seg_tri(p0: wp.vec3d, p1: wp.vec3d, v0: wp.vec3d, v1: wp.vec3d, v2: wp.vec3d):
-    return _segment_triangle(p0, p1, v0, v1, v2)
+    t, v, w, d2, seg_feature, tri_feature = _segment_triangle(p0, p1, v0, v1, v2)
+    return t, wp.vec2d(v, w), d2, seg_feature, tri_feature
 
 
 register_api_function(closest_point_seg_seg, module="warp.geometry", python_callable=True, differentiable=True)
 register_api_function(closest_point_seg_tri, module="warp.geometry", python_callable=True, differentiable=True)
 
 
-class TriangleFeature(enum.IntEnum):
-    """Triangle feature containing a point in its relative interior.
-
-    :func:`tri_feature` returns these values for barycentric coordinates.
-    """
-
-    INVALID = -1
-    """The barycentric coordinates have no positive weight, so they name no feature."""
-    VERTEX_0 = 0
-    """Vertex ``v0``."""
-    VERTEX_1 = 1
-    """Vertex ``v1``."""
-    VERTEX_2 = 2
-    """Vertex ``v2``."""
-    EDGE_01 = 3
-    """Open edge between ``v0`` and ``v1``."""
-    EDGE_02 = 4
-    """Open edge between ``v0`` and ``v2``."""
-    EDGE_12 = 5
-    """Open edge between ``v1`` and ``v2``."""
-    FACE = 6
-    """Open face interior."""
-
-
 @wp.func(inline=True)
-def _triangle_feature(bary: Any):
-    zero = type(bary[0])(0.0)
-    # Support masks 1, 2, 4 name vertices; 3, 5, 6 name edges; 7 names the face.
-    # An empty support gives -1, which is TriangleFeature.INVALID.
-    mask = int(bary[0] > zero) + 2 * int(bary[1] > zero) + 4 * int(bary[2] > zero)
-    return mask - 1 + int(mask == 3) - int(mask == 4)
-
-
-@wp.func(inline=True)
-def tri_feature(bary: wp.vec3):
-    """Return the triangle feature that contains a point given by barycentric coordinates.
-
-    Args:
-        bary: Barycentric coordinates of a point on a closed triangle, as
-            returned by :func:`closest_point_point_tri` or
-            :func:`closest_point_seg_tri`.
-
-    Returns:
-        Integer :class:`TriangleFeature` of the vertex, open edge, or open face
-        whose relative interior contains the point: the feature spanned by the
-        vertices with a positive weight. :attr:`TriangleFeature.INVALID` if no
-        weight is positive, which includes NaN weights.
-
-    Weights are compared with zero exactly; no tolerance is applied. Pass the
-    coordinates exactly as the query returned them. Rebuilding one weight from
-    the other two, or converting the coordinates to a narrower scalar type, can
-    turn an exact zero into a small nonzero value or the reverse, and so change
-    the feature.
-
-    The result names the feature of the returned closest point. If the closest
-    point is not unique, it names the feature of the point the query selected.
-    The result is not differentiable.
-    """
-    return _triangle_feature(bary)
-
-
-@wp.func(inline=True)
-def tri_feature(bary: wp.vec3d):
-    return _triangle_feature(bary)
-
-
-register_api_function(tri_feature, module="warp.geometry", python_callable=True, differentiable=False)
-
-
-@wp.func(inline=True)
-def _point_triangle(p: Any, a: Any, b: Any, c: Any, tiny: Any):
-    # tiny is the smallest positive value of the scalar type.
+def _point_triangle(p: Any, a: Any, b: Any, c: Any):
+    # Returns the weights of b and c as two scalars; the public overloads pack them.
     zero = type(a[0])(0.0)
     one = type(a[0])(1.0)
     ab0 = b - a
@@ -306,21 +316,36 @@ def _point_triangle(p: Any, a: Any, b: Any, c: Any, tiny: Any):
         vb = wp.dot(wp.cross(ap, ac), n)
         va = wp.dot(wp.cross(bp, cp), n)
     weights = type(a)(va, vb, vc)
-    if va < zero or vb < zero or vc < zero or va + vb + vc <= zero:
+    # Only three positive area weights are the open face. A zero weight is a
+    # boundary point and goes to the vertex and edge regions, so that every
+    # region below sets the feature along with its weights.
+    feature = int(TriangleFeature.FACE)
+    if va <= zero or vb <= zero or vc <= zero:
         if d1 <= zero and d2 <= zero:
             weights = type(a)(one, zero, zero)
+            feature = TriangleFeature.VERTEX_0
         elif d3 >= zero and bc_b <= zero:
             weights = type(a)(zero, one, zero)
+            feature = TriangleFeature.VERTEX_1
         elif d6 >= zero and bc_c <= zero:
             weights = type(a)(zero, zero, one)
+            feature = TriangleFeature.VERTEX_2
         elif vc <= zero and d1 >= zero and d3 <= zero and d1 > d3:
             weights = type(a)(-d3, d1, zero)
+            feature = TriangleFeature.EDGE_01
         elif vb <= zero and d2 >= zero and d6 <= zero and d2 > d6:
             weights = type(a)(-d6, zero, d2)
+            feature = TriangleFeature.EDGE_02
         elif va <= zero and bc_b >= zero and bc_c >= zero and (bc_b > zero or bc_c > zero):
             weights = type(a)(zero, bc_c, bc_b)
+            feature = TriangleFeature.EDGE_12
         else:
+            # Rounding left the point outside the face and outside every vertex
+            # and edge region. Keep the nonnegative part of the area weights;
+            # only here is the feature read back from them. No positive weight
+            # means the result below is vertex a.
             weights = wp.max(weights, type(a)(zero))
+            feature = wp.max(_triangle_feature(weights[0], weights[1], weights[2]), 0)
     elif sliver:
         # On slivers, separately computed area weights lose their shared
         # long-edge coordinate. Recover that coordinate with a dot projection.
@@ -337,43 +362,25 @@ def _point_triangle(p: Any, a: Any, b: Any, c: Any, tiny: Any):
             v = vb / denominator
             w = (wp.dot(ac, ap) - v * abac) / ac2
         u = one - v - w
-        # Build whole vectors and scalars here and below. Warp's default
-        # in-place component assignment gives wrong adjoints for these updates.
-        weights = type(a)(
-            wp.where(va == zero, zero, wp.max(u, zero)),
-            wp.where(vb == zero, zero, wp.max(v, zero)),
-            wp.where(vc == zero, zero, wp.max(w, zero)),
-        )
-    # Share one reciprocal across all feature regions and all three weights.
+        # Build the whole vector. Warp's default in-place component assignment
+        # gives wrong adjoints for this update.
+        weights = type(a)(wp.max(u, zero), wp.max(v, zero), wp.max(w, zero))
+    # Share one reciprocal across all feature regions.
     # Do not skip it just because total rounds to one: its derivative can be nonzero.
     total = weights[0] + weights[1] + weights[2]
-    b0 = one
     b1 = zero
     b2 = zero
     if total > zero:
         inv_total = one / total
-        # A positive weight belongs to the selected feature. Where the shared
-        # reciprocal underflows it to zero, keep the smallest positive value,
-        # so that the zero pattern of the result still names that feature.
-        b0 = wp.max(weights[0] * inv_total, wp.min(weights[0], tiny))
-        b1 = wp.max(weights[1] * inv_total, wp.min(weights[1], tiny))
-        b2 = wp.max(weights[2] * inv_total, wp.min(weights[2], tiny))
-    # Assign the largest weight by partition of unity. Unlike reconstructing
-    # an arbitrarily chosen weight, this cannot erase a small positive weight.
-    if b0 >= b1 and b0 >= b2:
-        b0 = one - (b1 + b2)
-    elif b1 >= b2:
-        b1 = one - (b0 + b2)
-    else:
-        b2 = one - (b0 + b1)
-    bary = type(a)(b0, b1, b2)
+        b1 = weights[1] * inv_total
+        b2 = weights[2] * inv_total
     delta = b1 * ab0 + b2 * ac0 - ap0
-    return bary, wp.dot(delta, delta)
+    return b1, b2, wp.dot(delta, delta), feature
 
 
 @wp.func(inline=True)
 def closest_point_point_tri(p: wp.vec3, v0: wp.vec3, v1: wp.vec3, v2: wp.vec3):
-    """Return the closest point on a closed triangle as barycentric coordinates.
+    """Return the closest point on a closed triangle and the triangle feature that holds it.
 
     Args:
         p: Query point.
@@ -382,15 +389,18 @@ def closest_point_point_tri(p: wp.vec3, v0: wp.vec3, v1: wp.vec3, v2: wp.vec3):
         v2: Third triangle vertex.
 
     Returns:
-        Tuple ``(bary, distance_squared)``. The closest point is
-        ``bary[0] * v0 + bary[1] * v1 + bary[2] * v2``. The nonnegative weights
-        sum to one up to rounding. A weight is exactly zero where the closest
-        point does not involve that vertex, so :func:`tri_feature` reads the
-        vertex, open edge, or open face containing the closest point from
-        ``bary``.
+        Tuple ``(bary, distance_squared, feature)``. The closest point is
+        ``v0 + bary[0] * (v1 - v0) + bary[1] * (v2 - v0)``. ``bary`` holds the
+        barycentric weights of ``v1`` and ``v2``; they are nonnegative, their
+        sum is at most one up to rounding, and the weight of ``v0`` is
+        ``1 - bary[0] - bary[1]``. ``feature`` is the integer
+        :class:`TriangleFeature` of the vertex, open edge, or open face that
+        holds the closest point.
 
-    For reconstruction at large world coordinates, prefer
-    ``v0 + bary[1] * (v1 - v0) + bary[2] * (v2 - v0)`` to the weighted sum.
+    Read the feature from ``feature``, not from the weights: a weight of the
+    returned feature can round to zero, and ``1 - bary[0] - bary[1]`` need not
+    be exactly zero on the edge opposite ``v0``. A weight of ``v1`` or ``v2``
+    is exactly zero where the feature does not involve that vertex.
 
     No geometric tolerance is applied. Degenerate triangles are treated as
     closed edges, with deterministic input-order tie breaking. At a degenerate
@@ -399,16 +409,19 @@ def closest_point_point_tri(p: wp.vec3, v0: wp.vec3, v1: wp.vec3, v2: wp.vec3):
     feature. Floating-point rounding can change classifications near a boundary.
 
     The coordinates and squared distance are differentiable away from feature
-    changes and ties. Inputs and intermediate differences and products must be
-    representable in the chosen precision. Finite forward values do not
-    guarantee finite reverse-mode intermediate values at extreme scales.
+    changes and ties; the integer feature is not differentiable. Inputs and
+    intermediate differences and products must be representable in the chosen
+    precision. Finite forward values do not guarantee finite reverse-mode
+    intermediate values at extreme scales.
     """
-    return _point_triangle(p, v0, v1, v2, wp.float32(1.401298464324817e-45))
+    v, w, d2, feature = _point_triangle(p, v0, v1, v2)
+    return wp.vec2(v, w), d2, feature
 
 
 @wp.func(inline=True)
 def closest_point_point_tri(p: wp.vec3d, v0: wp.vec3d, v1: wp.vec3d, v2: wp.vec3d):
-    return _point_triangle(p, v0, v1, v2, wp.float64(4.9406564584124654e-324))
+    v, w, d2, feature = _point_triangle(p, v0, v1, v2)
+    return wp.vec2d(v, w), d2, feature
 
 
 register_api_function(closest_point_point_tri, module="warp.geometry", python_callable=True, differentiable=True)

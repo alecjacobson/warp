@@ -15,26 +15,36 @@ collapsed, very small, and very large triangles.
 
 ## Design
 
-`closest_point_point_tri(p, v0, v1, v2)` returns `(bary, distance_squared)`.
-The name, argument order, and parameter names follow `closest_point_seg_tri` and
-`intersect_seg_tri`. `tri_feature(bary)` returns the `TriangleFeature` of the
-point that barycentric coordinates name. `TriangleFeature` is an `IntEnum` with
-vertices `VERTEX_0`, `VERTEX_1`, and `VERTEX_2` numbered 0–2, edges `EDGE_01`,
-`EDGE_02`, and `EDGE_12` numbered 3–5, and `FACE` numbered 6. These values match
-Newton's feature constants, which name the vertices A, B, and C. `INVALID`,
-numbered -1, is the result for coordinates with no positive weight.
+`closest_point_point_tri(p, v0, v1, v2)` returns
+`(bary, distance_squared, feature)`. The name, argument order, and parameter
+names follow `closest_point_seg_tri` and `intersect_seg_tri`. `bary` holds the
+barycentric weights of `v1` and `v2`, so the closest point is
+`v0 + bary[0] * (v1 - v0) + bary[1] * (v2 - v0)`. `feature` is a
+`TriangleFeature`, an `IntEnum` with vertices `VERTEX_0`, `VERTEX_1`, and
+`VERTEX_2` numbered 0–2, edges `EDGE_01`, `EDGE_02`, and `EDGE_12` numbered 3–5,
+and `FACE` numbered 6. These values match Newton's feature constants, which name
+the vertices A, B, and C.
 
-The feature is not a third return value because the coordinates already carry
-it. Every region writes an exact zero for each vertex it does not involve, and
-`tri_feature` only reads that pattern. One function therefore serves both
-`closest_point_point_tri` and `closest_point_seg_tri`. In exchange, the
-coordinates must reach `tri_feature` unchanged: rebuilding a weight from the
-other two, or narrowing the scalar type, can change the pattern. Inferring a
-feature from the native helper's two weights goes wrong in exactly this way.
+The feature is a return value because every region of the query knows which
+feature it is, and the coordinates cannot be relied on to carry it. An earlier
+revision returned three weights and read the feature from their exact zeros
+with a separate `tri_feature(bary)`. That encoding had to be protected: a floor
+kept a positive weight from underflowing to zero, the largest weight was rebuilt
+by partition of unity so that no small weight was erased, and the coordinates
+had to reach `tri_feature` unchanged. Inferring a feature from the native
+helper's two weights goes wrong in exactly this way. Returning the feature
+removes the floor, the rebuilt weight and the contract. Two weights are returned
+because they are the two the squared distance already needs. The third,
+`1 - bary[0] - bary[1]`, can round to zero or just below it and must not be used
+to infer the feature.
 
-The feature names the relative interior of the returned barycentric support.
-Exactly zero weights identify the lower-dimensional features; there is no
-geometric tolerance that erases small positive weights. Degenerate triangles
+The feature names the region the query selected. Only three positive area
+weights are the open face; a point exactly on its boundary is assigned to the
+vertex or edge region that holds it, so boundary points get the
+lower-dimensional feature without a geometric tolerance. A weight of `v1` or
+`v2` is exactly zero where the feature does not involve that vertex. The
+converse does not hold: a weight of the returned feature can round to zero.
+Degenerate triangles
 can have several representations of the same point. Their selected feature
 is deterministic for a fixed input order, not invariant under vertex
 permutations. A shared vertex ID/topological adjacency model is irrelevant to
@@ -50,14 +60,13 @@ from arbitrary normalization. The face projection is tested before endpoint
 regions, so underflow in endpoint dot products does not misclassify a face
 interior on a very thin triangle. On slivers, a dot projection recovers the
 coordinate along the longer edge to avoid inconsistent independently rounded
-area weights. Region selection produces unnormalized nonnegative weights;
-all regions share a single reciprocal. The largest final weight is recovered
-by partition of unity, preserving small weights and exact boundary zeros.
-A positive weight that the shared reciprocal would underflow to zero is kept at
-the smallest positive value, so normalization cannot erase part of the selected
-feature. Weights are rebuilt as whole vectors or scalars rather than assigned by
-component: with Warp's default in-place component assignment, the adjoint is
-wrong when the assigned value reads the same vector.
+area weights. Region selection produces unnormalized nonnegative weights and
+the feature; all regions share a single reciprocal, applied to the two returned
+weights. If rounding leaves a point outside the face and outside every vertex
+and edge region, the query keeps the nonnegative part of the area weights and
+reads the feature from their support. Weights are rebuilt as whole vectors
+rather than assigned by component: with Warp's default in-place component
+assignment, the adjoint is wrong when the assigned value reads the same vector.
 
 Gradients follow the selected continuous branch. Integer features, transitions,
 and nonunique minima do not have unique geometric derivatives. Representability
@@ -67,16 +76,15 @@ of intermediate calculations still matters; this is not an exact-predicate API.
 
 The unit tests enumerate convex-hull active sets using exact rational arithmetic
 on the *quantized* input floats, independently of the region-test implementation.
-They check witnesses, distances, nonnegative barycentrics, partition of unity,
-feature consistency, and the exact feature for nondegenerate inputs. Fixtures
+They check witnesses, distances, nonnegative weights whose sum is at most one,
+exact zeros for the vertices a feature excludes, and the exact feature for
+nondegenerate inputs. Fixtures
 cover all features, permutations, coplanarity, one-ULP boundary offsets, exact
 oblique edge projections, degenerate triangles, scales from 1e-15 to 1e15,
 rotated slivers, translation, finite-difference gradients in all seven regions
-(with each weight in turn recomputed by partition of unity, and on a sliver),
-and the squared-distance envelope gradient at multiple scales on CPU and CUDA.
-Further tests cover an edge weight that normalization would underflow,
-`tri_feature` on every support and on coordinates with no positive weight, and
-`tri_feature` applied to `closest_point_seg_tri` results.
+and on a sliver, and the squared-distance envelope gradient at multiple scales
+on CPU and CUDA. Further tests cover an open-edge point whose weights round to
+those of a vertex, and the features returned by `closest_point_seg_tri`.
 
 `asv/benchmarks/closest_point_tri.py` compares against the actual native
 `wp::closest_point_to_triangle` header and a verbatim copy of Newton's helper
@@ -118,3 +126,15 @@ slice of the same GPU model. Ordinary workloads stayed within about 2% of
 Newton in either direction. Thin triangles took about 5.5% longer than Newton
 and degenerate triangles about 4.5% longer. Accuracy and feature counts against
 the rational oracle were unchanged from the first measurement.
+
+Returning the feature with two weights removed the weight floor and the rebuilt
+third weight. On an RTX PRO 6000 Blackwell MIG 1g.24gb slice with NVRTC 13.2, a
+kernel that repeats the query 64 times per thread, so that arithmetic dominates,
+takes 10% to 16% less time than the previous revision when the feature is used
+and 9% to 12% less when it is ignored. In the benchmark above, at 262,144
+queries that store three weights, the squared distance and the feature, launch
+overhead and memory traffic dominate and the change is worth 1% to 2%. In those
+runs thin triangles take about 5.3% longer than Newton (7.6% for the previous
+revision) and degenerate triangles about 4.9% (6.5%); the other workloads take
+0.6% to 3.1% longer. Feature counts against the rational oracle are unchanged,
+and witness and distance errors stay at rounding level.

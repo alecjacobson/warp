@@ -18,37 +18,36 @@ from warp.tests.unittest_utils import add_function_test, get_test_devices
 @wp.kernel
 def query(points: wp.array2d[Any], barycentrics: wp.array[Any], distances: wp.array[Any], features: wp.array[int]):
     i = wp.tid()
-    bary, d2 = wp.geometry.closest_point_point_tri(points[i, 0], points[i, 1], points[i, 2], points[i, 3])
+    bary, d2, feature = wp.geometry.closest_point_point_tri(points[i, 0], points[i, 1], points[i, 2], points[i, 3])
     barycentrics[i] = bary
     distances[i] = d2
-    features[i] = wp.geometry.tri_feature(bary)
+    features[i] = feature
 
 
 @wp.kernel
 def objective(bary: wp.array[Any], d2: wp.array[Any], loss: wp.array[Any]):
-    loss[0] = d2[0] + type(d2[0])(0.3) * bary[0][1] + type(d2[0])(0.7) * bary[0][2]
+    loss[0] = d2[0] + type(d2[0])(0.3) * bary[0][0] + type(d2[0])(0.7) * bary[0][1]
 
 
 @wp.kernel
-def features_kernel(barycentrics: wp.array[Any], features: wp.array[int]):
+def segment_features_kernel(points: wp.array2d[Any], features: wp.array2d[int]):
     i = wp.tid()
-    features[i] = wp.geometry.tri_feature(barycentrics[i])
-
-
-@wp.kernel
-def segment_features_kernel(points: wp.array2d[Any], features: wp.array[int]):
-    i = wp.tid()
-    _t, bary, _d2 = wp.geometry.closest_point_seg_tri(
+    _t, _bary, _d2, seg_feature, tri_feature = wp.geometry.closest_point_seg_tri(
         points[i, 0], points[i, 1], points[i, 2], points[i, 3], points[i, 4]
     )
-    features[i] = wp.geometry.tri_feature(bary)
+    features[i, 0] = seg_feature
+    features[i, 1] = tri_feature
 
 
-for vector, scalar in ((wp.vec3, wp.float32), (wp.vec3d, wp.float64)):
-    wp.overload(query, [wp.array2d[vector], wp.array[vector], wp.array[scalar], wp.array[int]])
-    wp.overload(objective, [wp.array[vector], wp.array[scalar], wp.array[scalar]])
-    wp.overload(features_kernel, [wp.array[vector], wp.array[int]])
-    wp.overload(segment_features_kernel, [wp.array2d[vector], wp.array[int]])
+for vector, weights, scalar in ((wp.vec3, wp.vec2, wp.float32), (wp.vec3d, wp.vec2d, wp.float64)):
+    wp.overload(query, [wp.array2d[vector], wp.array[weights], wp.array[scalar], wp.array[int]])
+    wp.overload(objective, [wp.array[weights], wp.array[scalar], wp.array[scalar]])
+    wp.overload(segment_features_kernel, [wp.array2d[vector], wp.array2d[int]])
+
+
+def warp_types(precision):
+    """Return the Warp point, weight-pair and scalar types of a NumPy precision."""
+    return (wp.vec3, wp.vec2, wp.float32) if precision == np.float32 else (wp.vec3d, wp.vec2d, wp.float64)
 
 
 def feature_of(bary):
@@ -97,9 +96,9 @@ def exact_reference(points):
 
 
 def evaluate(points, device, precision, requires_grad=False):
-    vector, scalar = (wp.vec3, wp.float32) if precision == np.float32 else (wp.vec3d, wp.float64)
+    vector, weights, scalar = warp_types(precision)
     data = wp.array(np.asarray(points, dtype=precision), dtype=vector, device=device, requires_grad=requires_grad)
-    bary = wp.empty(len(points), dtype=vector, device=device, requires_grad=requires_grad)
+    bary = wp.empty(len(points), dtype=weights, device=device, requires_grad=requires_grad)
     d2 = wp.empty(len(points), dtype=scalar, device=device, requires_grad=requires_grad)
     ids = wp.empty(len(points), dtype=int, device=device)
     wp.launch(query, len(points), inputs=[data, bary, d2, ids], device=device)
@@ -113,19 +112,24 @@ def check_cases(test, points, device, precision, features=True):
     test.assertTrue(np.isfinite(d2).all())
     test.assertTrue((bary >= 0).all())
     tol = 4e-6 if precision == np.float32 else 2e-13
-    np.testing.assert_allclose(bary.sum(axis=1), 1, atol=tol, rtol=0)
+    test.assertTrue((bary.sum(axis=1) <= 1 + tol).all())
+    # A weight of v1 or v2 is exactly zero where the feature does not involve that vertex.
+    feature = wp.geometry.TriangleFeature
+    test.assertTrue(np.isin(ids, [int(value) for value in feature]).all())
+    test.assertFalse(bary[np.isin(ids, (feature.VERTEX_0, feature.VERTEX_2, feature.EDGE_02)), 0].any())
+    test.assertFalse(bary[np.isin(ids, (feature.VERTEX_0, feature.VERTEX_1, feature.EDGE_01)), 1].any())
     for i, case in enumerate(points):
         expected, expected_d2, expected_id, full_rank = exact_reference(case)
         scale2 = max(np.sum((case[j].astype(np.float64) - case[0]) ** 2) for j in range(1, 4))
         test.assertLessEqual(abs(float(d2[i]) - expected_d2), tol * max(scale2, expected_d2), msg=f"case {i}: {case}")
+        vertices = case[1:].astype(np.float64)
         np.testing.assert_allclose(
-            bary[i].astype(np.float64) @ case[1:].astype(np.float64),
-            expected @ case[1:].astype(np.float64),
+            vertices[0] + bary[i].astype(np.float64) @ (vertices[1:] - vertices[0]),
+            expected @ vertices,
             atol=tol * np.sqrt(scale2),
             rtol=tol,
             err_msg=f"case {i}",
         )
-        test.assertEqual(ids[i], feature_of(bary[i]), msg=f"inconsistent returned feature, case {i}")
         if features and full_rank:
             test.assertEqual(ids[i], expected_id, msg=f"case {i}: {case}; bary {bary[i]} vs {expected}")
 
@@ -150,6 +154,11 @@ def test_point_triangle_regions(test, device):
     cases = [[p, *order] for p in points for order in permutations(tri)]
     for precision in (np.float32, np.float64):
         check_cases(test, cases, device, precision)
+    # The query is also callable from Python.
+    _, _, feature = wp.geometry.closest_point_point_tri(
+        wp.vec3(0.25, -1, 1), wp.vec3(0, 0, 0), wp.vec3(1, 0, 0), wp.vec3(0, 1, 0)
+    )
+    test.assertEqual(feature, wp.geometry.TriangleFeature.EDGE_01)
 
 
 def test_point_triangle_exact_random(test, device):
@@ -250,79 +259,48 @@ def test_point_triangle_short_edge_projection(test, device):
     for precision, width in ((np.float32, 2.0**-20), (np.float64, 2.0**-30)):
         p, a, b, c = [2, width / 2, 0], [0, 0, 0], [1, 0, 0], [1, width, 0]
         bary, _, ids = evaluate([[p, a, b, c]], device, precision)
-        np.testing.assert_array_equal(bary[0], [0, 0.5, 0.5])
+        np.testing.assert_array_equal(bary[0], [0.5, 0.5])
         test.assertEqual(ids[0], wp.geometry.TriangleFeature.EDGE_12)
         check_cases(test, [[p, *order] for order in permutations((a, b, c))], device, precision)
 
 
-def test_point_triangle_underflowing_weight(test, device):
-    """Keep an edge weight positive when normalizing would underflow it to zero."""
-    # The query is in the region of the open edge v0-v1, so close to v1 that
-    # the weight of v0 is below the smallest positive value of the scalar type.
-    for precision in (np.float32, np.float64):
-        tiny = np.finfo(precision).smallest_subnormal
-        length = 2.0**13
-        offset = float(tiny) * 2.0**9
-        tri = [[-length, 0, 0], [0, 0, 0], [-length, length, 0]]
+def test_point_triangle_edge_rounding_to_vertex(test, device):
+    """Name the open edge when the weight of its far vertex rounds to zero."""
+    # The closest point is on the open edge v0-v1, closer to v1 than the
+    # weights can resolve: they round to those of v1 itself.
+    for precision, offset in ((np.float32, 2.0**-30), (np.float64, 2.0**-60)):
+        tri = [[-1, 0, 0], [0, 0, 0], [-1, 1, 0]]
         bary, _, ids = evaluate([[[-offset, -1, 0.5], *tri]], device, precision)
-        np.testing.assert_array_equal(bary[0], [tiny, 1, 0])
+        np.testing.assert_array_equal(bary[0], [1, 0])
         test.assertEqual(ids[0], wp.geometry.TriangleFeature.EDGE_01)
 
 
-def test_tri_feature_supports(test, device):
-    """Read each triangle feature from the positive weights of barycentric coordinates."""
-    feature = wp.geometry.TriangleFeature
-    for precision, vector in ((np.float32, wp.vec3), (np.float64, wp.vec3d)):
-        tiny = float(np.finfo(precision).smallest_subnormal)
-        cases = [
-            ([1, 0, 0], feature.VERTEX_0),
-            ([0, 1, 0], feature.VERTEX_1),
-            ([0, 0, 1], feature.VERTEX_2),
-            ([0.25, 0.75, 0], feature.EDGE_01),
-            ([0.5, 0, 0.5], feature.EDGE_02),
-            ([0, 0.125, 0.875], feature.EDGE_12),
-            ([0.25, 0.25, 0.5], feature.FACE),
-            # Any positive weight counts, however small. Negative zero, negative
-            # and NaN weights do not.
-            ([tiny, 1, 0], feature.EDGE_01),
-            ([-0.0, 1, 0], feature.VERTEX_1),
-            ([-1, 0.5, 0.5], feature.EDGE_12),
-            ([np.nan, 1, 0], feature.VERTEX_1),
-            ([0, 0, 0], feature.INVALID),
-            ([-1, 0, -0.5], feature.INVALID),
-            ([np.nan, np.nan, np.nan], feature.INVALID),
-        ]
-        barycentrics = wp.array(np.array([case[0] for case in cases], dtype=precision), dtype=vector, device=device)
-        ids = wp.empty(len(cases), dtype=int, device=device)
-        wp.launch(features_kernel, len(cases), inputs=[barycentrics, ids], device=device)
-        np.testing.assert_array_equal(ids.numpy(), [int(case[1]) for case in cases])
-        # The function is also callable from Python.
-        test.assertEqual(wp.geometry.tri_feature(vector(0.5, 0.0, 0.5)), feature.EDGE_02)
-        test.assertEqual(wp.geometry.tri_feature(vector(0.0, 0.0, 0.0)), feature.INVALID)
-
-
-def test_tri_feature_segment_triangle(test, device):
-    """Read the triangle feature of a segment's closest point from its barycentric coordinates."""
-    feature = wp.geometry.TriangleFeature
+def test_segment_triangle_features(test, device):
+    """Return the features that hold the closest points of a segment and a triangle."""
+    segment, triangle = wp.geometry.SegmentFeature, wp.geometry.TriangleFeature
     tri = [[0, 0, 0], [2, 0, 0], [0, 2, 0]]
     cases = [
-        ([[0.5, 0.5, 1], [0.5, 0.5, 3]], feature.FACE),  # endpoint over the interior
-        ([[0.5, 0.5, -1], [0.5, 0.5, 1]], feature.FACE),  # piercing the interior
-        ([[1, -1, 1], [1, -3, 2]], feature.EDGE_01),
-        ([[-1, 1, 1], [-3, 1, 2]], feature.EDGE_02),
-        ([[2, 2, 1], [3, 3, 2]], feature.EDGE_12),
-        ([[-1, -1, 1], [-2, -2, 2]], feature.VERTEX_0),
-        ([[3, -1, 1], [4, -2, 2]], feature.VERTEX_1),
-        ([[-1, 3, 1], [-2, 4, 2]], feature.VERTEX_2),
+        ([[0.5, 0.5, 1], [0.5, 0.5, 3]], segment.VERTEX_0, triangle.FACE),  # start over the interior
+        ([[0.5, 0.5, 3], [0.5, 0.5, 1]], segment.VERTEX_1, triangle.FACE),  # end over the interior
+        ([[0.5, 0.5, -1], [0.5, 0.5, 1]], segment.EDGE, triangle.FACE),  # piercing the interior
+        ([[1, -1, 1], [1, -3, 2]], segment.VERTEX_0, triangle.EDGE_01),
+        ([[-1, 1, 1], [-3, 1, 2]], segment.VERTEX_0, triangle.EDGE_02),
+        ([[2, 2, 1], [3, 3, 2]], segment.VERTEX_0, triangle.EDGE_12),
+        ([[-1, -1, 1], [-2, -2, 2]], segment.VERTEX_0, triangle.VERTEX_0),
+        ([[3, -1, 1], [4, -2, 2]], segment.VERTEX_0, triangle.VERTEX_1),
+        ([[-2, 4, 2], [-1, 3, 1]], segment.VERTEX_1, triangle.VERTEX_2),
         # A point exactly on the boundary has the lower-dimensional feature.
-        ([[1, 0, -1], [1, 0, 1]], feature.EDGE_01),
-        ([[0, 0, -1], [0, 0, 1]], feature.VERTEX_0),
+        ([[1, 0, -1], [1, 0, 1]], segment.EDGE, triangle.EDGE_01),
+        ([[0, 0, -1], [0, 0, 1]], segment.EDGE, triangle.VERTEX_0),
+        # A zero-length segment is its start.
+        ([[0.5, 0.5, 1], [0.5, 0.5, 1]], segment.VERTEX_0, triangle.FACE),
     ]
-    for precision, vector in ((np.float32, wp.vec3), (np.float64, wp.vec3d)):
+    for precision in (np.float32, np.float64):
+        vector = warp_types(precision)[0]
         points = wp.array(np.array([[*case[0], *tri] for case in cases], dtype=precision), dtype=vector, device=device)
-        ids = wp.empty(len(cases), dtype=int, device=device)
+        ids = wp.empty((len(cases), 2), dtype=int, device=device)
         wp.launch(segment_features_kernel, len(cases), inputs=[points, ids], device=device)
-        np.testing.assert_array_equal(ids.numpy(), [int(case[1]) for case in cases])
+        np.testing.assert_array_equal(ids.numpy(), [[int(case[1]), int(case[2])] for case in cases])
 
 
 def test_point_triangle_translation(test, device):
@@ -336,10 +314,10 @@ def test_point_triangle_translation(test, device):
 
 
 def check_objective_gradient(test, device, precision, step, tol, case):
-    vector, scalar = (wp.vec3, wp.float32) if precision == np.float32 else (wp.vec3d, wp.float64)
+    vector, weights, scalar = warp_types(precision)
     raw = np.array([case], dtype=precision)
     data = wp.array(raw, dtype=vector, device=device, requires_grad=True)
-    bary = wp.empty(1, dtype=vector, device=device, requires_grad=True)
+    bary = wp.empty(1, dtype=weights, device=device, requires_grad=True)
     d2 = wp.empty(1, dtype=scalar, device=device, requires_grad=True)
     ids = wp.empty(1, dtype=int, device=device)
     loss = wp.zeros(1, dtype=scalar, device=device, requires_grad=True)
@@ -355,7 +333,7 @@ def check_objective_gradient(test, device, precision, step, tol, case):
             minus[0, j, k] -= step
             bp, dp, _ = evaluate(plus, device, precision)
             bm, dm, _ = evaluate(minus, device, precision)
-            numerical[0, j, k] = (dp[0] - dm[0] + 0.3 * (bp[0, 1] - bm[0, 1]) + 0.7 * (bp[0, 2] - bm[0, 2])) / (
+            numerical[0, j, k] = (dp[0] - dm[0] + 0.3 * (bp[0, 0] - bm[0, 0]) + 0.7 * (bp[0, 1] - bm[0, 1])) / (
                 2 * step
             )
     np.testing.assert_allclose(data.grad.numpy(), numerical, atol=tol, rtol=tol, err_msg=f"case {case}")
@@ -365,8 +343,7 @@ def test_point_triangle_gradients(test, device):
     """Match finite differences for barycentric and distance gradients in every region."""
     width = 5e-3
     groups = (
-        # The weight that is largest is recomputed by partition of unity, so
-        # cover regions where each of b1 and b2 (used by the objective) is largest.
+        # Points in every region of a well-shaped triangle.
         (
             [[0, 0, 0], [1, 0, 0], [0, 1, 0]],
             (
@@ -405,19 +382,18 @@ def test_point_triangle_distance_gradients(test, device):
         for p in ([0.25, 0.25, 0.75], [0.25, -0.5, 0.75], [-0.5, -0.25, 0.75]):
             cases.append(np.array([p, [0, 0, 0], [1, 0, 0], [0, 1, 0]]) * scale)
         cases.append(np.array([[0.5, 2.5e-6, 0.75], [0, 0, 0], [1, 0, 0], [0.5, 1e-5, 0]]) * scale)
-    for precision, vector, scalar, tol in (
-        (np.float32, wp.vec3, wp.float32, 2e-5),
-        (np.float64, wp.vec3d, wp.float64, 2e-13),
-    ):
+    for precision, tol in ((np.float32, 2e-5), (np.float64, 2e-13)):
+        vector, pair, scalar = warp_types(precision)
         raw = np.asarray(cases, dtype=precision)
         data = wp.array(raw, dtype=vector, device=device, requires_grad=True)
-        bary = wp.empty(len(raw), dtype=vector, device=device, requires_grad=True)
+        bary = wp.empty(len(raw), dtype=pair, device=device, requires_grad=True)
         d2 = wp.empty(len(raw), dtype=scalar, device=device, requires_grad=True)
         ids = wp.empty(len(raw), dtype=int, device=device)
         with wp.Tape() as tape:
             wp.launch(query, len(raw), inputs=[data, bary, d2, ids], device=device)
         tape.backward(grads={d2: wp.ones(len(raw), dtype=scalar, device=device)})
-        weights = bary.numpy().astype(np.float64)
+        pairs = bary.numpy().astype(np.float64)
+        weights = np.column_stack((1 - pairs.sum(axis=1), pairs))
         xyz = raw.astype(np.float64)
         closest = xyz[:, 1] + weights[:, 1:2] * (xyz[:, 2] - xyz[:, 1]) + weights[:, 2:3] * (xyz[:, 3] - xyz[:, 1])
         point_grad = 2 * (xyz[:, 0] - closest)
@@ -440,9 +416,8 @@ for test in (
     test_point_triangle_exact_boundaries,
     test_point_triangle_rotated_slivers,
     test_point_triangle_short_edge_projection,
-    test_point_triangle_underflowing_weight,
-    test_tri_feature_supports,
-    test_tri_feature_segment_triangle,
+    test_point_triangle_edge_rounding_to_vertex,
+    test_segment_triangle_features,
     test_point_triangle_translation,
     test_point_triangle_gradients,
     test_point_triangle_distance_gradients,
