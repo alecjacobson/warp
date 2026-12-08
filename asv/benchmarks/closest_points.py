@@ -153,7 +153,7 @@ def make_kernel(method, triangle, contact=False, precision="float32", capsule=Tr
             if wp.static(triangle):
                 t, bary, d2, _seg_feature, _tri_feature = wp.geometry.closest_point_seg_tri(p, q, a, b, c)
                 coords = vector(scalar(1.0) - bary[0] - bary[1], bary[0], bary[1])
-                x = a + bary[0] * (b - a) + bary[1] * (c - a)
+                x = a + (bary[0] * (b - a) + bary[1] * (c - a))
             else:
                 s = scalar(0.0)
                 if wp.static(method == "native"):

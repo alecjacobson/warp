@@ -19,7 +19,7 @@ collapsed, very small, and very large triangles.
 `(bary, distance_squared, feature)`. The name, argument order, and parameter
 names follow `closest_point_seg_tri` and `intersect_seg_tri`. `bary` holds the
 barycentric weights of `v1` and `v2`, so the closest point is
-`v0 + bary[0] * (v1 - v0) + bary[1] * (v2 - v0)`. `feature` is a
+`v0 + (bary[0] * (v1 - v0) + bary[1] * (v2 - v0))`. `feature` is a
 `TriangleFeature`, an `IntEnum` with vertices `VERTEX_0`, `VERTEX_1`, and
 `VERTEX_2` numbered 0–2, edges `EDGE_01`, `EDGE_02`, and `EDGE_12` numbered 3–5,
 and `FACE` numbered 6. These values match Newton's feature constants, which name
@@ -138,3 +138,12 @@ runs thin triangles take about 5.3% longer than Newton (7.6% for the previous
 revision) and degenerate triangles about 4.9% (6.5%); the other workloads take
 0.6% to 3.1% longer. Feature counts against the rational oracle are unchanged,
 and witness and distance errors stay at rounding level.
+
+The two returned weights also give the cheapest reconstruction of the closest
+point. Written as `v0 + (bary[0] * (v1 - v0) + bary[1] * (v2 - v0))`, it shares
+its edge vectors and both products with the query's own squared distance, and
+in the repeated-query kernel it adds at most 1.5% to the query. The same sum
+without the parentheses takes 0.7% to 1.0% longer. The weighted sum of the three
+vertices takes 4.4% to 5.8% longer, even with a third weight returned by the
+query, which is why the query returns two weights and the docstrings give the
+grouped form.

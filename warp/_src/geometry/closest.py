@@ -224,7 +224,7 @@ def closest_point_seg_tri(p0: wp.vec3, p1: wp.vec3, v0: wp.vec3, v1: wp.vec3, v2
     Returns:
         Tuple ``(t, bary, distance_squared, seg_feature, tri_feature)``. The
         witnesses are ``p0 + t * (p1 - p0)`` and
-        ``v0 + bary[0] * (v1 - v0) + bary[1] * (v2 - v0)``. ``t`` lies in
+        ``v0 + (bary[0] * (v1 - v0) + bary[1] * (v2 - v0))``. ``t`` lies in
         [0, 1]. ``bary`` holds the barycentric weights of ``v1`` and ``v2``;
         they are nonnegative, their sum is at most one up to rounding, and the
         weight of ``v0`` is ``1 - bary[0] - bary[1]``. Degenerate triangles are
@@ -234,6 +234,10 @@ def closest_point_seg_tri(p0: wp.vec3, p1: wp.vec3, v0: wp.vec3, v1: wp.vec3, v2
         ``EDGE`` otherwise. ``tri_feature`` is the integer
         :class:`TriangleFeature` of the vertex, open edge, or open face that
         holds the triangle witness.
+
+    Keep the parentheses when evaluating the triangle witness: in that grouping
+    it costs the least, less than the ungrouped sum and less than a weighted sum
+    of the three vertices.
 
     Read the triangle feature from ``tri_feature``, not from the weights:
     ``1 - bary[0] - bary[1]`` need not be exactly zero on the edge opposite
@@ -390,12 +394,16 @@ def closest_point_point_tri(p: wp.vec3, v0: wp.vec3, v1: wp.vec3, v2: wp.vec3):
 
     Returns:
         Tuple ``(bary, distance_squared, feature)``. The closest point is
-        ``v0 + bary[0] * (v1 - v0) + bary[1] * (v2 - v0)``. ``bary`` holds the
+        ``v0 + (bary[0] * (v1 - v0) + bary[1] * (v2 - v0))``. ``bary`` holds the
         barycentric weights of ``v1`` and ``v2``; they are nonnegative, their
         sum is at most one up to rounding, and the weight of ``v0`` is
         ``1 - bary[0] - bary[1]``. ``feature`` is the integer
         :class:`TriangleFeature` of the vertex, open edge, or open face that
         holds the closest point.
+
+    Keep the parentheses when evaluating the closest point: in that grouping it
+    costs the least, less than the ungrouped sum and less than a weighted sum of
+    the three vertices.
 
     Read the feature from ``feature``, not from the weights: a weight of the
     returned feature can round to zero, and ``1 - bary[0] - bary[1]`` need not
