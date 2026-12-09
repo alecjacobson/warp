@@ -1640,6 +1640,65 @@ class TestTileSharedMemorySizing(unittest.TestCase):
         sizes = [size for name, size in builder.build_meta().items() if name.endswith("_smem_bytes")]
         self.assertEqual(sizes, [0, 0])
 
+    def test_sizing_skips_adjoint_below_argument_free_call(self):
+        """Size a module whose custom gradient differentiates a caller above an argument-free function."""
+        DIM = 16
+
+        @wp.func
+        def leaf(x: float):
+            return 2.0 * x
+
+        @wp.func
+        def argument_free():
+            return leaf(1.0)
+
+        @wp.func
+        def outer(x: float):
+            t = wp.tile_ones(shape=(DIM, DIM), dtype=float, storage="shared") * x
+            return wp.tile_sum(t)[0] * argument_free()
+
+        # The adjoint of outer() replays argument_free() but emits no reverse call for it, because
+        # it takes no arguments. The adjoint of argument_free() never runs from there, and neither
+        # does this gradient. Following them anyway would lead back to outer().
+        @wp.func_grad(leaf)
+        def adj_leaf(x: float, adj_ret: float):
+            wp.adjoint[x] += wp.grad(outer)(x) * adj_ret
+
+        # An argument-free function with no wp.grad() call below it keeps its reverse frame.
+        @wp.func
+        def two_tiles():
+            a = wp.tile_ones(shape=(DIM, DIM), dtype=float, storage="shared")
+            b = wp.tile_ones(shape=(DIM, DIM), dtype=float, storage="shared") * 2.0
+            return a + b
+
+        module_name = "test_sizing_skips_adjoint_below_argument_free_call"
+
+        @wp.kernel(module=module_name)
+        def evaluate(x: wp.array[float], out: wp.array[float]):
+            out[0] = outer(x[0])
+
+        @wp.kernel(module=module_name)
+        def store(out: wp.array2d[float]):
+            wp.tile_store(out, two_tiles())
+
+        module = evaluate.module
+        options = module.resolve_options(wp.config) | {"block_dim": 64}
+        meta = warp_context.ModuleBuilder(module, options, target="cuda").build_meta()
+
+        def forward_bytes(kernel):
+            return meta[warp_codegen.cuda_kernel_forward_name(kernel) + "_smem_bytes"]
+
+        def backward_bytes(kernel):
+            return meta[warp_codegen.cuda_kernel_backward_name(kernel) + "_smem_bytes"]
+
+        # the adjoint of outer() holds its tile and the gradient of that tile
+        tile_bytes = forward_bytes(evaluate)
+        self.assertGreaterEqual(tile_bytes, DIM * DIM * 4)
+        self.assertEqual(backward_bytes(evaluate), 2 * tile_bytes)
+
+        self.assertGreaterEqual(forward_bytes(store), 2 * DIM * DIM * 4)
+        self.assertEqual(backward_bytes(store), 2 * forward_bytes(store))
+
     def test_sizing_counts_tile_stack_once_in_adjoint(self):
         """Reserve a tile stack once for the adjoint of the function that owns it."""
         capacity = 64
