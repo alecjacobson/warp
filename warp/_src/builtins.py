@@ -11009,6 +11009,18 @@ add_builtin(
 )
 
 add_builtin(
+    "_mesh_query_point_sign_normal_with_topology",
+    input_types={"id": uint64, "point": vec3, "max_dist": float, "pseudonormal_test": Callable},
+    value_type=MeshQueryPoint,
+    native_func="mesh_query_point_sign_normal_with_topology",
+    group="Geometry",
+    require_original_output_arg=True,
+    export=False,
+    hidden=True,
+)
+
+
+add_builtin(
     "mesh_query_point_sign_normal",
     input_types={
         "id": uint64,
@@ -11026,8 +11038,9 @@ add_builtin(
     doc="""Compute the closest point on the :class:`warp.Mesh` with identifier ``id`` to the given ``point`` in space.
 
     Identifies the sign of the distance (inside/outside) using the angle-weighted pseudo normal.
-    This approach to sign determination is robust for well conditioned meshes that are watertight and non-self intersecting.
-    It is also comparatively fast to compute.
+    The query welds vertices "just in time" using the ``epsilon`` tolerance, which can cause wrong signs even for
+    well conditioned meshes that are closed and non-self-intersecting.
+    It is comparatively fast to compute.
 
     Triangles that are degenerate or nearly degenerate relative to their edge lengths are excluded from
     the closest-point search, so such a face can be skipped even when it satisfies the distance
@@ -11038,7 +11051,7 @@ add_builtin(
         point: The query point, in the mesh's local space
         max_dist: Maximum allowed distance to the returned closest point. The query returns no result if no face is strictly closer than this distance.
         inside: Returns a value < 0 if query point is inside the mesh, >=0 otherwise.
-            Note that mesh must be watertight for this to be robust
+            Note that the mesh must be closed for the sign to be meaningful
         face: Returns the index of the closest face
         bary_u: Returns the barycentric u coordinate of the closest point
         bary_v: Returns the barycentric v coordinate of the closest point
@@ -11065,8 +11078,9 @@ add_builtin(
     doc="""Compute the closest point on the :class:`warp.Mesh` with identifier ``id`` to the given ``point`` in space.
 
     Identifies the sign of the distance (inside/outside) using the angle-weighted pseudo normal.
-    This approach to sign determination is robust for well conditioned meshes that are watertight and non-self intersecting.
-    It is also comparatively fast to compute.
+    The query welds vertices "just in time" using the ``epsilon`` tolerance, which can cause wrong signs even for
+    well conditioned meshes that are closed and non-self-intersecting.
+    It is comparatively fast to compute.
 
     Triangles that are degenerate or nearly degenerate relative to their edge lengths are excluded from
     the closest-point search, so such a face can be skipped even when it satisfies the distance
