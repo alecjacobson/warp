@@ -177,21 +177,29 @@ def _segment_triangle(p: Any, q: Any, a: Any, b: Any, c: Any):
             # it the lower-dimensional feature.
             return t, v, w, wp.dot(delta, delta), _segment_feature(t), _triangle_feature(u, v, w)
 
-    # The three edge queries share the segment. Form its squared length once
-    # instead of once per edge.
+    # The three edge queries share the segment, so form its squared length once.
     length_sq = wp.dot(direction, direction)
+    # Take the best of edges ab, bc and ca, in that order, by one rule. A
+    # candidate at a vertex that an earlier edge has already examined is
+    # skipped. Any other candidate replaces the current best if the best sits
+    # at a vertex of the candidate's edge, or if the candidate is strictly
+    # closer.
+    #
+    # The vertex condition is what keeps an open-edge minimum next to a vertex.
+    # An edge's closest point is never farther than either of its vertices, but
+    # next to a vertex the two rounded squared distances agree to within
+    # rounding, and comparing them alone could keep the vertex. Selects keep
+    # these tests free of branches.
+    #
+    # Edge ab: no vertex has been examined yet.
     s, t, best = _segment_pair_directed(a, b, p, direction, length_sq)
     v = s
     w = zero
     feature = wp.where(
         s == zero, TriangleFeature.VERTEX_0, wp.where(s == one, TriangleFeature.VERTEX_1, TriangleFeature.EDGE_01)
     )
-    # An edge's closest point at a triangle vertex is never strictly closer
-    # than the closest point of the other edge through that vertex. Decide
-    # those pairs by this rule, not by comparing their rounded squared
-    # distances: the two agree to within rounding near a vertex, and letting
-    # the vertex win would hide the open-edge minimum next to it. Selects keep
-    # the added tests free of branches.
+    # Edge bc: vertex b has been examined, and the best sits at a vertex of bc
+    # only if it is b itself (s == one).
     edge_s, edge_t, d2 = _segment_pair_directed(b, c, p, direction, length_sq)
     take = edge_s > zero and (s == one or d2 < best)
     v = wp.where(take, one - edge_s, v)
@@ -199,7 +207,8 @@ def _segment_triangle(p: Any, q: Any, a: Any, b: Any, c: Any):
     feature = wp.where(take, wp.where(edge_s == one, TriangleFeature.VERTEX_2, TriangleFeature.EDGE_12), feature)
     t = wp.where(take, edge_t, t)
     best = wp.where(take, d2, best)
-    # Before edge ca, the weight of b is zero only at vertex a or c.
+    # Edge ca: vertices c and a have both been examined, and the best sits at
+    # one of them exactly when its weight of b is zero.
     edge_s, edge_t, d2 = _segment_pair_directed(c, a, p, direction, length_sq)
     take = edge_s > zero and edge_s < one and (v == zero or d2 < best)
     v = wp.where(take, zero, v)
