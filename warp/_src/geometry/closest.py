@@ -188,34 +188,35 @@ def _segment_triangle(p: Any, q: Any, a: Any, b: Any, c: Any):
     # The vertex condition is what keeps an open-edge minimum next to a vertex.
     # An edge's closest point is never farther than either of its vertices, but
     # next to a vertex the two rounded squared distances agree to within
-    # rounding, and comparing them alone could keep the vertex. Selects keep
-    # these tests free of branches.
+    # rounding, and comparing them alone could keep the vertex. The conditional
+    # expressions compile to selects, which keeps these tests free of branches,
+    # and unlike wp.where() they can also be called from Python.
     #
     # Edge ab: no vertex has been examined yet.
     s, t, best = _segment_pair_directed(a, b, p, direction, length_sq)
     v = s
     w = zero
-    feature = wp.where(
-        s == zero, TriangleFeature.VERTEX_0, wp.where(s == one, TriangleFeature.VERTEX_1, TriangleFeature.EDGE_01)
+    feature = (
+        TriangleFeature.VERTEX_0 if s == zero else (TriangleFeature.VERTEX_1 if s == one else TriangleFeature.EDGE_01)
     )
     # Edge bc: vertex b has been examined, and the best sits at a vertex of bc
     # only if it is b itself (s == one).
     edge_s, edge_t, d2 = _segment_pair_directed(b, c, p, direction, length_sq)
     take = edge_s > zero and (s == one or d2 < best)
-    v = wp.where(take, one - edge_s, v)
-    w = wp.where(take, edge_s, w)
-    feature = wp.where(take, wp.where(edge_s == one, TriangleFeature.VERTEX_2, TriangleFeature.EDGE_12), feature)
-    t = wp.where(take, edge_t, t)
-    best = wp.where(take, d2, best)
+    v = one - edge_s if take else v
+    w = edge_s if take else w
+    feature = (TriangleFeature.VERTEX_2 if edge_s == one else TriangleFeature.EDGE_12) if take else feature
+    t = edge_t if take else t
+    best = d2 if take else best
     # Edge ca: vertices c and a have both been examined, and the best sits at
     # one of them exactly when its weight of b is zero.
     edge_s, edge_t, d2 = _segment_pair_directed(c, a, p, direction, length_sq)
     take = edge_s > zero and edge_s < one and (v == zero or d2 < best)
-    v = wp.where(take, zero, v)
-    w = wp.where(take, one - edge_s, w)
-    feature = wp.where(take, TriangleFeature.EDGE_02, feature)
-    t = wp.where(take, edge_t, t)
-    best = wp.where(take, d2, best)
+    v = zero if take else v
+    w = one - edge_s if take else w
+    feature = TriangleFeature.EDGE_02 if take else feature
+    t = edge_t if take else t
+    best = d2 if take else best
     return t, v, w, best, _segment_feature(t), feature
 
 

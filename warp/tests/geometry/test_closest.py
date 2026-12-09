@@ -358,14 +358,22 @@ class TestClosest(unittest.TestCase):
     def test_closest_python_scope(self):
         """Call the queries from Python scope."""
         segment, triangle = wp.geometry.SegmentFeature, wp.geometry.TriangleFeature
-        result = wp.geometry.closest_point_seg_seg(
-            wp.vec3(-1, 0, 0), wp.vec3(1, 0, 0), wp.vec3(0, 0, 1), wp.vec3(0, 0, 2)
-        )
-        self.assertEqual(result[3:], (segment.EDGE, segment.VERTEX_0))
-        _, _, feature = wp.geometry.closest_point_point_tri(
-            wp.vec3(0.25, -1, 1), wp.vec3(0, 0, 0), wp.vec3(1, 0, 0), wp.vec3(0, 1, 0)
-        )
-        self.assertEqual(feature, triangle.EDGE_01)
+        for vec in (wp.vec3, wp.vec3d):
+            tri = [vec(0, 0, 0), vec(1, 0, 0), vec(0, 1, 0)]
+            result = wp.geometry.closest_point_seg_seg(vec(-1, 0, 0), vec(1, 0, 0), vec(0, 0, 1), vec(0, 0, 2))
+            self.assertEqual(result[3:], (segment.EDGE, segment.VERTEX_0))
+            _, _, feature = wp.geometry.closest_point_point_tri(vec(0.25, -1, 1), *tri)
+            self.assertEqual(feature, triangle.EDGE_01)
+            # Segments whose closest triangle point is on the face, on each edge, and at a vertex.
+            for start, end, expected in (
+                ((0.25, 0.25, 1), (0.25, 0.25, 3), triangle.FACE),
+                ((0.25, -1, 1), (0.25, -2, 2), triangle.EDGE_01),
+                ((2, 2, 1), (3, 3, 2), triangle.EDGE_12),
+                ((-1, 0.5, 1), (-2, 0.5, 2), triangle.EDGE_02),
+                ((-1, -1, 1), (-2, -2, 2), triangle.VERTEX_0),
+            ):
+                result = wp.geometry.closest_point_seg_tri(vec(*start), vec(*end), *tri)
+                self.assertEqual(result[3:], (segment.VERTEX_0, expected))
 
 
 for function in (
