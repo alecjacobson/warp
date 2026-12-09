@@ -172,3 +172,23 @@ No timing assertions are added to CI. Full Warp and Newton simulation suites
 have not been run. Newton itself has not been modified.
 
 Authored by Codex from measured results and source inspection.
+
+## Benchmark scripts
+
+The comparisons in these reports were produced by two standalone scripts, kept in
+[`benchmarks/`](benchmarks/):
+
+- `closest_points.py` compares `closest_point_seg_seg()` and `closest_point_seg_tri()` with the native edge-edge
+  builtin and with Newton's capsule queries. `--newton-source <checkout>` imports Newton's functions directly.
+- `closest_point_tri.py` compares `closest_point_point_tri()` with the native `wp::closest_point_to_triangle`
+  helper and with Newton's `triangle_closest_point`, and checks all three against an exact rational oracle.
+
+Both were `asv/benchmarks/` files of the merge request until `98a9799b3`, when the ASV suite was reduced to a
+single class that times only the Warp queries. They need an installed Warp whose `warp.geometry` queries have
+the signatures of that commit (two barycentric weights and the features), carry their own copies of the test
+oracles, and run on `cuda:0`. Run them with the Warp checkout's interpreter, for example
+`uv run --project <warp checkout> reports/closest-points/benchmarks/closest_point_tri.py --newton-source <newton checkout>`.
+
+[`tests/`](tests/) holds the two unit-test files of the merge request as they were at `98a9799b3`, before the
+suite was reduced to one file. They include the capsule witness test (`test_closest_capsule_witnesses`), which
+checks the identity a Newton integration relies on, and the larger random and boundary sweeps.
