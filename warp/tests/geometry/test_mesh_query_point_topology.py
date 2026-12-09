@@ -302,6 +302,10 @@ def test_topology_sign_refit(test, device):
     with wp.ScopedCapture(device=device, apic=True, force_module_load=False) as points_capture:
         mesh.refit()
 
+    # A different index array is rejected, and the error names the refit that this mesh needs.
+    with test.assertRaisesRegex(AttributeError, r"refit\(rebuild_topology=True\)"):
+        mesh.indices = wp.clone(mesh.indices)
+
     # Stage index edits to make an unintended adjacency rebuild observable.
     # Defer signed queries until the explicit topology rebuild below.
     mesh.indices.assign(mesh.indices.numpy().reshape(-1, 3)[[1, 0, 2, 3]].flatten())

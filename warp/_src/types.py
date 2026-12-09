@@ -7556,9 +7556,11 @@ class Mesh:
 
     @indices.setter
     def indices(self, value):
+        # a mesh with topology support must rebuild its adjacency from the edited indices
+        refit = "refit(rebuild_topology=True)" if self._triangle_neighbors is not None else "refit()"
         raise AttributeError(
             "Mesh.indices is read-only because the mesh keeps reading the array it was constructed with. "
-            "Edit that array in place and call refit(), or construct a new Mesh."
+            f"Edit that array in place and call {refit}, or construct a new Mesh."
         )
 
     @property
