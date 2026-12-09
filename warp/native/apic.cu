@@ -112,8 +112,25 @@ bool wp_apic_register_mesh(APICState* state, uint64_t mesh_id)
 
     // Device mesh: check-if-registered and register device arrays (cudaMemcpy D2H).
     for (const auto& rec : state->mesh_records) {
-        if (rec.original_ptr == mesh_id)
+        if (rec.original_ptr != mesh_id)
+            continue;
+        // Adjacency must describe the indices saved with it. Each save takes a new
+        // snapshot of indices that are also a kernel argument, so take a new
+        // snapshot of both buffers here.
+        if (rec.triangle_neighbors_region_id == 0)
             return true;
+        const uint64_t indices_size = mesh.num_tris * (3 * sizeof(int));
+        // A larger snapshot belongs to an array that starts with the indices.
+        // This save has already copied that array, so leave it whole.
+        const auto indices_region = state->memory_regions.find(rec.indices_region_id);
+        if ((indices_region == state->memory_regions.end() || indices_region->second.size <= indices_size)
+            && !apic_register_region_from_device(
+                state, rec.indices_region_id, indices_size, sizeof(int), mesh.indices.data
+            ))
+            return false;
+        return apic_register_region_from_device(
+            state, rec.triangle_neighbors_region_id, indices_size, sizeof(int), mesh.triangle_neighbors.data
+        );
     }
 
     bool ok = true;
@@ -139,6 +156,12 @@ bool wp_apic_register_mesh(APICState* state, uint64_t mesh_id)
             = register_region(reinterpret_cast<uint64_t>(mesh.velocities.data), vel_size, sizeof(wp::vec3));
     }
 
+    uint32_t triangle_neighbors_region_id = 0;
+    if (mesh.triangle_neighbors.data) {
+        triangle_neighbors_region_id
+            = register_region(reinterpret_cast<uint64_t>(mesh.triangle_neighbors.data), indices_size, sizeof(int));
+    }
+
     // A D2H snapshot of one of the mesh arrays failed; abort before recording the
     // mesh so capture_save fails loudly instead of saving a mesh missing its data.
     if (!ok)
@@ -154,6 +177,7 @@ bool wp_apic_register_mesh(APICState* state, uint64_t mesh_id)
     rec.indices_region_id = indices_region_id;
     rec.velocities_region_id = velocities_region_id;
     rec.original_ptr = mesh_id;
+    rec.triangle_neighbors_region_id = triangle_neighbors_region_id;
 
     state->mesh_records.push_back(rec);
     return true;
