@@ -3842,43 +3842,73 @@ class ModuleBuilder:
         # a backward call site replays the callee's forward, then calls its reverse; the two frames
         # pop between the calls, so the larger one bounds the contribution. Custom grad/replay
         # bodies are forward-emitted with no gradient buffers, hence counted once
-        adjs = [obj.adj for obj in (*self.functions, *self.kernels)]
-
-        # one pass in callees-before-callers order reaches the fixpoint: build_function()
-        # registers a function only after its callees finished building, so self.functions
-        # insertion order is topological, and kernels are roots
         folded = set()
+        folding = set()
+        # adjoints whose forward total can be read: every wp.grad() target they reach is folded
+        forward_ready = set()
         # this pass changes no tile storage, so one memo serves every call edge
         forward_totals = {}
-        for adj in adjs:
+
+        def prepare_forward_total(adj):
+            # A forward total includes the adjoint frames of the wp.grad() calls it reaches, so
+            # those targets must be folded before the total is read and memoized. Registration
+            # order does not ensure that: a target that only a custom gradient or replay calls is
+            # registered after the callers of the function that owns the custom body.
+            if adj in forward_ready:
+                return
+            forward_ready.add(adj)
+            for callee in adj.called_user_functions:
+                prepare_forward_total(callee.adj)
+            for target in adj.grad_called_user_functions:
+                if target.custom_grad_func is not None:
+                    prepare_forward_total(target.custom_grad_func.adj)
+                else:
+                    fold(target.adj)
+
+        def forward_total(adj):
+            prepare_forward_total(adj)
+            return adj.get_total_required_shared(forward_totals)
+
+        def fold(adj):
+            if adj in folded:
+                return
+            if adj in folding:
+                # fail loudly instead of silently under-reserving
+                raise RuntimeError(
+                    f"Cannot size backward shared memory for '{adj.fun_name}': the call graph should be acyclic"
+                )
+            folding.add(adj)
             required = adj.max_required_extra_shared_memory_backward
             for callee in adj.called_user_functions:
                 if callee.custom_replay_func is not None:
-                    replay = callee.custom_replay_func.adj.get_total_required_shared(forward_totals)
+                    replay = forward_total(callee.custom_replay_func.adj)
                 else:
-                    replay = callee.adj.get_total_required_shared(forward_totals)
-                if callee.custom_grad_func is not None:
-                    reverse = callee.custom_grad_func.adj.get_total_required_shared(forward_totals)
-                elif callee.adj not in folded:
-                    # fail loudly instead of silently under-reserving
-                    raise RuntimeError(
-                        f"Cannot size backward shared memory for '{adj.fun_name}': callee '{callee.key}' was not "
-                        "sized first; the call graph should be acyclic and functions registered callees-first"
-                    )
-                else:
+                    replay = forward_total(callee.adj)
+                if callee.custom_grad_func is None:
+                    fold(callee.adj)
                     reverse = callee.adj.get_total_required_shared_backward()
+                elif callee in adj.reverse_called_user_functions:
+                    reverse = forward_total(callee.custom_grad_func.adj)
+                else:
+                    # No reverse call was emitted, so the custom gradient does not run here.
+                    # Following it anyway could report a cycle that execution never takes: the
+                    # gradient of an argument-free function may differentiate this very caller.
+                    reverse = 0
                 # max: the replay frame pops before the reverse frame pushes, so the two never coexist
                 required = max(required, replay, reverse)
             for callee in adj.grad_called_user_functions:
-                if callee.custom_grad_func is None and callee.adj not in folded:
-                    raise RuntimeError(
-                        f"Cannot size backward shared memory for '{adj.fun_name}': wp.grad() target '{callee.key}' "
-                        "was not sized first; the call graph should be acyclic and functions registered callees-first"
-                    )
+                if callee.custom_grad_func is not None:
+                    prepare_forward_total(callee.custom_grad_func.adj)
+                else:
+                    fold(callee.adj)
                 # the replay of a wp.grad() call runs the callee's adjoint again
                 required = max(required, adj.get_grad_call_required_shared(callee, forward_totals))
             adj.max_required_extra_shared_memory_backward = required
+            folding.remove(adj)
             folded.add(adj)
+
+        for obj in (*self.functions, *self.kernels):
+            fold(obj.adj)
 
     def build_meta(self):
         meta = {}
