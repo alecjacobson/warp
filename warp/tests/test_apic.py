@@ -7451,7 +7451,7 @@ def _make_triangle_mesh(device):
 def _assert_capture_save_rejected(test, graph, name, pattern):
     with tempfile.TemporaryDirectory() as tmpdir:
         path = os.path.join(tmpdir, name)
-        with test.assertRaisesRegex(RuntimeError, pattern):
+        with suppress_native_error_output(), test.assertRaisesRegex(RuntimeError, pattern):
             wp.capture_save(graph, path)
         test.assertFalse(os.path.exists(path + ".wrp"))
 
@@ -7604,19 +7604,19 @@ add_function_test(
     TestApic,
     "test_capture_with_mesh_refit_save_rejected",
     test_capture_with_mesh_refit_save_rejected,
-    devices=[d for d in devices if d.is_cpu],
+    devices=devices,
 )
 add_function_test(
     TestApic,
     "test_capture_with_mesh_points_save_rejected",
     test_capture_with_mesh_points_save_rejected,
-    devices=[d for d in devices if d.is_cpu],
+    devices=devices,
 )
 add_function_test(
     TestApic,
     "test_capture_with_mesh_velocities_save_rejected",
     test_capture_with_mesh_velocities_save_rejected,
-    devices=[d for d in devices if d.is_cpu],
+    devices=devices,
 )
 add_function_test(
     TestApic,
