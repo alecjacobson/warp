@@ -331,6 +331,7 @@ def default_suite(test_loader: unittest.TestLoader = unittest.defaultTestLoader)
     from warp.tests.tile.test_tile_shared_memory import (
         TestTileSharedMemory,
         TestTileSharedMemoryMessages,
+        TestTileSharedMemorySizing,
     )
     from warp.tests.tile.test_tile_solve import TestTileSolve
     from warp.tests.tile.test_tile_solve_no_mathdx import TestTileSolveNoMathDx
@@ -554,6 +555,7 @@ def default_suite(test_loader: unittest.TestLoader = unittest.defaultTestLoader)
         TestTileReduce,
         TestTileSharedMemory,
         TestTileSharedMemoryMessages,
+        TestTileSharedMemorySizing,
         TestTileSolve,
         TestTileSolveNoMathDx,
         TestTileSort,
@@ -832,7 +834,11 @@ def debug_suite(test_loader: unittest.TestLoader = unittest.defaultTestLoader):
     from warp.tests.tile.test_tile_oob import TestTileOOB
     from warp.tests.tile.test_tile_print import TestTilePrint
     from warp.tests.tile.test_tile_reduce import TestTileReduce
-    from warp.tests.tile.test_tile_shared_memory import TestTileSharedMemory, TestTileSharedMemoryMessages
+    from warp.tests.tile.test_tile_shared_memory import (
+        TestTileSharedMemory,
+        TestTileSharedMemoryMessages,
+        TestTileSharedMemorySizing,
+    )
     from warp.tests.tile.test_tile_solve import TestTileSolve
     from warp.tests.tile.test_tile_solve_no_mathdx import TestTileSolveNoMathDx
     from warp.tests.tile.test_tile_sort import TestTileSort
@@ -903,6 +909,7 @@ def debug_suite(test_loader: unittest.TestLoader = unittest.defaultTestLoader):
         TestTileReduce,
         TestTileSharedMemory,
         TestTileSharedMemoryMessages,
+        TestTileSharedMemorySizing,
         TestTileSort,
         TestTileView,
         # Geometry

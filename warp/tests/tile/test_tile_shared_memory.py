@@ -604,23 +604,26 @@ def test_tile_grad_call_reserves_shared_memory(test, device):
         t = wp.tile_ones(shape=(DIM, DIM), dtype=float, storage="shared") * adj_ret
         wp.adjoint[x] += wp.tile_sum(t)[0]
 
+    # The four kernels share a module and a block dimension, so a cold cache compiles once.
+    module = "test_tile_grad_call_reserves_shared_memory"
+
     # The reverse pass of this kernel runs the adjoint of sum_squares(), so its
     # backward size is the size of that adjoint's frame.
-    @wp.kernel(module="unique")
+    @wp.kernel(module=module)
     def call(x: wp.array[float], out: wp.array[float]):
         out[0] = sum_squares(x[0])
 
-    @wp.kernel(module="unique", enable_backward=False)
+    @wp.kernel(module=module, enable_backward=False)
     def grad(x: wp.array[float], out: wp.array[float]):
         out[0] = wp.grad(sum_squares)(x[0])
 
     # With its backward pass enabled, a kernel replays the wp.grad() call.
-    @wp.kernel(module="unique")
+    @wp.kernel(module=module)
     def replayed_grad(x: wp.array[float], out: wp.array[float]):
         out[0] = wp.grad(sum_squares)(x[0])
 
     # Only the custom gradient of scaled() owns a tile.
-    @wp.kernel(module="unique", enable_backward=False)
+    @wp.kernel(module=module, enable_backward=False)
     def custom_grad(x: wp.array[float], out: wp.array[float]):
         out[0] = wp.grad(scaled)(x[0])
 
@@ -645,6 +648,20 @@ def test_tile_grad_call_reserves_shared_memory(test, device):
     assert_np_equal(out.numpy(), np.array([DIM * DIM], dtype=np.float32))
     test.assertEqual(hooks.forward_smem_bytes, adjoint_bytes)
     test.assertEqual(hooks.backward_smem_bytes, adjoint_bytes)
+
+    # The backward kernel runs the adjoint of sum_squares() again, in the shared memory it reserved.
+    x_grad = wp.array([0.5], dtype=float, device=device, requires_grad=True)
+    out_grad = wp.zeros(1, dtype=float, device=device, requires_grad=True)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        with wp.Tape() as tape:
+            wp.launch_tiled(
+                replayed_grad, dim=[1], inputs=[x_grad], outputs=[out_grad], block_dim=BLOCK_DIM, device=device
+            )
+        tape.backward(grads={out_grad: wp.ones_like(out_grad)})
+    assert_np_equal(out_grad.numpy(), np.array([DIM * DIM], dtype=np.float32))
+    # gradients do not flow through wp.grad()
+    assert_np_equal(x_grad.grad.numpy(), np.zeros(1, dtype=np.float32))
 
     hooks = launch(custom_grad)
     assert_np_equal(out.numpy(), np.array([DIM * DIM], dtype=np.float32))
