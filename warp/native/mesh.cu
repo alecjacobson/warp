@@ -3,6 +3,8 @@
 
 #include "warp.h"
 
+#include "apic.h"
+#include "apic_internal.h"
 #include "bvh.h"
 #include "cuda_util.h"
 #include "error.h"
@@ -379,6 +381,11 @@ int wp_mesh_refit_device(uint64_t id)
     if (mesh_get_descriptor(id, m)) {
         ContextGuard guard(m.context);
 
+        // Native CUDA graph nodes replay this update in-process, but the APIC
+        // stream cannot reconstruct it. Record the operation so saving rejects it.
+        if (APICState* state = wp_apic_get_cuda_recording_state(WP_CURRENT_STREAM))
+            apic_record_mesh_refit(state, id);
+
         // we compute mesh the average edge length
         // for use in mesh_query_point_sign_normal()
         // since it relies on an epsilon for welding
@@ -424,6 +431,13 @@ int wp_mesh_set_points_device(uint64_t id, wp::array_t<wp::vec3> points)
             return 0;
         }
 
+        if (APICState* state = wp_apic_get_cuda_recording_state(WP_CURRENT_STREAM)) {
+            apic_record_mesh_set_array(
+                state, APIC_OP_MESH_SET_POINTS, id, points.data, points.grad, points.shape[0], points.strides[0],
+                points.flags
+            );
+        }
+
         m.points = points;
 
         wp::Mesh* mesh_device = (wp::Mesh*)id;
@@ -449,6 +463,13 @@ void wp_mesh_set_velocities_device(uint64_t id, wp::array_t<wp::vec3> velocities
                 "velocities shape"
             );
             return;
+        }
+
+        if (APICState* state = wp_apic_get_cuda_recording_state(WP_CURRENT_STREAM)) {
+            apic_record_mesh_set_array(
+                state, APIC_OP_MESH_SET_VELOCITIES, id, velocities.data, velocities.grad, velocities.shape[0],
+                velocities.strides[0], velocities.flags
+            );
         }
 
         m.velocities = velocities;
