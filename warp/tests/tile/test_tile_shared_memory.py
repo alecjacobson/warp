@@ -631,6 +631,8 @@ def test_tile_grad_call_reserves_shared_memory(test, device):
     out = wp.zeros(1, dtype=float, device=device)
 
     def launch(kernel):
+        # several kernels write the same value, so no launch may pass on what the last one left
+        out.zero_()
         with warnings.catch_warnings():
             # replayed_grad warns that gradients do not flow through wp.grad()
             warnings.simplefilter("ignore")
