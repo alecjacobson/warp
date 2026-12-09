@@ -154,10 +154,20 @@ def columns_kernel(block_type, vector_scalar=None):
                     for j in range(wp.static(block)):
                         xb[j] = x[col + j, rhs]
                     value += values[e] * xb
-            for i in range(wp.static(block)):
-                total = wp.tile_sum(wp.tile_reshape(wp.tile(value[i]), shape=(4, 8)), axis=0)
+            if wp.static(block == 3):
+                # Reduce all three components before branching on the lanes that write the result.
+                first = wp.tile_sum(wp.tile_reshape(wp.tile(value[0]), shape=(4, 8)), axis=0)
+                second = wp.tile_sum(wp.tile_reshape(wp.tile(value[1]), shape=(4, 8)), axis=0)
+                third = wp.tile_sum(wp.tile_reshape(wp.tile(value[2]), shape=(4, 8)), axis=0)
                 if rhs < x.shape[1] and slot == 0:
-                    y[row * block + i, rhs] = wp.tile_extract(total, lane % 8)
+                    y[row * block, rhs] = wp.tile_extract(first, lane % 8)
+                    y[row * block + 1, rhs] = wp.tile_extract(second, lane % 8)
+                    y[row * block + 2, rhs] = wp.tile_extract(third, lane % 8)
+            else:
+                for i in range(wp.static(block)):
+                    total = wp.tile_sum(wp.tile_reshape(wp.tile(value[i]), shape=(4, 8)), axis=0)
+                    if rhs < x.shape[1] and slot == 0:
+                        y[row * block + i, rhs] = wp.tile_extract(total, lane % 8)
 
     return compute
 
