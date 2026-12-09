@@ -308,12 +308,13 @@ def _point_triangle(p: Any, a: Any, b: Any, c: Any, small: Any, large: Any, up: 
     ap = ap0 * factor
     bp = (p - b) * factor
     cp = (p - c) * factor
-    n = wp.cross(ab, ac)
-    ns = wp.max(wp.abs(n))
+    n0 = wp.cross(ab, ac)
+    ns = wp.max(wp.abs(n0))
+    n = n0
     if ns > zero and ns < small * small:
-        n = n * (up * up)
+        n = n0 * (up * up)
     elif ns > large * large:
-        n = n * (down * down)
+        n = n0 * (down * down)
     d1 = wp.dot(ab, ap)
     d2 = wp.dot(ac, ap)
     d3 = wp.dot(ab, bp)
@@ -369,7 +370,7 @@ def _point_triangle(p: Any, a: Any, b: Any, c: Any, small: Any, large: Any, up: 
     elif sliver:
         # On slivers, separately computed area weights lose their shared
         # long-edge coordinate. Recover that coordinate with a dot projection.
-        denominator = wp.dot(wp.cross(ab, ac), n)
+        denominator = wp.dot(n0, n)
         ab2 = wp.dot(ab, ab)
         ac2 = wp.dot(ac, ac)
         abac = wp.dot(ab, ac)
@@ -377,13 +378,13 @@ def _point_triangle(p: Any, a: Any, b: Any, c: Any, small: Any, large: Any, up: 
         w = zero
         if ab2 >= ac2:
             w = vc / denominator
-            v = (wp.dot(ab, ap) - w * abac) / ab2
+            v = (d1 - w * abac) / ab2
         else:
             v = vb / denominator
-            w = (wp.dot(ac, ap) - v * abac) / ac2
+            w = (d2 - v * abac) / ac2
         u = one - v - w
-        # Build the whole vector. Warp's default in-place component assignment
-        # gives wrong adjoints for this update.
+        # Build the whole vector. Assigning a component of a vector a second
+        # time invalidates its gradient.
         weights = type(a)(wp.max(u, zero), wp.max(v, zero), wp.max(w, zero))
     # Share one reciprocal across all feature regions.
     # Do not skip it just because total rounds to one: its derivative can be nonzero.
