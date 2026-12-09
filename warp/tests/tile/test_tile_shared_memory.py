@@ -11,6 +11,7 @@ from unittest import mock
 import numpy as np
 
 import warp as wp
+import warp._src.codegen as warp_codegen
 import warp._src.context as warp_context
 from warp._src.context import _smem_shortfall_clause
 from warp.tests.unittest_utils import *
@@ -648,6 +649,65 @@ def test_tile_grad_call_reserves_shared_memory(test, device):
     hooks = launch(custom_grad)
     assert_np_equal(out.numpy(), np.array([DIM * DIM], dtype=np.float32))
     test.assertGreaterEqual(hooks.forward_smem_bytes, DIM * DIM * 4)
+
+
+def test_tile_stack_adjoint_reserves_stack_once(test, device):
+    """Run the adjoint of a function that owns a tile stack with the stack reserved once."""
+    DIM = 16
+    BLOCK_DIM = 64
+
+    @wp.func
+    def sum_squares(x: float):
+        t = wp.tile_ones(shape=(DIM, DIM), dtype=float, storage="shared") * x
+        return wp.tile_sum(t * t)[0]
+
+    # The stack sits below the tile and its gradient buffer in the adjoint's frame.
+    @wp.func
+    def sum_squares_with_stack(x: float):
+        s = wp.tile_stack(capacity=BLOCK_DIM, dtype=int)
+        wp.tile_stack_push(s, 1, True)
+        t = wp.tile_ones(shape=(DIM, DIM), dtype=float, storage="shared") * x
+        return wp.tile_sum(t * t)[0]
+
+    module = "test_tile_stack_adjoint_reserves_stack_once"
+
+    @wp.kernel(module=module)
+    def without_stack(x: wp.array[float], out: wp.array[float]):
+        out[0] = sum_squares(x[0])
+
+    @wp.kernel(module=module)
+    def with_stack(x: wp.array[float], out: wp.array[float]):
+        out[0] = sum_squares_with_stack(x[0])
+
+    @wp.kernel(module=module, enable_backward=False)
+    def grad_with_stack(x: wp.array[float], out: wp.array[float]):
+        out[0] = wp.grad(sum_squares_with_stack)(x[0])
+
+    def launch_backward(kernel):
+        x = wp.array([0.5], dtype=float, device=device, requires_grad=True)
+        out = wp.zeros(1, dtype=float, device=device, requires_grad=True)
+        with wp.Tape() as tape:
+            wp.launch_tiled(kernel, dim=[1], inputs=[x], outputs=[out], block_dim=BLOCK_DIM, device=device)
+        tape.backward(grads={out: wp.ones_like(out)})
+        return kernel.module.load(device, BLOCK_DIM).get_kernel_hooks(kernel), out.numpy()[0], x.grad.numpy()[0]
+
+    plain, plain_out, plain_grad = launch_backward(without_stack)
+    stacked, stacked_out, stacked_grad = launch_backward(with_stack)
+    test.assertEqual(stacked_out, plain_out)
+    test.assertEqual(stacked_grad, plain_grad)
+
+    # the forward frame holds the stack once, and so does the reverse frame
+    stack_bytes = stacked.forward_smem_bytes - plain.forward_smem_bytes
+    test.assertGreaterEqual(stack_bytes, BLOCK_DIM * 4)
+    test.assertEqual(stacked.backward_smem_bytes, plain.backward_smem_bytes + stack_bytes)
+
+    # a wp.grad() call runs the same adjoint from a forward launch
+    x = wp.array([0.5], dtype=float, device=device)
+    out = wp.zeros(1, dtype=float, device=device)
+    wp.launch_tiled(grad_with_stack, dim=[1], inputs=[x], outputs=[out], block_dim=BLOCK_DIM, device=device)
+    assert_np_equal(out.numpy(), np.array([DIM * DIM], dtype=np.float32))
+    hooks = grad_with_stack.module.load(device, BLOCK_DIM).get_kernel_hooks(grad_with_stack)
+    test.assertEqual(hooks.forward_smem_bytes, stacked.backward_smem_bytes)
 
 
 def test_tile_grad_call_in_replay_reserves_shared_memory(test, device):
@@ -1563,6 +1623,44 @@ class TestTileSharedMemorySizing(unittest.TestCase):
         sizes = [size for name, size in builder.build_meta().items() if name.endswith("_smem_bytes")]
         self.assertEqual(sizes, [0, 0])
 
+    def test_sizing_counts_tile_stack_once_in_adjoint(self):
+        """Reserve a tile stack once for the adjoint of the function that owns it."""
+        capacity = 64
+
+        @wp.func
+        def square(x: float):
+            s = wp.tile_stack(capacity=capacity, dtype=int)
+            wp.tile_stack_push(s, 1, True)
+            return x * x
+
+        module_name = "test_sizing_counts_tile_stack_once_in_adjoint"
+
+        @wp.kernel(module=module_name, enable_backward=False)
+        def call(x: wp.array[float], out: wp.array[float]):
+            out[0] = square(x[0])
+
+        # square() releases its stack before the adjoint of square() allocates its own
+        @wp.kernel(module=module_name, enable_backward=False)
+        def call_and_grad(x: wp.array[float], out: wp.array[float]):
+            out[0] = square(x[0]) + wp.grad(square)(x[0])
+
+        @wp.kernel(module=module_name)
+        def differentiated(x: wp.array[float], out: wp.array[float]):
+            out[0] = square(x[0])
+
+        module = call.module
+        options = module.resolve_options(wp.config) | {"block_dim": 64}
+        meta = warp_context.ModuleBuilder(module, options, target="cuda").build_meta()
+
+        def forward_bytes(kernel):
+            return meta[warp_codegen.cuda_kernel_forward_name(kernel) + "_smem_bytes"]
+
+        stack_bytes = forward_bytes(call)
+        self.assertGreaterEqual(stack_bytes, capacity * 4)
+        self.assertEqual(forward_bytes(call_and_grad), stack_bytes)
+        self.assertEqual(forward_bytes(differentiated), stack_bytes)
+        self.assertEqual(meta[warp_codegen.cuda_kernel_backward_name(differentiated) + "_smem_bytes"], stack_bytes)
+
 
 devices = get_cuda_test_devices()
 
@@ -1637,6 +1735,12 @@ add_function_test(
     TestTileSharedMemory,
     "test_tile_grad_call_reserves_shared_memory",
     test_tile_grad_call_reserves_shared_memory,
+    devices=devices,
+)
+add_function_test(
+    TestTileSharedMemory,
+    "test_tile_stack_adjoint_reserves_stack_once",
+    test_tile_stack_adjoint_reserves_stack_once,
     devices=devices,
 )
 add_function_test(

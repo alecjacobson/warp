@@ -2302,8 +2302,15 @@ class Adjoint:
     # backward counterpart of get_total_required_shared();
     # callee frames come from ModuleBuilder._propagate_backward_shared_memory
     def get_total_required_shared_backward(adj):
-        # x2: the reverse pass declares own tiles requires_grad, pairing each with an equal-sized gradient buffer
-        return adj.get_own_required_shared() * 2 + adj.max_required_extra_shared_memory_backward
+        # the reverse pass declares own tiles requires_grad, pairing each with an equal-sized gradient
+        # buffer; a tile stack has no gradient buffer, so the reverse pass allocates it once
+        own_shared = 0
+        for var in adj.variables:
+            if is_tile(var.type) and var.type.storage == "shared" and var.type.owner:
+                own_shared += 2 * var.type.size_in_bytes()
+            elif is_tile_stack(var.type):
+                own_shared += var.type.size_in_bytes()
+        return own_shared + adj.max_required_extra_shared_memory_backward
 
     @staticmethod
     def extract_function_source(func: Callable) -> tuple[str, int, ast.Module]:
