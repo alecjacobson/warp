@@ -162,17 +162,21 @@ degeneracy informs the tests.
 
 ## Validation and performance
 
-The unit tests enumerate active sets of an independent convex quadratic program.
-Small and ill-conditioned cases use rational Gaussian elimination; larger random
-sets use NumPy least squares over active sets. Tests also check reconstructed
-witnesses, parameter domains, permutations, reversals, scale variation,
-degeneracies, thin triangles, almost-parallel segments, closest points next to
-a triangle vertex, and autodiff on CPU/CUDA.
-Capsule witness tests exercise cap/side contacts, penetration, axis crossings,
-zero half-height, rigid transforms, margins, and unique-normal surface projections.
+The unit tests compare each query with an oracle that enumerates the active
+sets of an independent convex quadratic program by rational Gaussian
+elimination. They check the squared distance, that the reconstructed witnesses
+are that far apart, the parameter domains, and the returned features wherever
+the closest pair is unique. The cases cover crossing, parallel, collinear and
+zero-length segments, segments that pierce, graze and run parallel to a
+triangle, thin and collinear triangles, closest points next to a triangle
+vertex, random and grid-aligned inputs, and scales of 1e-9 and 1e8. Gradients
+are compared with finite differences by `wp.autograd.gradcheck`. The tests run
+on CPU and CUDA.
 
-`asv/benchmarks/closest_points.py` provides maintained ASV cases plus a standalone
-CUDA-graph runner. The standalone runner can import the pinned Newton source
+`asv/benchmarks/closest_points.py` tracks the queries for regressions and times
+only the Warp functions. The comparison with Newton is a standalone CUDA-graph
+script on the reports branch, [`closest_points.py`](https://github.com/alecjacobson/warp/blob/alecjacobson/closest-points-reports/reports/closest-points/benchmarks/closest_points.py),
+which can import the pinned Newton source
 directly. The included capsule-specialized reproduction preserves the algorithm
 but may differ in compiler rounding, selected iterates, and timings; original
 Newton measurements are authoritative when reporting speedup. Compilation,

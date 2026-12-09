@@ -56,7 +56,12 @@ products. The vertex B, vertex C and edge BC tests project directly onto BC
 instead of differencing the AB and AC projections, which cancel when BC is
 short. The shape threshold selects arithmetic; it never discards a feature. Fixed
 power-of-two scaling reduces underflow/overflow without introducing rounding
-from arbitrary normalization. The face projection is tested before endpoint
+from arbitrary normalization. Its thresholds follow the exponent range of the
+precision: triangles outside 1e-4 to 1e4 are rescaled in float32, and outside
+1e-32 to 1e32 in float64. A small triangle is scaled up only while its products
+with the query point's offsets are small as well, because a far query point
+makes those products large on its own and scaling them up would overflow. The
+face projection is tested before endpoint
 regions, so underflow in endpoint dot products does not misclassify a face
 interior on a very thin triangle. On slivers, a dot projection recovers the
 coordinate along the longer edge to avoid inconsistent independently rounded
@@ -65,28 +70,50 @@ the feature; all regions share a single reciprocal, applied to the two returned
 weights. If rounding leaves a point outside the face and outside every vertex
 and edge region, the query keeps the nonnegative part of the area weights and
 reads the feature from their support. Weights are rebuilt as whole vectors
-rather than assigned by component: with Warp's default in-place component
-assignment, the adjoint is wrong when the assigned value reads the same vector.
+rather than assigned by component: Warp's gradients are valid only if each
+component of a local vector is assigned once.
 
 Gradients follow the selected continuous branch. Integer features, transitions,
 and nonunique minima do not have unique geometric derivatives. Representability
 of intermediate calculations still matters; this is not an exact-predicate API.
 
+One limit is known and documented in the docstring. A query point farther than
+about 1e7 triangle sizes in float32 has offsets to the three vertices that agree
+to within rounding, so the area weights are differences of nearly equal
+products. On CPU those differences were exactly zero in every case tried, and
+the vertex and edge tests then decide correctly. On CUDA they keep a rounding
+residue with a common sign, and the query returns the face with equal weights
+for 0.2% of random queries at 1e7 triangle sizes, 25% at 1e8, and half from
+1e10 on, whatever the triangle's size. A fused multiply-add in the compiled area
+weights would explain the difference between the devices; that was not
+verified. The squared distance is unaffected. Testing the vertex regions before
+the face would avoid the wrong feature, at the cost of the ordering described
+above, and is left as future work. The float64 limit was not measured.
+
 ## Validation
 
-The unit tests enumerate convex-hull active sets using exact rational arithmetic
-on the *quantized* input floats, independently of the region-test implementation.
-They check witnesses, distances, nonnegative weights whose sum is at most one,
-exact zeros for the vertices a feature excludes, and the exact feature for
-nondegenerate inputs. Fixtures
-cover all features, permutations, coplanarity, one-ULP boundary offsets, exact
-oblique edge projections, degenerate triangles, scales from 1e-15 to 1e15,
-rotated slivers, translation, finite-difference gradients in all seven regions
-and on a sliver, and the squared-distance envelope gradient at multiple scales
-on CPU and CUDA. Further tests cover an open-edge point whose weights round to
-those of a vertex, and the features returned by `closest_point_seg_tri`.
+`warp/tests/geometry/test_closest.py` tests the three closest-point queries
+against one oracle, which enumerates convex-hull active sets using exact
+rational arithmetic on the *quantized* input floats, independently of the
+region-test implementation. Every case checks the squared distance, the
+witnesses, weights that are nonnegative with a sum of at most one, exact zeros
+for the vertices a feature excludes, and, where the closest pair is unique, the
+exact feature. For this query the cases are a point in each of the seven
+regions with every vertex order, degenerate and thin triangles, exact boundary
+points, a short-edge sliver, random and grid-aligned inputs, and scales on both
+sides of each precision's rescaling thresholds (1e-15 and 1e15 in float32,
+1e-90 and 1e90 in float64). A small triangle with a far query point must give
+exactly the result of the same shape enlarged by a power of two. Gradients are
+compared with finite differences by `wp.autograd.gradcheck` in all seven
+regions and on a sliver. The tests run on CPU and CUDA.
 
-`asv/benchmarks/closest_point_tri.py` compares against the actual native
+`asv/benchmarks/closest_points.py` tracks the three closest-point queries for
+regressions on CUDA. It times only the Warp functions, in a kernel that repeats
+the query in each thread so that arithmetic dominates the sample.
+
+The comparison with other implementations is a standalone script on the reports
+branch, [`closest_point_tri.py`](https://github.com/alecjacobson/warp/blob/alecjacobson/closest-points-reports/reports/closest-points/benchmarks/closest_point_tri.py).
+It compares against the actual native
 `wp::closest_point_to_triangle` header and a verbatim copy of Newton's helper
 at `f39d8199f18d5117f9dd8073c1eb71c9a196f020`. The Newton helper is unchanged at
 `a1903cdc48f349d0de7d5e19f1838e736c4d1cf3`. Timings use GPU events captured inside the graph to exclude host scheduling
@@ -98,7 +125,7 @@ are reported as `inferred_feature_mismatches`.
 This inference can expose rounding in the reconstructed third weight and must
 not be described as a native feature-ID API failure.
 
-The benchmark can omit feature output to verify that native timing does not
+The script can omit feature output to verify that native timing does not
 benefit the new query by imposing extra classification work. No timing assertions
 are used in unit tests. Accuracy is reported separately for each implementation
 against the rational oracle, including nonfinite results and feature mismatches.
