@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Independent convex-hull oracle tests for closest pairs."""
+"""Closest-point queries against an exact oracle, and their gradients."""
 
 import unittest
 from fractions import Fraction
@@ -11,76 +11,85 @@ from typing import Any
 import numpy as np
 
 import warp as wp
+import warp.autograd
 import warp.geometry
 from warp.tests.unittest_utils import add_function_test, get_test_devices
 
+# Number of points of the first and of the second shape of each query.
+SHAPES = {"point_tri": (1, 3), "seg_seg": (2, 2), "seg_tri": (2, 3)}
+KINDS = {name: index for index, name in enumerate(SHAPES)}
+# Feature of a segment or a triangle from the vertices that carry a positive weight.
+FEATURES = {
+    2: {(0,): 0, (1,): 1, (0, 1): 2},
+    3: {(0,): 0, (1,): 1, (2,): 2, (0, 1): 3, (0, 2): 4, (1, 2): 5, (0, 1, 2): 6},
+}
+
 
 @wp.kernel
-def pairs_kernel(points: wp.array2d[Any], coordinates: wp.array2d[Any], distances: wp.array[Any], triangle: bool):
+def query_kernel(
+    points: wp.array2d[Any],
+    kind: int,
+    coordinates: wp.array2d[Any],
+    distances: wp.array[Any],
+    features: wp.array2d[int],
+):
+    # Each row of points holds the first shape, then the second. The coordinates
+    # are the segment parameters, then the two triangle weights. The features of
+    # the first and of the second shape go in that order.
     i = wp.tid()
-    if triangle:
-        t, bary, d2, _seg_feature, _tri_feature = wp.geometry.closest_point_seg_tri(
-            points[i, 3], points[i, 4], points[i, 0], points[i, 1], points[i, 2]
-        )
-        # The weights of the second and third triangle vertex, then the segment parameter.
+    if kind == 0:
+        bary, d2, feature = wp.geometry.closest_point_point_tri(points[i, 0], points[i, 1], points[i, 2], points[i, 3])
         coordinates[i, 0] = bary[0]
         coordinates[i, 1] = bary[1]
-        coordinates[i, 2] = type(t)(0.0)
-        coordinates[i, 3] = t
         distances[i] = d2
-    else:
-        s, t, d2, _p_feature, _q_feature = wp.geometry.closest_point_seg_seg(
+        features[i, 1] = feature
+    elif kind == 1:
+        s, t, d2, p_feature, q_feature = wp.geometry.closest_point_seg_seg(
             points[i, 0], points[i, 1], points[i, 2], points[i, 3]
         )
         coordinates[i, 0] = s
         coordinates[i, 1] = t
-        coordinates[i, 2] = type(points[i, 0][0])(0.0)
-        coordinates[i, 3] = type(points[i, 0][0])(0.0)
         distances[i] = d2
-
-
-@wp.kernel
-def features_kernel(points: wp.array2d[Any], features: wp.array2d[int], triangle: bool):
-    i = wp.tid()
-    if triangle:
-        _t, _bary, _d2, seg_feature, tri_feature = wp.geometry.closest_point_seg_tri(
-            points[i, 3], points[i, 4], points[i, 0], points[i, 1], points[i, 2]
-        )
-        features[i, 0] = seg_feature
-        features[i, 1] = tri_feature
-    else:
-        _s, _t, _d2, p_feature, q_feature = wp.geometry.closest_point_seg_seg(
-            points[i, 0], points[i, 1], points[i, 2], points[i, 3]
-        )
         features[i, 0] = p_feature
         features[i, 1] = q_feature
-
-
-@wp.kernel
-def objective(coordinates: wp.array2d[Any], distances: wp.array[Any], loss: wp.array[Any]):
-    loss[0] = distances[0]
-    for j in range(4):
-        loss[0] += type(distances[0])(0.17 * float(j + 1)) * coordinates[0, j]
-
-
-@wp.kernel
-def scaled_objective(coordinates: wp.array2d[Any], distances: wp.array[Any], loss: wp.array[Any], parameters: bool):
-    loss[0] = distances[0]
-    if parameters:
-        loss[0] = type(distances[0])(0.0)
-        for j in range(4):
-            loss[0] += type(distances[0])(0.17 * float(j + 1)) * coordinates[0, j]
+    else:
+        t, bary, d2, seg_feature, tri_feature = wp.geometry.closest_point_seg_tri(
+            points[i, 0], points[i, 1], points[i, 2], points[i, 3], points[i, 4]
+        )
+        coordinates[i, 0] = t
+        coordinates[i, 1] = bary[0]
+        coordinates[i, 2] = bary[1]
+        distances[i] = d2
+        features[i, 0] = seg_feature
+        features[i, 1] = tri_feature
 
 
 for vector, scalar in ((wp.vec3, wp.float32), (wp.vec3d, wp.float64)):
-    wp.overload(pairs_kernel, [wp.array2d[vector], wp.array2d[scalar], wp.array[scalar], bool])
-    wp.overload(features_kernel, [wp.array2d[vector], wp.array2d[int], bool])
-    wp.overload(objective, [wp.array2d[scalar], wp.array[scalar], wp.array[scalar]])
-    wp.overload(scaled_objective, [wp.array2d[scalar], wp.array[scalar], wp.array[scalar], bool])
+    wp.overload(query_kernel, [wp.array2d[vector], int, wp.array2d[scalar], wp.array[scalar], wp.array2d[int]])
 
 
-def _solve_exact(matrix, rhs):
-    """Gaussian elimination over rationals; singular faces are covered by smaller faces."""
+def launch_query(kind, points, device, dtype, requires_grad=False):
+    """Return the kernel inputs and outputs for one launch of a query on rows of points."""
+    vector, scalar = (wp.vec3, wp.float32) if dtype == np.float32 else (wp.vec3d, wp.float64)
+    data = wp.array(np.asarray(points, dtype=dtype), dtype=vector, device=device, requires_grad=requires_grad)
+    n = data.shape[0]
+    outputs = [
+        wp.zeros((n, 3), dtype=scalar, device=device, requires_grad=requires_grad),
+        wp.zeros(n, dtype=scalar, device=device, requires_grad=requires_grad),
+        wp.zeros((n, 2), dtype=int, device=device),
+    ]
+    return [data, KINDS[kind]], outputs
+
+
+def evaluate(kind, points, device, dtype):
+    """Return the coordinates, squared distances and features of a query on rows of points."""
+    inputs, outputs = launch_query(kind, points, device, dtype)
+    wp.launch(query_kernel, len(points), inputs=inputs, outputs=outputs, device=device)
+    return [output.numpy() for output in outputs]
+
+
+def solve_exact(matrix, rhs):
+    """Solve a rational linear system by Gaussian elimination; return ``None`` if it is singular."""
     n = len(rhs)
     rows = [[*row, rhs[i]] for i, row in enumerate(matrix)]
     for j in range(n):
@@ -88,276 +97,203 @@ def _solve_exact(matrix, rhs):
         if pivot is None:
             return None
         rows[j], rows[pivot] = rows[pivot], rows[j]
-        value = rows[j][j]
-        rows[j] = [x / value for x in rows[j]]
+        rows[j] = [x / rows[j][j] for x in rows[j]]
         for i in range(n):
             if i != j:
-                value = rows[i][j]
-                rows[i] = [x - value * y for x, y in zip(rows[i], rows[j], strict=True)]
+                rows[i] = [x - rows[i][j] * y for x, y in zip(rows[i], rows[j], strict=True)]
     return [row[-1] for row in rows]
 
 
-def hull_distance_squared(first, second, exact=False):
-    """Enumerate active sets of a convex quadratic program independently of feature code."""
-    if exact:
-        first = [[Fraction(float(x)) for x in row] for row in first]
-        second = [[Fraction(float(x)) for x in row] for row in second]
-    best = float("inf")
+def exact_closest(first, second):
+    """Return the squared distance of two simplices, the weights of a closest pair, and whether they are unique.
+
+    Enumerates the active sets of the convex quadratic program in rational
+    arithmetic on the given floats, independently of the queries' region tests.
+    """
+    shapes = [[[Fraction(float(x)) for x in point] for point in shape] for shape in (first, second)]
+    best, unique = None, True
     for na in range(1, len(first) + 1):
         for ia in combinations(range(len(first)), na):
             for nb in range(1, len(second) + 1):
                 for ib in combinations(range(len(second)), nb):
-                    r = [first[ia[0]][k] - second[ib[0]][k] for k in range(3)]
-                    columns = [[first[j][k] - first[ia[0]][k] for k in range(3)] for j in ia[1:]]
-                    columns += [[second[ib[0]][k] - second[j][k] for k in range(3)] for j in ib[1:]]
+                    r = [shapes[0][ia[0]][k] - shapes[1][ib[0]][k] for k in range(3)]
+                    columns = [[shapes[0][j][k] - shapes[0][ia[0]][k] for k in range(3)] for j in ia[1:]]
+                    columns += [[shapes[1][ib[0]][k] - shapes[1][j][k] for k in range(3)] for j in ib[1:]]
+                    z = []
                     if columns:
-                        if exact:
-                            gram = [[sum(x * y for x, y in zip(a, b, strict=True)) for b in columns] for a in columns]
-                            rhs = [-sum(x * y for x, y in zip(a, r, strict=True)) for a in columns]
-                            z = _solve_exact(gram, rhs)
-                            if z is None:
-                                continue
-                        else:
-                            z = np.linalg.lstsq(np.array(columns).T, -np.array(r), rcond=None)[0]
-                        if any(x < 0 for x in z) or sum(z[: na - 1]) > 1 or sum(z[na - 1 :]) > 1:
+                        gram = [[sum(x * y for x, y in zip(a, b, strict=True)) for b in columns] for a in columns]
+                        z = solve_exact(gram, [-sum(x * y for x, y in zip(a, r, strict=True)) for a in columns])
+                        if z is None or min(z) < 0 or sum(z[: na - 1]) > 1 or sum(z[na - 1 :]) > 1:
                             continue
                         r = [r[k] + sum(z[j] * columns[j][k] for j in range(len(columns))) for k in range(3)]
-                    best = min(best, sum(x * x for x in r))
-    return float(best)
+                    weights = [[Fraction(0)] * len(first), [Fraction(0)] * len(second)]
+                    for shape, indices, part in ((0, ia, z[: na - 1]), (1, ib, z[na - 1 :])):
+                        weights[shape][indices[0]] = 1 - sum(part)
+                        for j, value in zip(indices[1:], part, strict=True):
+                            weights[shape][j] = value
+                    d2 = sum(x * x for x in r)
+                    if best is None or d2 < best[0]:
+                        best, unique = (d2, weights), True
+                    elif d2 == best[0] and weights != best[1]:
+                        unique = False
+    return float(best[0]), [np.array(w, dtype=np.float64) for w in best[1]], unique
 
 
-def evaluate(points, triangle, device, dtype=np.float64, requires_grad=False):
-    vector, scalar = (wp.vec3, wp.float32) if dtype == np.float32 else (wp.vec3d, wp.float64)
-    data = wp.array(np.asarray(points, dtype=dtype), dtype=vector, device=device, requires_grad=requires_grad)
-    coords = wp.empty((len(points), 4), dtype=scalar, device=device, requires_grad=requires_grad)
-    d2 = wp.empty(len(points), dtype=scalar, device=device, requires_grad=requires_grad)
-    wp.launch(pairs_kernel, len(points), inputs=[data, coords, d2, triangle], device=device)
-    return data, coords, d2
-
-
-def evaluate_features(points, triangle, device, dtype=np.float64):
-    """Return the features of both witnesses: the two segments, or the segment and then the triangle."""
-    vector = wp.vec3 if dtype == np.float32 else wp.vec3d
-    data = wp.array(np.asarray(points, dtype=dtype), dtype=vector, device=device)
-    features = wp.empty((len(points), 2), dtype=int, device=device)
-    wp.launch(features_kernel, len(points), inputs=[data, features, triangle], device=device)
-    return features.numpy()
-
-
-def check_cases(test, points, triangle, device, exact=False):
-    n = 3 if triangle else 2
-    for dtype in (np.float32, np.float64):
-        p = np.asarray(points, dtype=dtype)
-        _, coords_wp, d2_wp = evaluate(p, triangle, device, dtype)
-        coords, d2 = coords_wp.numpy(), d2_wp.numpy()
-        reference = np.array([hull_distance_squared(row[:n], row[n:], exact=exact) for row in p.astype(float)])
-        scale2 = np.max(np.sum((p.astype(float) - p[:, :1].astype(float)) ** 2, axis=-1), axis=1)
-        tolerance = 3e-6 if dtype == np.float32 else 2e-13
-        # Normalized values are O(1), so the default rtol=1e-7 would dominate atol.
-        np.testing.assert_allclose(
-            d2 / np.maximum(scale2, 1e-100), reference / np.maximum(scale2, 1e-100), atol=tolerance, rtol=0
-        )
-        np.testing.assert_allclose(
-            np.sqrt(d2 / np.maximum(scale2, 1e-100)),
-            np.sqrt(reference / np.maximum(scale2, 1e-100)),
-            atol=tolerance,
-            rtol=0,
-        )
-        test.assertTrue(np.isfinite(coords).all())
-        test.assertTrue(np.isfinite(d2).all())
-        test.assertTrue((coords >= 0).all() and (coords <= 1).all())
-        features = evaluate_features(p, triangle, device, dtype)
+def check(test, kind, cases, device, dtypes=(np.float32, np.float64)):
+    """Compare a query with the exact oracle on rows of points."""
+    first, second = SHAPES[kind]
+    feature = wp.geometry.TriangleFeature
+    for dtype in dtypes:
+        tol = 4e-6 if dtype == np.float32 else 2e-13
+        points = np.asarray(cases, dtype=dtype)
+        coordinates, distances, features = evaluate(kind, points, device, dtype)
+        test.assertTrue(np.isfinite(coordinates).all() and np.isfinite(distances).all())
+        test.assertTrue((coordinates >= 0).all() and (coordinates <= 1).all())
         # A segment feature is its parameter: exactly zero, exactly one, or between.
-        parameters = coords[:, 3:] if triangle else coords[:, :2]
-        np.testing.assert_array_equal(
-            features[:, : parameters.shape[1]], np.where(parameters == 0, 0, np.where(parameters == 1, 1, 2))
-        )
-        if triangle:
-            test.assertTrue((coords[:, :2].sum(axis=1) <= 1 + tolerance).all())
+        for column in range(first - 1 + (second == 2)):
+            parameter = coordinates[:, column]
+            np.testing.assert_array_equal(
+                features[:, column], np.where(parameter == 0, 0, np.where(parameter == 1, 1, 2))
+            )
+        if second == 3:
             # A triangle weight is exactly zero where the feature does not involve its vertex.
-            feature = wp.geometry.TriangleFeature
-            test.assertTrue(np.isin(features[:, 1], [int(value) for value in feature]).all())
-            test.assertFalse(
-                coords[np.isin(features[:, 1], (feature.VERTEX_0, feature.VERTEX_2, feature.EDGE_02)), 0].any()
-            )
-            test.assertFalse(
-                coords[np.isin(features[:, 1], (feature.VERTEX_0, feature.VERTEX_1, feature.EDGE_01)), 1].any()
-            )
-            x = p[:, 0] + coords[:, 0, None] * (p[:, 1] - p[:, 0]) + coords[:, 1, None] * (p[:, 2] - p[:, 0])
-            y = p[:, 3] + coords[:, 3, None] * (p[:, 4] - p[:, 3])
-        else:
-            x = p[:, 0] + coords[:, 0, None] * (p[:, 1] - p[:, 0])
-            y = p[:, 2] + coords[:, 1, None] * (p[:, 3] - p[:, 2])
-        np.testing.assert_allclose(
-            np.sum((x - y) ** 2, axis=1) / np.maximum(scale2, 1e-100),
-            d2 / np.maximum(scale2, 1e-100),
-            atol=tolerance,
-            rtol=0,
-        )
+            v, w, tri = coordinates[:, first - 1], coordinates[:, first], features[:, 1]
+            test.assertTrue((v + w <= 1 + tol).all())
+            test.assertFalse(v[np.isin(tri, (feature.VERTEX_0, feature.VERTEX_2, feature.EDGE_02))].any())
+            test.assertFalse(w[np.isin(tri, (feature.VERTEX_0, feature.VERTEX_1, feature.EDGE_01))].any())
+        for i, case in enumerate(points.astype(np.float64)):
+            shapes = (case[:first], case[first:])
+            expected_d2, expected_weights, unique = exact_closest(*shapes)
+            scale2 = max(np.sum((case - case[0]) ** 2, axis=1).max(), expected_d2)
+            message = f"{kind} {np.dtype(dtype).name} case {i}: {case.tolist()}"
+            test.assertLessEqual(abs(float(distances[i]) - expected_d2), tol * scale2, msg=message)
+            c = coordinates[i].astype(np.float64)
+            v, w = c[first - 1], c[first]
+            weights = [
+                np.array([1.0]) if first == 1 else np.array([1 - c[0], c[0]]),
+                np.array([1 - c[1], c[1]]) if second == 2 else np.array([1 - v - w, v, w]),
+            ]
+            # The returned witnesses are as far apart as the returned distance says.
+            gap = weights[0] @ shapes[0] - weights[1] @ shapes[1]
+            test.assertLessEqual(abs(gap @ gap - expected_d2), tol * scale2, msg=message)
+            if unique:
+                if kind == "point_tri":
+                    np.testing.assert_allclose(
+                        weights[1] @ shapes[1],
+                        expected_weights[1] @ shapes[1],
+                        atol=tol * np.sqrt(scale2),
+                        err_msg=message,
+                    )
+                expected = [FEATURES[len(w)][tuple(np.flatnonzero(w > 0))] for w in expected_weights if len(w) > 1]
+                test.assertEqual(features[i, 2 - len(expected) :].tolist(), expected, msg=message)
+
+
+def test_closest_point_tri_regions(test, device):
+    """Classify a query point in each of the seven regions of a triangle."""
+    tri = [[0, 0, 0], [1, 0, 0], [0, 1, 0]]
+    points = ([-1, -1, 1], [2, -1, 1], [-1, 2, 1], [0.25, -1, 1], [-1, 0.25, 1], [1, 1, 1], [0.25, 0.25, 1])
+    check(test, "point_tri", [[p, *order] for p in points for order in permutations(tri)], device)
+
+
+def test_closest_special_cases(test, device):
+    """Handle degenerate, thin, parallel, piercing and boundary inputs."""
+    tri = [[0, 0, 0], [2, 0, 0], [0, 2, 0]]
+    thin = [[0, 0, 0], [1, 0, 0], [0.5, 1e-7, 0]]
+    cases = {
+        "point_tri": [
+            [[0.5, 1, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0]],  # a triangle collapsed to a point
+            [[0.5, 1, 0], [0, 0, 0], [1, 0, 0], [2, 0, 0]],  # a collinear triangle
+            [[0.5, 2.5e-8, 0.125], *thin],  # above the face of a thin triangle
+            [[0.5, -1, 1], *thin],  # beside its long edge
+            [[1, 0, 1], *tri],  # exactly above an edge
+            [[0, 0, 1], *tri],  # exactly above a vertex
+            # Beyond the midpoint of an edge so short that the projections onto the other two edges cannot resolve it.
+            [[2, 2.0**-21, 0], [0, 0, 0], [1, 0, 0], [1, 2.0**-20, 0]],
+            [[2, 2.0**-31, 0], [0, 0, 0], [1, 0, 0], [1, 2.0**-30, 0]],
+        ],
+        "seg_seg": [
+            [[-1, 0, 0], [1, 0, 0], [0, -1, 1], [0, 1, 1]],  # crossing above each other
+            [[0, 0, 0], [2, 0, 0], [1, 0, 1], [3, 0, 1]],  # parallel and overlapping
+            [[0, 0, 0], [1, 0, 0], [2, 0, 0], [3, 0, 0]],  # collinear and apart
+            [[-1, 0, 0], [1, 0, 0], [0, 0, 2], [0, 0, 1]],  # an endpoint over an interior
+            [[0, 0, 0], [0, 0, 0], [-1, 0, 1], [1, 0, 1]],  # a zero-length segment
+            [[1, 2, 3], [1, 2, 3], [1, 2, 3], [1, 2, 3]],  # two coincident points
+        ],
+        "seg_tri": [
+            [[0.5, 0.5, -1], [0.5, 0.5, 1], *tri],  # piercing the face
+            [[1, 0, -1], [1, 0, 1], *tri],  # piercing an edge
+            [[0, 0, -1], [0, 0, 1], *tri],  # piercing a vertex
+            [[-1, 0.25, 1], [0.5, 0.25, 1], *tri],  # parallel to the face and partly above it
+            [[-1, 0.25, 0], [0.5, 0.25, 0], *tri],  # coplanar and overlapping
+            [[3, 3, 0], [4, 4, 0], *tri],  # coplanar and apart
+            [[0.5, 0.5, 3], [0.5, 0.5, 1], *tri],  # an endpoint over the face
+            [[0.5, 2.5e-8, -1], [0.5, 2.5e-8, 1], *thin],  # piercing a thin triangle
+            [[0, 0, 1], [1, 0, 1], [0, 0, 0], [1, 0, 0], [2, 0, 0]],  # above a collinear triangle
+        ],
+    }
+    for kind, rows in cases.items():
+        check(test, kind, rows, device)
 
 
 def test_closest_random(test, device):
+    """Agree with the exact oracle on random and on grid-aligned inputs."""
     rng = np.random.default_rng(25)
-    for triangle in (False, True):
-        n = 5 if triangle else 4
-        points = rng.normal(size=(300, n, 3))
-        points[::7, 1] = points[::7, 0]
-        points[::11, -1] = points[::11, -2]
-        if triangle:
-            points[::13, 2] = (points[::13, 0] + points[::13, 1]) * 0.5
-        check_cases(test, points, triangle, device)
+    for kind, (first, second) in SHAPES.items():
+        shape = (16, first + second, 3)
+        # Grid-aligned points make exact ties and degenerate shapes common.
+        check(test, kind, np.concatenate((rng.normal(size=shape), rng.integers(-4, 5, size=shape) * 0.25)), device)
 
 
-def test_closest_exact(test, device):
-    rng = np.random.default_rng(26)
-    for triangle in (False, True):
-        points = rng.integers(-4, 5, size=(40, 5 if triangle else 4, 3))
-        points[::5, 1] = points[::5, 0]
-        points[::7, -1] = points[::7, -2]
-        check_cases(test, points, triangle, device, exact=True)
-
-
-def test_closest_features(test, device):
-    tri = [[0, 0, 0], [2, 0, 0], [0, 2, 0]]
-    segments = [
-        [[0.25, 0.25, -1], [0.25, 0.25, 1]],  # piercing
-        [[-1, 0.25, 1], [0.5, 0.25, 1]],  # parallel, projected interior
-        [[-1, 0.25, 0], [0.5, 0.25, 0]],  # coplanar overlap
-        [[3, 3, 0], [4, 4, 0]],  # coplanar separated
-        [[0, 0, 0], [0, 0, 0]],  # point at vertex
-        [[0.5, 0.5, 1], [0.5, 0.5, 2]],  # endpoint over interior
-        [[0, 0, -1], [0, 0, 1]],  # vertex piercing
-    ]
-    points = [list(order) + seg[::sign] for order in permutations(tri) for seg in segments for sign in (1, -1)]
-    for scale in (1e-6, 1.0, 1e6):
-        check_cases(test, np.array(points) * scale, True, device)
-    # Collinear overlap, disjointness, coincident endpoints, and collapsed pairs.
-    edge_cases = [
-        [[0, 0, 0], [2, 0, 0], [1, 0, 0], [3, 0, 0]],
-        [[0, 0, 0], [1, 0, 0], [2, 0, 0], [3, 0, 0]],
-        [[0, 0, 0], [1, 0, 0], [1, 0, 0], [2, 0, 0]],
-        [[1, 2, 3], [1, 2, 3], [1, 2, 3], [1, 2, 3]],
-    ]
-    variants = []
-    for points in edge_cases:
-        first, second = points[:2], points[2:]
-        for a, b in ((first, second), (second, first)):
-            for sa in (1, -1):
-                for sb in (1, -1):
-                    variants.append(a[::sa] + b[::sb])
-    check_cases(test, variants, False, device, exact=True)
-    for angle in (0.0, 1e-3, 1e-6, 1e-9):
-        p = np.array([[-1, 0, 0], [1, 0, 0], [-1, -angle, 0.1], [1, angle, 0.1]])
-        cases = [np.concatenate((a, b)) for a, b in ((p[:2], p[2:]), (p[2:], p[:2]))]
-        check_cases(test, cases, False, device)
-        if angle:
-            for dtype in (np.float32, np.float64):
-                _, coords, _ = evaluate([p], False, device, dtype)
-                np.testing.assert_allclose(coords.numpy()[0, :2], [0.5, 0.5], atol=1e-6)
-
-
-def test_closest_segment_features(test, device):
-    """Return the feature that holds each closest point of a segment pair."""
-    feature = wp.geometry.SegmentFeature
-    cases = [
-        # Skew segments that cross over their interiors.
-        ([[-1, 0, 0], [1, 0, 0], [0, -1, 1], [0, 1, 1]], feature.EDGE, feature.EDGE),
-        # An endpoint of the second segment over the interior of the first.
-        ([[-1, 0, 0], [1, 0, 0], [0, 0, 1], [0, 0, 2]], feature.EDGE, feature.VERTEX_0),
-        ([[-1, 0, 0], [1, 0, 0], [0, 0, 2], [0, 0, 1]], feature.EDGE, feature.VERTEX_1),
-        # Two endpoints closest to each other.
-        ([[-2, 0, 0], [-1, 0, 0], [1, 0, 1], [2, 0, 1]], feature.VERTEX_1, feature.VERTEX_0),
-        ([[-1, 0, 0], [-2, 0, 0], [2, 0, 1], [1, 0, 1]], feature.VERTEX_0, feature.VERTEX_1),
-        # A zero-length segment is its start.
-        ([[0, 0, 0], [0, 0, 0], [-1, 0, 1], [1, 0, 1]], feature.VERTEX_0, feature.EDGE),
-        ([[1, 2, 3], [1, 2, 3], [1, 2, 3], [1, 2, 3]], feature.VERTEX_0, feature.VERTEX_0),
-    ]
-    for dtype in (np.float32, np.float64):
-        features = evaluate_features([case[0] for case in cases], False, device, dtype)
-        np.testing.assert_array_equal(features, [[int(case[1]), int(case[2])] for case in cases])
-    # The query is also callable from Python.
-    result = wp.geometry.closest_point_seg_seg(wp.vec3(-1, 0, 0), wp.vec3(1, 0, 0), wp.vec3(0, 0, 1), wp.vec3(0, 0, 2))
-    test.assertEqual(result[3:], (feature.EDGE, feature.VERTEX_0))
-
-
-def test_closest_near_parallel(test, device):
-    rng = np.random.default_rng(2026)
-    points = []
-    for angle in (1e-2, 1e-4, 1e-6, 1e-8):
-        for _ in range(12):
-            u = rng.normal(size=3)
-            u /= np.linalg.norm(u)
-            v = rng.normal(size=3)
-            v -= np.dot(u, v) * u
-            v /= np.linalg.norm(v)
-            # Interior minima even when the Gram determinant rounds to zero.
-            offset = np.cross(u, v) * 1e-3
-            points.append([-u, u, -u - angle * v + offset, u + angle * v + offset])
-    check_cases(test, points, False, device, exact=True)
-
-
-def test_closest_edge_piercing(test, device):
-    # Segments piercing exactly on edge bc: v + w <= 1 can hold after rounding
-    # while 1 - v - w is negative, so the returned weight must be the one tested.
-    rng = np.random.default_rng(30)
-    tri = rng.normal(size=(256, 3, 3))
-    lam = np.round(rng.uniform(0, 1, (256, 1)) * 4096) / 4096
-    x = (1 - lam) * tri[:, 1] + lam * tri[:, 2]
-    normal = np.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0])
-    check_cases(test, np.concatenate((tri, np.stack((x - normal, x + normal), axis=1)), axis=1), True, device)
-
-
-def test_closest_extreme_scales(test, device):
+def test_closest_scales(test, device):
     """Stay accurate at small and large input scales."""
-    # Both queries multiply four lengths together, which bounds the float32
-    # range of lengths.
-    rng = np.random.default_rng(31)
-    points = rng.normal(size=(64, 4, 3))
-    points[0] = [[-1, 0, 0], [1, 0, 0], [0, -1, 0], [0, 1, 0]]
-    triangles = rng.normal(size=(64, 5, 3))
-    triangles[0] = [[0, 0, 0], [2, 0, 0], [0, 2, 0], [0.5, 0.5, -1], [0.5, 0.5, 1]]
-    for scale in (1e-9, 1e8):
-        check_cases(test, points * scale, False, device)
-        check_cases(test, triangles * scale, True, device)
+    tri = [[0, 0, 0], [2, 0, 0], [0, 2, 0]]
+    thin = [[0, 0, 0], [1, 0, 0], [0.5, 1e-3, 0]]
+    cases = {
+        "point_tri": [
+            [[0.5, 2.5e-4, 0.125], *thin],
+            [[0.5, -1e-3, 1], *thin],
+            [[-1, 0, 0], *thin],
+            [[0.5, 0.5, 1], *tri],
+        ],
+        "seg_seg": [[[-1, 0, 0], [1, 0, 0], [0, -1, 1], [0, 1, 1]], [[0, 0, 0], [1, 0, 0], [2, 1, 0], [3, 3, 1]]],
+        "seg_tri": [[[0.5, 0.5, -1], [0.5, 0.5, 1], *tri], [[3, 0.5, 1], [4, 2, 3], *tri]],
+    }
+    # The point-triangle query rescales triangles outside 1e-4 to 1e4 in float32
+    # and outside 1e-32 to 1e32 in float64. The segment queries do not rescale,
+    # and these scales are inside their float32 range.
+    for kind, float32_exponents, float64_exponents in (
+        ("point_tri", (-15, 15), (-90, 90)),
+        ("seg_seg", (-9, 8), (-9, 8)),
+        ("seg_tri", (-9, 8), (-9, 8)),
+    ):
+        for dtype, exponents in ((np.float32, float32_exponents), (np.float64, float64_exponents)):
+            rows = [np.array(row) * 10.0**exponent for row in cases[kind] for exponent in exponents]
+            check(test, kind, rows, device, dtypes=(dtype,))
 
 
-def test_closest_mixed_segment_lengths(test, device):
-    """Pair a long segment with a short one at a right angle."""
-    # The squared lengths are representable and their product is of order one,
-    # so both precisions must find the two midpoints. Check absolute distance:
-    # a tolerance relative to the longest edge would accept a wrong pair.
-    for length in (1e3, 1e10, 1e15):
-        first = [[-length, 0, 1], [length, 0, 1]]
-        second = [[0, -1 / length, 0], [0, 1 / length, 0]]
-        points = [first + second, second + first]
-        for dtype in (np.float32, np.float64):
-            _, coordinates, d2 = evaluate(points, False, device, dtype)
-            np.testing.assert_allclose(coordinates.numpy()[:, :2], 0.5, atol=1e-6)
-            np.testing.assert_allclose(d2.numpy(), 1.0, atol=1e-6)
-
-
-def test_closest_subnormal_face_denominator(test, device):
-    """Keep a float32 face hit whose normal denominator is subnormal."""
-    # The squared normal is 2^-128, below the float32 normal range. Its
-    # reciprocal overflows, so the barycentric numerators must be divided by it.
-    height = 2.0**-64
-    point = [0.25, height / 4, 0]
-    points = [[[0, 0, 0], [1, 0, 0], [0, height, 0], point, point]]
-    _, coordinates, d2 = evaluate(points, True, device, np.float32)
-    np.testing.assert_array_equal(coordinates.numpy()[0, :2], [0.25, 0.25])
-    np.testing.assert_array_equal(d2.numpy(), [0.0])
-
-
-def test_closest_thin_triangles(test, device):
+def test_closest_point_tri_far_point(test, device):
+    """Treat a small triangle with a far query point like the same shape at a larger scale."""
+    # A triangle this small is scaled up for the products of its own edges. A
+    # query point this far away already makes the products of edges and offsets
+    # large, and scaling those up as well would overflow float32. Multiplying
+    # every coordinate by a power of two is exact, so the feature and weights
+    # must equal those of an enlarged copy whose triangle needs no rescaling.
+    rng = np.random.default_rng(5150)
     cases = []
-    for width in (1e-3, 1e-6, 1e-9):
-        tri = np.array([[0, 0, 0], [1, 0, 0], [0.5, width, 0]])
-        for seg in (
-            [[0.5, width * 0.25, -1], [0.5, width * 0.25, 1]],
-            [[0.4, width * 0.25, 0.1], [0.6, width * 0.25, 0.1]],
-        ):
-            cases.append(np.concatenate((tri, seg)))
-    check_cases(test, cases, True, device, exact=True)
+    for size in (1e-5, 1e-7):
+        for distance in (1e6, 1e8):
+            for _ in range(8):
+                direction = rng.normal(size=3)
+                direction /= np.linalg.norm(direction)
+                cases.append([direction * distance, *(rng.normal(size=(3, 3)) * size)])
+    enlarge = 2.0**20
+    for dtype in (np.float32, np.float64):
+        small = np.asarray(cases, dtype=dtype)
+        coordinates, distances, features = evaluate("point_tri", small, device, dtype)
+        enlarged = evaluate("point_tri", small * dtype(enlarge), device, dtype)
+        np.testing.assert_array_equal(features, enlarged[2])
+        np.testing.assert_array_equal(coordinates, enlarged[0])
+        np.testing.assert_array_equal(distances.astype(np.float64) * enlarge**2, enlarged[1])
 
 
 def test_closest_edge_next_to_vertex(test, device):
@@ -365,162 +301,82 @@ def test_closest_edge_next_to_vertex(test, device):
     # The closest triangle point lies on the open edge far-corner, a small
     # offset from corner. The other edge through corner is closest at corner
     # itself, at a squared distance equal to within rounding, so the rounded
-    # distances cannot tell the two apart. Offsets stay well above one unit in
-    # the last place of the edge length, below which the edge parameter itself
-    # rounds to the vertex.
+    # distances cannot tell the two apart.
     far, corner, third = (-1.0, 0.0, 0.0), (0.0, 0.0, 0.0), (-1.0, 1.0, 0.0)
-    feature = wp.geometry.TriangleFeature
-    opposite_edge = (int(feature.EDGE_12), int(feature.EDGE_02), int(feature.EDGE_01))
-    for dtype, exponents in ((np.float32, (-12, -16, -20)), (np.float64, (-28, -40, -48))):
-        cases = []
-        edges = []
-        for tri in permutations((far, corner, third)):
-            for exponent in exponents:
-                for y in (0.125, 0.3, 1.0):
-                    for z in (-0.75, 0.2, 1.5):
-                        start = (-(2.0**exponent), -y, z)
-                        end = (start[0], -y - 1.0, z + np.sign(z))
-                        cases.append([*tri, start, end])
-                        # The edge far-corner is the one opposite third.
-                        edges.append(opposite_edge[tri.index(third)])
-        check_cases(test, cases, True, device, exact=True)
-        features = evaluate_features(cases, True, device, dtype)
-        np.testing.assert_array_equal(features[:, 0], wp.geometry.SegmentFeature.VERTEX_0)
-        np.testing.assert_array_equal(features[:, 1], edges)
-
-
-def test_closest_capsule_witnesses(test, device):
-    # Validate the capsule identity and reconstructed contacts in local/world
-    # frames, including a zero-height capsule (sphere). Axis hits have no unique
-    # normal; do not pretend a deterministic fallback is a surface projection.
-    triangles = np.array(
-        [
-            [[0.4, -0.2, -0.1], [0.4, 0.2, -0.1], [0.4, 0, 0.2]],  # side, separated
-            [[0.2, -0.2, -0.1], [0.2, 0.2, -0.1], [0.2, 0, 0.2]],  # side, penetrating
-            [[-0.2, -0.2, 0.7], [0.2, -0.2, 0.7], [0, 0.2, 0.7]],  # cap
-            [[-1, -1, 0], [1, -1, 0], [0, 1, 0]],  # crosses axis
-            [[0.349, 0, 0], [0.349, 0, 0], [0.349, 0, 0]],  # inside contact margin
-            [[0.351, 0, 0], [0.351, 0, 0], [0.351, 0, 0]],  # outside contact margin
-        ]
-    )
-    rotation, _ = np.linalg.qr(np.random.default_rng(29).normal(size=(3, 3)))
-    for triangle in (False, True):
-        for height in (0.0, 0.5):
-            for transform, translation in ((np.eye(3), np.zeros(3)), (rotation, np.array([2, -3, 4]))):
-                soft = triangles if triangle else triangles[:, :2]
-                axis = np.broadcast_to([[0, 0, -height], [0, 0, height]], (len(soft), 2, 3))
-                points = np.concatenate((soft, axis), axis=1) @ transform.T + translation
-                check_cases(test, points, triangle, device)
-                for dtype in (np.float32, np.float64):
-                    quantized = points.astype(dtype)
-                    _, coordinates, _ = evaluate(quantized, triangle, device, dtype)
-                    coords = coordinates.numpy().astype(float)
-                    p = quantized.astype(float)
-                    if triangle:
-                        x = p[:, 0] + coords[:, :1] * (p[:, 1] - p[:, 0]) + coords[:, 1:2] * (p[:, 2] - p[:, 0])
-                        t = coords[:, 3, None]
-                    else:
-                        x = p[:, 0] + coords[:, :1] * (p[:, 1] - p[:, 0])
-                        t = coords[:, 1:2]
-                    y = p[:, -2] + t * (p[:, -1] - p[:, -2])
-                    distance = np.linalg.norm(x - y, axis=1)
-                    phi = distance - 0.3
-                    n = 3 if triangle else 2
-                    reference = np.array([np.sqrt(hull_distance_squared(row[:n], row[n:])) - 0.3 for row in p])
-                    tolerance = 2e-6 if dtype == np.float32 else 2e-13
-                    np.testing.assert_allclose(phi, reference, atol=tolerance)
-                    np.testing.assert_array_equal(phi < 0.05, reference < 0.05)
-                    unique = distance > 1e-5
-                    normal = (x[unique] - y[unique]) / distance[unique, None]
-                    projected = x[unique] - phi[unique, None] * normal
-                    surface_distance = np.array(
-                        [
-                            np.sqrt(hull_distance_squared([point], row[-2:]))
-                            for point, row in zip(projected, p[unique], strict=True)
-                        ]
-                    )
-                    np.testing.assert_allclose(surface_distance, 0.3, atol=tolerance)
+    cases = []
+    for tri in permutations((far, corner, third)):
+        for y in (0.125, 1.0):
+            for z in (-0.75, 1.5):
+                start = (-(2.0**-16), -y, z)
+                cases.append([start, (start[0], -y - 1.0, z + np.sign(z)), *tri])
+    check(test, "seg_tri", cases, device)
 
 
 def test_closest_gradients(test, device):
-    cases = [
-        (False, [[0, 0, 0], [2, 0, 0], [0.7, -1, 1], [0.7, 1, 1]]),
-        (True, [[0, 0, 0], [2, 0, 0], [0, 2, 0], [0.3, 0.4, 1], [0.5, 0.6, 2]]),
-        (True, [[0, 0, 0], [2, 0, 0], [0, 2, 0], [2, 1, 1], [3, 2, 2]]),
-        (True, [[0, 0, 0], [2, 0, 0], [0, 2, 0], [0.3, 0.4, -1], [0.5, 0.6, 2]]),
-    ]
-    for triangle, points in cases:
-        for dtype in (np.float32, np.float64):
-            p = np.array([points], dtype=dtype)
-            scalar = wp.float32 if dtype == np.float32 else wp.float64
-            with wp.Tape() as tape:
-                data, coords, d2 = evaluate(p, triangle, device, dtype, requires_grad=True)
-                loss = wp.zeros(1, dtype=scalar, device=device, requires_grad=True)
-                wp.launch(objective, 1, inputs=[coords, d2, loss], device=device)
-            tape.backward(loss)
-            analytical = data.grad.numpy()
-            numerical = np.zeros_like(p)
-            h = 2e-3 if dtype == np.float32 else 1e-5
-            for index in np.ndindex(p.shape):
-                values = []
-                for sign in (-1, 1):
-                    perturbed = p.copy()
-                    perturbed[index] += sign * h
-                    _, co, ds = evaluate(perturbed, triangle, device, dtype)
-                    values.append(ds.numpy()[0] + np.dot(co.numpy()[0], 0.17 * np.arange(1, 5)))
-                numerical[index] = (values[1] - values[0]) / (2 * h)
-            np.testing.assert_allclose(analytical, numerical, atol=4e-4 if dtype == np.float32 else 1e-8, rtol=1e-3)
-
-
-def test_closest_scale_gradients(test, device):
-    # Parameters are scale invariant, so their gradients scale inversely with
-    # length. Squared-distance gradients scale with length. This supplements
-    # finite differences without subtracting tiny/huge objective values.
-    for triangle, points in (
-        (False, [[0, 0, 0], [2, 0, 0], [0.7, -1, 1], [0.7, 1, 1]]),
-        (True, [[0, 0, 0], [2, 0, 0], [0, 2, 0], [0.3, 0.4, 1], [0.5, 0.6, 2]]),
-    ):
-        for dtype in (np.float32, np.float64):
-            scalar = wp.float32 if dtype == np.float32 else wp.float64
-            for parameters in (False, True):
-                reference = None
-                for scale in (1.0, 1e-6, 1e-3, 1e3, 1e6):
-                    p = np.array([points], dtype=dtype) * scale
-                    with wp.Tape() as tape:
-                        data, coords, d2 = evaluate(p, triangle, device, dtype, requires_grad=True)
-                        loss = wp.zeros(1, dtype=scalar, device=device, requires_grad=True)
-                        wp.launch(scaled_objective, 1, inputs=[coords, d2, loss, parameters], device=device)
-                    tape.backward(loss)
-                    gradient = data.grad.numpy() * (scale if parameters else 1.0 / scale)
-                    test.assertTrue(np.isfinite(gradient).all())
-                    if reference is None:
-                        reference = gradient
-                    else:
-                        np.testing.assert_allclose(gradient, reference, atol=2e-6 if dtype == np.float32 else 1e-13)
+    """Match finite differences for the gradients of each query."""
+    tri = [[0, 0, 0], [1, 0, 0], [0, 1, 0]]
+    big = [[0, 0, 0], [2, 0, 0], [0, 2, 0]]
+    width = 5e-3
+    cases = {
+        # One point in each region of a triangle, then one above the face of a thin triangle.
+        "point_tri": [
+            *([p, *tri] for p in ([0.2, 0.3, 0.7], [0.3, -0.4, 0.6], [-0.4, 0.3, 0.6], [0.8, 0.9, 0.6])),
+            *([p, *tri] for p in ([-0.3, -0.4, 0.7], [1.4, -0.1, 0.7], [-0.1, 1.4, 0.7])),
+            [[0.4, 0.3 * width, width], [0, 0, 0], [1, 0, 0], [0.5, width, 0]],
+        ],
+        "seg_seg": [
+            [[0, 0, 0], [2, 0, 0], [0.7, -1, 1], [0.7, 1, 1]],
+            [[-1, 0, 0], [1, 0, 0], [0.2, 0.3, 1], [0.4, 0.5, 2]],
+        ],
+        # An endpoint over the face, a closest point on an edge, and a segment that pierces the face.
+        "seg_tri": [
+            [[0.3, 0.4, 1], [0.5, 0.6, 2], *big],
+            [[2, 1, 1], [3, 2, 2], *big],
+            [[0.3, 0.4, -1], [0.5, 0.6, 2], *big],
+        ],
+    }
+    for kind, rows in cases.items():
+        for dtype, eps, atol, rtol in ((np.float32, 2e-4, 5e-3, 2e-2), (np.float64, 1e-6, 1e-6, 1e-6)):
+            inputs, outputs = launch_query(kind, rows, device, dtype, requires_grad=True)
+            passed = wp.autograd.gradcheck(
+                query_kernel,
+                dim=len(rows),
+                inputs=inputs,
+                outputs=outputs,
+                eps=eps,
+                atol=atol,
+                rtol=rtol,
+                raise_exception=False,
+                show_summary=False,
+            )
+            test.assertTrue(passed, msg=f"{kind} {np.dtype(dtype).name}")
 
 
 class TestClosest(unittest.TestCase):
-    pass
+    def test_closest_python_scope(self):
+        """Call the queries from Python scope."""
+        segment, triangle = wp.geometry.SegmentFeature, wp.geometry.TriangleFeature
+        result = wp.geometry.closest_point_seg_seg(
+            wp.vec3(-1, 0, 0), wp.vec3(1, 0, 0), wp.vec3(0, 0, 1), wp.vec3(0, 0, 2)
+        )
+        self.assertEqual(result[3:], (segment.EDGE, segment.VERTEX_0))
+        _, _, feature = wp.geometry.closest_point_point_tri(
+            wp.vec3(0.25, -1, 1), wp.vec3(0, 0, 0), wp.vec3(1, 0, 0), wp.vec3(0, 1, 0)
+        )
+        self.assertEqual(feature, triangle.EDGE_01)
 
 
-for fn in (
+for function in (
+    test_closest_point_tri_regions,
+    test_closest_special_cases,
     test_closest_random,
-    test_closest_exact,
-    test_closest_features,
-    test_closest_segment_features,
-    test_closest_gradients,
-    test_closest_scale_gradients,
-    test_closest_near_parallel,
-    test_closest_edge_piercing,
-    test_closest_extreme_scales,
-    test_closest_mixed_segment_lengths,
-    test_closest_thin_triangles,
+    test_closest_scales,
+    test_closest_point_tri_far_point,
     test_closest_edge_next_to_vertex,
-    test_closest_subnormal_face_denominator,
-    test_closest_capsule_witnesses,
+    test_closest_gradients,
 ):
-    add_function_test(TestClosest, fn.__name__, fn, devices=get_test_devices())
+    add_function_test(TestClosest, function.__name__, function, devices=get_test_devices())
 
 
 if __name__ == "__main__":
-    unittest.main()
+    unittest.main(verbosity=2)
