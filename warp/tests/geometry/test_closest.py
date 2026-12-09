@@ -206,6 +206,8 @@ def test_closest_special_cases(test, device):
             [[0.5, 2.5e-8, 0.125], *thin],  # above the face of a thin triangle
             [[0.5, -1, 1], *thin],  # beside its long edge
             [[1, 0, 1], *tri],  # exactly above an edge
+            # On an open edge, closer to a vertex than the weights resolve: they round to those of the vertex.
+            [[-(2.0**-60), -1, 0.5], [-1, 0, 0], [0, 0, 0], [-1, 1, 0]],
             [[0, 0, 1], *tri],  # exactly above a vertex
             # Beyond the midpoint of an edge so short that the projections onto the other two edges cannot resolve it.
             [[2, 2.0**-21, 0], [0, 0, 0], [1, 0, 0], [1, 2.0**-20, 0]],
