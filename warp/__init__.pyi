@@ -314,6 +314,10 @@ element methods, and :mod:`warp.sparse` for sparse linear algebra.
 if _TYPE_CHECKING:
     from warp._src.geometry.marching_cubes import IsoSurfaceMarchingCubes as _IsoSurfaceMarchingCubes
 
+    from warp._src.geometry.pseudonormal import (
+        mesh_query_point_sign_normal_with_topology as mesh_query_point_sign_normal_with_topology,
+    )
+
     MarchingCubes = _IsoSurfaceMarchingCubes
 
     # Deprecated alias of `warp.experimental.build`, kept visible to type checkers
@@ -7688,8 +7692,9 @@ def mesh_query_point_sign_normal(
     """Compute the closest point on the :class:`warp.Mesh` with identifier ``id`` to the given ``point`` in space.
 
     Identifies the sign of the distance (inside/outside) using the angle-weighted pseudo normal.
-    This approach to sign determination is robust for well conditioned meshes that are watertight and non-self intersecting.
-    It is also comparatively fast to compute.
+    The query welds vertices "just in time" using the ``epsilon`` tolerance, which can cause wrong signs even for
+    well conditioned meshes that are closed and non-self-intersecting.
+    It is comparatively fast to compute.
 
     Triangles that are degenerate or nearly degenerate relative to their edge lengths are excluded from
     the closest-point search, so such a face can be skipped even when it satisfies the distance
