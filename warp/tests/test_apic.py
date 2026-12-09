@@ -7456,6 +7456,12 @@ def _assert_capture_save_rejected(test, graph, name, pattern):
         test.assertFalse(os.path.exists(path + ".wrp"))
 
 
+def _mesh_assignment_advice(device):
+    # A CUDA graph that records the assignment cannot be replayed safely either, so the error
+    # points to assigning before the capture instead of to in-process replay.
+    return "before the capture" if wp.get_device(device).is_cuda else "in-process"
+
+
 def test_capture_with_mesh_refit_save_rejected(test, device):
     """Reject saving a graph that records a mesh refit, which replays against a process-local mesh handle."""
     mesh = _make_triangle_mesh(device)
@@ -7476,7 +7482,9 @@ def test_capture_with_mesh_points_save_rejected(test, device):
     with wp.ScopedCapture(device=device, apic=True, force_module_load=False) as capture:
         mesh.points = new_points
 
-    _assert_capture_save_rejected(test, capture.graph, "mesh_points_should_not_save", r"wp\.Mesh\.points")
+    _assert_capture_save_rejected(
+        test, capture.graph, "mesh_points_should_not_save", rf"wp\.Mesh\.points.*{_mesh_assignment_advice(device)}"
+    )
 
 
 def test_capture_with_mesh_velocities_save_rejected(test, device):
@@ -7488,7 +7496,12 @@ def test_capture_with_mesh_velocities_save_rejected(test, device):
     with wp.ScopedCapture(device=device, apic=True, force_module_load=False) as capture:
         mesh.velocities = new_velocities
 
-    _assert_capture_save_rejected(test, capture.graph, "mesh_velocities_should_not_save", r"wp\.Mesh\.velocities")
+    _assert_capture_save_rejected(
+        test,
+        capture.graph,
+        "mesh_velocities_should_not_save",
+        rf"wp\.Mesh\.velocities.*{_mesh_assignment_advice(device)}",
+    )
 
 
 def _make_rebuildable_voxel_volume(device):
@@ -7604,13 +7617,13 @@ add_function_test(
     TestApic,
     "test_capture_with_mesh_refit_save_rejected",
     test_capture_with_mesh_refit_save_rejected,
-    devices=devices,
+    devices=devices_with_graph_capture_allocation,
 )
 add_function_test(
     TestApic,
     "test_capture_with_mesh_points_save_rejected",
     test_capture_with_mesh_points_save_rejected,
-    devices=devices,
+    devices=devices_with_graph_capture_allocation,
 )
 add_function_test(
     TestApic,

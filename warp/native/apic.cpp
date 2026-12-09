@@ -3998,11 +3998,16 @@ bool wp_apic_state_save(APICState* state, const char* path, int target_arch, voi
     const char* live_only_op;
     const char* handle_kind;
     if (apic_live_only_op_name(nonserializable_op, &live_only_op, &handle_kind)) {
+        // A CUDA capture of a mesh array assignment records a copy of the mesh descriptor from the
+        // host stack of that call, so replaying the graph in-process is not an alternative to offer.
+        const bool cuda_mesh_assignment = device_type == APIC_DEVICE_CUDA
+            && (nonserializable_op == APIC_OP_MESH_SET_POINTS || nonserializable_op == APIC_OP_MESH_SET_VELOCITIES);
         wp::set_error_string(
             "Warp APIC error: Cannot serialize a captured graph that records %s: the %s handle is process-local and "
-            "cannot be "
-            "saved to a .wrp. Replay the captured graph in-process instead of saving it.",
-            live_only_op, handle_kind
+            "cannot be saved to a .wrp. %s",
+            live_only_op, handle_kind,
+            cuda_mesh_assignment ? "Make the assignment before the capture instead."
+                                 : "Replay the captured graph in-process instead of saving it."
         );
         return false;
     }
