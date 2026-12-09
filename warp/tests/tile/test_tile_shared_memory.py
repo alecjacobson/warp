@@ -881,6 +881,66 @@ def test_tile_grad_call_reuses_builtin_workspace(test, device):
     test.assertLess(hooks.forward_smem_bytes, call_bytes + FFT_SIZE * 8)
 
 
+def test_tile_grad_call_in_custom_grad_reserves_shared_memory(test, device):
+    """Reserve shared memory for a ``wp.grad()`` call in a custom gradient that a caller sized first."""
+    DIM = 16
+    BLOCK_DIM = 64
+
+    @wp.func
+    def sum_squares(x: float):
+        t = wp.tile_ones(shape=(DIM, DIM), dtype=float, storage="shared") * x
+        return wp.tile_sum(t * t)[0]
+
+    # Owns no tile: its adjoint needs the frame of sum_squares().
+    @wp.func
+    def nested(x: float):
+        return sum_squares(x) + 1.0
+
+    @wp.func
+    def custom_square(x: float):
+        return x * x
+
+    @wp.func_grad(custom_square)
+    def adj_custom_square(x: float, adj_ret: float):
+        wp.adjoint[x] += wp.grad(nested)(x) * adj_ret
+
+    # Only the custom gradient calls nested(), so it is built after this caller.
+    @wp.func
+    def calls_custom_square(x: float):
+        return custom_square(x) + 1.0
+
+    @wp.kernel(module="unique")
+    def reference(x: wp.array[float], out: wp.array[float]):
+        out[0] = nested(x[0])
+
+    @wp.kernel(module="unique")
+    def through_caller(x: wp.array[float], out: wp.array[float]):
+        out[0] = calls_custom_square(x[0])
+
+    def launch_backward(kernel):
+        x = wp.array([0.5], dtype=float, device=device, requires_grad=True)
+        out = wp.zeros(1, dtype=float, device=device, requires_grad=True)
+        with warnings.catch_warnings():
+            # the kernels warn that gradients do not flow through wp.grad()
+            warnings.simplefilter("ignore")
+            with wp.Tape() as tape:
+                wp.launch_tiled(kernel, dim=[1], inputs=[x], outputs=[out], block_dim=BLOCK_DIM, device=device)
+            tape.backward(grads={out: wp.ones_like(out)})
+            hooks = kernel.module.load(device, BLOCK_DIM).get_kernel_hooks(kernel)
+        return hooks.backward_smem_bytes, x.grad.numpy()[0]
+
+    # every lane of the block adds the gradient of nested() at x = 0.5
+    nested_grad = float(DIM * DIM * BLOCK_DIM)
+
+    adjoint_bytes, grad = launch_backward(reference)
+    test.assertGreater(adjoint_bytes, 0)
+    test.assertEqual(grad, nested_grad)
+
+    smem_bytes, grad = launch_backward(through_caller)
+    test.assertEqual(smem_bytes, adjoint_bytes)
+    test.assertEqual(grad, nested_grad)
+
+
 def round_up(a, b):
     return b * ((a + b - 1) // b)
 
@@ -2033,6 +2093,12 @@ add_function_test(
     TestTileSharedMemory,
     "test_tile_grad_call_reuses_builtin_workspace",
     test_tile_grad_call_reuses_builtin_workspace,
+    devices=devices,
+)
+add_function_test(
+    TestTileSharedMemory,
+    "test_tile_grad_call_in_custom_grad_reserves_shared_memory",
+    test_tile_grad_call_in_custom_grad_reserves_shared_memory,
     devices=devices,
 )
 add_function_test(TestTileSharedMemory, "test_tile_shared_non_aligned", test_tile_shared_non_aligned, devices=devices)
