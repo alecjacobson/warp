@@ -281,8 +281,11 @@ register_api_function(closest_point_seg_tri, module="warp.geometry", python_call
 
 
 @wp.func(inline=True)
-def _point_triangle(p: Any, a: Any, b: Any, c: Any):
+def _point_triangle(p: Any, a: Any, b: Any, c: Any, small: Any, large: Any, up: Any, down: Any):
     # Returns the weights of b and c as two scalars; the public overloads pack them.
+    # Triangles smaller than small or larger than large are rescaled by the
+    # powers of two up and down. The four depend on the exponent range of the
+    # scalar type, so each public overload passes its own.
     zero = type(a[0])(0.0)
     one = type(a[0])(1.0)
     ab0 = b - a
@@ -292,10 +295,14 @@ def _point_triangle(p: Any, a: Any, b: Any, c: Any):
     # Exact powers of two change exponent range without rounding the shape.
     # These thresholds choose arithmetic, not a geometric degeneracy cutoff.
     factor = one
-    if size < type(a[0])(1.0e-4):
-        factor = type(a[0])(4294967296.0)
-    elif size > type(a[0])(1.0e4):
-        factor = type(a[0])(2.3283064365386963e-10)
+    if size < small:
+        # The region tests multiply an edge by an offset from the query point.
+        # A far point keeps those products large on its own, and scaling them
+        # up as well would overflow.
+        if size * wp.max(wp.abs(ap0)) < small * small:
+            factor = up
+    elif size > large:
+        factor = down
     ab = ab0 * factor
     ac = ac0 * factor
     ap = ap0 * factor
@@ -303,10 +310,10 @@ def _point_triangle(p: Any, a: Any, b: Any, c: Any):
     cp = (p - c) * factor
     n = wp.cross(ab, ac)
     ns = wp.max(wp.abs(n))
-    if ns > zero and ns < type(a[0])(1.0e-8):
-        n = n * type(a[0])(18446744073709551616.0)
-    elif ns > type(a[0])(1.0e8):
-        n = n * type(a[0])(5.421010862427522e-20)
+    if ns > zero and ns < small * small:
+        n = n * (up * up)
+    elif ns > large * large:
+        n = n * (down * down)
     d1 = wp.dot(ab, ap)
     d2 = wp.dot(ac, ap)
     d3 = wp.dot(ab, bp)
@@ -425,19 +432,45 @@ def closest_point_point_tri(p: wp.vec3, v0: wp.vec3, v1: wp.vec3, v2: wp.vec3):
     at the same physical point. Boundary points select the lower-dimensional
     feature. Floating-point rounding can change classifications near a boundary.
 
+    A query point much farther away than the triangle is large cannot resolve
+    the triangle. Beyond about 1e7 triangle sizes in float32, its offsets to the
+    three vertices agree to within rounding. The returned feature and weights
+    can then name any part of the triangle, including the face, and can differ
+    between devices. The squared distance stays accurate.
+
     The coordinates and squared distance are differentiable away from feature
     changes and ties; the integer feature is not differentiable. Inputs and
     intermediate differences and products must be representable in the chosen
     precision. Finite forward values do not guarantee finite reverse-mode
     intermediate values at extreme scales.
     """
-    v, w, d2, feature = _point_triangle(p, v0, v1, v2)
+    # Sizes from 1e-4 to 1e4 are not rescaled; the factors are 2^32 and 2^-32.
+    v, w, d2, feature = _point_triangle(
+        p,
+        v0,
+        v1,
+        v2,
+        wp.float32(1.0e-4),
+        wp.float32(1.0e4),
+        wp.float32(4294967296.0),
+        wp.float32(2.3283064365386963e-10),
+    )
     return wp.vec2(v, w), d2, feature
 
 
 @wp.func(inline=True)
 def closest_point_point_tri(p: wp.vec3d, v0: wp.vec3d, v1: wp.vec3d, v2: wp.vec3d):
-    v, w, d2, feature = _point_triangle(p, v0, v1, v2)
+    # Sizes from 1e-32 to 1e32 are not rescaled; the factors are 2^256 and 2^-256.
+    v, w, d2, feature = _point_triangle(
+        p,
+        v0,
+        v1,
+        v2,
+        wp.float64(1.0e-32),
+        wp.float64(1.0e32),
+        wp.float64(1.157920892373162e77),
+        wp.float64(8.636168555094445e-78),
+    )
     return wp.vec2d(v, w), d2, feature
 
 
