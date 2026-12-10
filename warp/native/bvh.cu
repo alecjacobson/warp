@@ -510,6 +510,19 @@ __global__ void compute_total_bounds(
     }
 }
 
+// start values of the reductions that follow: empty total bounds, and the group id that sizes the sort key layout
+// (see lbvh_key_layout). One launch for all of them, on the GPU to avoid a CPU->GPU sync point.
+__global__ void
+init_build_reductions(vec3* total_lower, vec3* total_upper, uint32_t* max_group, uint32_t max_group_init)
+{
+    // a launch always starts a whole block of threads; one of them writes
+    if (threadIdx.x == 0) {
+        total_lower[0] = vec3(FLT_MAX);
+        total_upper[0] = vec3(-FLT_MAX);
+        max_group[0] = max_group_init;
+    }
+}
+
 // compute inverse edge length, this is just done on the GPU to avoid a CPU->GPU sync point
 __global__ void compute_total_inv_edges(const vec3* total_lower, const vec3* total_upper, vec3* total_inv_edges)
 {
@@ -577,6 +590,12 @@ bool LinearBVHBuilderGPU::build(
         || (bvh.max_nodes > 0 && (!range_lefts || !range_rights || !num_children)))
         return false;
 
+    // The sort key layout is sized from max_group (see lbvh_key_layout). The fixed layout, with or without groups,
+    // keeps a full 32-bit group id field and 10 Morton bits per axis. The adaptive layout gives the Morton code
+    // every bit the group ids do not need: all of them without groups, where the group id is always 0, and
+    // otherwise what is left above the largest group id, which is reduced on the device below.
+    const uint32_t max_group_init = bvh.adaptive_world_id_width ? 0u : 0xFFFFFFFFu;
+
     // if total bounds supplied by the host then we just
     // compute our edge length and upload it to the GPU directly
     if (total_bounds) {
@@ -589,19 +608,11 @@ bool LinearBVHBuilderGPU::build(
         wp_memcpy_h2d(WP_CURRENT_CONTEXT, total_lower, &total_bounds->lower[0], sizeof(vec3));
         wp_memcpy_h2d(WP_CURRENT_CONTEXT, total_upper, &total_bounds->upper[0], sizeof(vec3));
         wp_memcpy_h2d(WP_CURRENT_CONTEXT, total_inv_edges, &inv_edges[0], sizeof(vec3));
+        wp_launch_device(WP_CURRENT_CONTEXT, memset_kernel, 1, ((int*)max_group, static_cast<int>(max_group_init), 1));
     } else {
-        // IEEE-754 bit patterns for ± FLT_MAX
-        constexpr int FLT_MAX_BITS = 0x7f7fffff;
-        constexpr int NEG_FLT_MAX_BITS = 0xff7fffff;
-
-        // total_lower := ( +FLT_MAX, +FLT_MAX, +FLT_MAX )
+        // total_lower := +FLT_MAX, total_upper := -FLT_MAX, max_group := its start value
         wp_launch_device(
-            WP_CURRENT_CONTEXT, memset_kernel, sizeof(vec3) / 4, ((int*)total_lower, FLT_MAX_BITS, sizeof(vec3) / 4)
-        );
-
-        // total_upper := ( -FLT_MAX, -FLT_MAX, -FLT_MAX )
-        wp_launch_device(
-            WP_CURRENT_CONTEXT, memset_kernel, sizeof(vec3) / 4, ((int*)total_upper, NEG_FLT_MAX_BITS, sizeof(vec3) / 4)
+            WP_CURRENT_CONTEXT, init_build_reductions, 1, (total_lower, total_upper, max_group, max_group_init)
         );
 
         // compute the total bounds on the GPU
@@ -614,16 +625,8 @@ bool LinearBVHBuilderGPU::build(
         wp_launch_device(WP_CURRENT_CONTEXT, compute_total_inv_edges, 1, (total_lower, total_upper, total_inv_edges));
     }
 
-    // pick the sort key layout: the Morton code gets every bit the group ids do not need (see lbvh_key_layout)
-    if (!bvh.adaptive_world_id_width) {
-        // fixed layout, with or without groups: a full 32-bit group id field and 10 Morton bits per axis
-        wp_launch_device(WP_CURRENT_CONTEXT, memset_kernel, 1, ((int*)max_group, -1, 1));
-    } else if (item_groups) {
-        wp_launch_device(WP_CURRENT_CONTEXT, memset_kernel, 1, ((int*)max_group, 0, 1));
+    if (item_groups && bvh.adaptive_world_id_width) {
         wp_launch_device(WP_CURRENT_CONTEXT, compute_max_group, num_items, (item_groups, max_group, num_items));
-    } else {
-        // no groups: the group id is always 0, so the Morton code gets the whole key
-        wp_launch_device(WP_CURRENT_CONTEXT, memset_kernel, 1, ((int*)max_group, 0, 1));
     }
 
     // assign Morton code based on the centroid of each item, combined with its group id into the 64-bit sort key
