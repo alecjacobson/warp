@@ -1429,6 +1429,37 @@ def test_lbvh_fixed_key_layout_without_groups(test, device):
     test.assertLess(work[True] * 4, work[False])
 
 
+def test_lbvh_morton_width_follows_item_size(test, device):
+    """Use no more Morton bits than it takes to tell the smallest items apart."""
+    rng = np.random.default_rng(3)
+    count = 4000
+    # boxes of 2 cm in a 1 m cube, each followed, later in the input, by a copy moved 0.2 mm towards the origin: a
+    # pair shares a cell of the 10-bit Morton grid, which keeps it in input order, while finer codes put the copy
+    # first. The boxes are 20 cells wide, so 10 bits are all this scene needs.
+    first = rng.random((count, 3)).astype(np.float32)
+    lowers_np = np.vstack([first, first - np.float32(2.0e-4)])
+    uppers_np = lowers_np + np.float32(2.0e-2)
+
+    def node_arrays(lowers_np, uppers_np, adaptive):
+        lowers = wp.array(lowers_np, dtype=wp.vec3, device=device)
+        uppers = wp.array(uppers_np, dtype=wp.vec3, device=device)
+        bvh = wp.Bvh(lowers, uppers, constructor="lbvh", leaf_size=1, adaptive_world_id_width=adaptive)
+        _, node_lowers, node_uppers = _device_bvh_nodes(bvh)
+        return node_lowers, node_uppers
+
+    fixed = node_arrays(lowers_np, uppers_np, False)
+    adaptive = node_arrays(lowers_np, uppers_np, True)
+    assert_np_equal(adaptive[0], fixed[0])
+    assert_np_equal(adaptive[1], fixed[1])
+
+    # one box of a micrometer makes the scene need fine codes, which order the pairs by position
+    lowers_np = np.vstack([lowers_np, [[0.5, 0.5, 0.5]]]).astype(np.float32)
+    uppers_np = np.vstack([uppers_np, [[0.500001, 0.500001, 0.500001]]]).astype(np.float32)
+    fixed = node_arrays(lowers_np, uppers_np, False)
+    adaptive = node_arrays(lowers_np, uppers_np, True)
+    test.assertFalse(np.array_equal(adaptive[0], fixed[0]) and np.array_equal(adaptive[1], fixed[1]))
+
+
 def test_lbvh_adaptive_world_id_width_flag(test, device):
     """Both key layouts give correct query results, with and without groups."""
     rng = np.random.default_rng(11)
@@ -1608,6 +1639,12 @@ add_function_test(
     TestBvh,
     "test_lbvh_fixed_key_layout_without_groups",
     test_lbvh_fixed_key_layout_without_groups,
+    devices=cuda_devices,
+)
+add_function_test(
+    TestBvh,
+    "test_lbvh_morton_width_follows_item_size",
+    test_lbvh_morton_width_follows_item_size,
     devices=cuda_devices,
 )
 add_function_test(TestBvh, "test_tile_bvh_query_aabb", test_tile_bvh_query, devices=devices)

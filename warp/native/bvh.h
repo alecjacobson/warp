@@ -332,7 +332,8 @@ CUDA_CALLABLE inline uint64_t morton3_64(float x, float y, float z, int bits)
 
 // Layout of the 64-bit LBVH sort key: the Morton code occupies the low 3 * morton_bits bits, the group id (if any)
 // the bits above it, so the sort order is group-major. The group id field is sized from the largest group id
-// (as uint32_t, 0 when the tree has no groups) and the Morton code gets all the remaining bits, 10 to 21 per axis.
+// (as uint32_t, 0 when the tree has no groups), which leaves the Morton code 10 to 21 bits per axis; this function
+// returns the layout that gives it all of them, and lbvh_morton_bits_for_item_size says how many a scene needs.
 // A tree with 0xFFFFFFFF as its largest group id keeps the 32-bit group field, hence 10 bits per axis.
 struct LBVHKeyLayout {
     int morton_bits;
@@ -354,6 +355,17 @@ CUDA_CALLABLE inline LBVHKeyLayout lbvh_key_layout(uint32_t max_group)
     layout.morton_bits = morton_bits;
     layout.group_shift = 3 * morton_bits;
     return layout;
+}
+
+// Morton bits per axis, from 10 to 21, at which a cell of the Morton grid is no larger than the smallest item,
+// measured by the longest edge of its bounds. Coarser cells give the small items of a scene that mixes very
+// different scales one code; finer cells tell no more items apart and only give the sort wider keys to work on.
+CUDA_CALLABLE inline int lbvh_morton_bits_for_item_size(float scene_extent, float min_item_size)
+{
+    int bits = 10;
+    while (bits < 21 && scene_extent > min_item_size * float(1 << bits))
+        bits++;
+    return bits;
 }
 
 // making the class accessible from python

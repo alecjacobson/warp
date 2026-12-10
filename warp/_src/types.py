@@ -7020,11 +7020,13 @@ class Bvh:
               performant. This is an intrinsic parameter which does not impact the return value of the query method.
             adaptive_world_id_width: Only used by the ``"lbvh"`` constructor on CUDA. The LBVH sorts primitives by a
               64-bit key that holds the group id above a Morton code of the primitive's centroid. When ``True``
-              (the default), the group id field is sized from the largest group id and the Morton code gets all
-              the remaining bits: 21 bits per axis without groups, 18 bits per axis with up to 1024 groups, and
-              never fewer than 10. When ``False``, the group id keeps a 32-bit field and the Morton code 10 bits
-              per axis, as in Warp 1.18 and earlier. Finer Morton codes matter for meshes that mix very different
-              scales, where many primitives would otherwise share one code and the tree would degrade.
+              (the default), the group id field is sized from the largest group id, and the Morton code takes as
+              many of the remaining bits as it needs for a cell of its grid to be no larger than the smallest
+              primitive: between 10 and 21 bits per axis without groups, and at most 18 with 1024 groups. When
+              ``False``, the group id keeps a 32-bit field and the Morton code 10 bits per axis, as in Warp 1.18
+              and earlier. Finer Morton codes matter for scenes that mix very different scales, where many
+              primitives would otherwise share one code and the tree would degrade; a scene of a single scale
+              keeps 10 bits, because more would only slow the build down.
 
         Note:
             **Explanation of BVH constructors:**
@@ -7341,7 +7343,7 @@ class Mesh:
             groups: Optional array of triangle group indices of data type :class:`warp.int32`.
               Should be a 1D array with shape ``(num_tris)``.
             adaptive_world_id_width: Size the group id field of the LBVH sort key from the largest group id and
-              give the remaining bits to the Morton code (see the docstring of :class:`Bvh`). ``True`` by default;
+              the Morton code from the smallest triangle (see the docstring of :class:`Bvh`). ``True`` by default;
               ``False`` keeps the 32-bit group id field and 10-bit Morton codes of Warp 1.18 and earlier.
 
         Raises:
