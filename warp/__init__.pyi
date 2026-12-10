@@ -12027,6 +12027,66 @@ def tile_cholesky_inplace(
             Must be a compile-time constant."""
     ...
 
+def tile_cholesky_ex(
+    A: Tile[Float, tuple[int, int]],
+    fill_mode: str = "lower",
+) -> tuple[Tile[Float, tuple[int, int]], Tile[int32, tuple[int]]]:
+    """Factor a symmetric tile and return its factor and numerical status.
+
+    Match :func:`~warp.tile_cholesky` for finite positive-definite input, without
+    modifying ``A``. Only the selected triangle is read. Support ``float32`` and
+    ``float64`` on CPU and CUDA, using the same backend selection as that function.
+    No pivot regularization or host synchronization is performed.
+
+    Every thread in the block must call this cooperative operation. Check the
+    returned status before using the factor: factor contents are unspecified on
+    failure. The status does not estimate conditioning or certify numerical rank.
+    This checked variant is forward-only. Disable backward generation on the
+    calling kernel or module; otherwise compilation raises an error. The existing
+    :func:`~warp.tile_cholesky` remains available for differentiable SPD inputs.
+
+    Args:
+        A: A square tile with ``shape=(N, N)`` and positive ``N``.
+        fill_mode: ``"lower"`` for ``A = L @ L^T``, or ``"upper"`` for ``A = U^T @ U``.
+            Must be a compile-time constant.
+
+    Returns:
+        A tuple ``(factor, info)`` in shared storage. ``factor`` is triangular,
+        with the opposite triangle zero on success. ``info`` is an ``int32`` tile
+        with ``shape=(1,)``, overwritten for each invocation: zero means success;
+        ``-1`` means a nonfinite entry in the consumed input triangle; a positive
+        value ``i`` identifies the first failing pivot reported by the backend,
+        or the first invalid output diagonal if the backend reported success.
+        The pivot is numbered from one. Failure includes nonpositive pivots and
+        nonfinite factor arithmetic; no failed factor may be used for a solve."""
+    ...
+
+def tile_cholesky_inplace_ex(
+    A: Tile[Float, tuple[int, int]],
+    fill_mode: str = "lower",
+    zero_opposite: bool | _builtins.bool = True,
+) -> Tile[int32, tuple[int]]:
+    """Factor a symmetric tile in place and return its numerical status.
+
+    Match :func:`~warp.tile_cholesky_inplace` on finite positive-definite input.
+    Failure, backend, synchronization and forward-only differentiation contracts
+    match :func:`~warp.tile_cholesky_ex`. Every block thread must participate.
+    Contents of ``A`` are unspecified on failure; check status before using them.
+
+    Args:
+        A: A square ``float32`` or ``float64`` tile with positive order, overwritten by its factor.
+        fill_mode: ``"lower"`` or ``"upper"``; only that input triangle is read.
+            Must be a compile-time constant.
+        zero_opposite: Whether to zero the opposite triangle on success. If false,
+            that triangle is preserved. Must be a compile-time constant.
+
+    Returns:
+        An ``int32`` tile of shape ``(1,)``, overwritten for each call. Zero means
+        success, ``-1`` indicates nonfinite input, and a positive value identifies
+        a failing pivot numbered from one, as in :func:`~warp.tile_cholesky_ex`.
+        No regularization is applied; the status is not a condition estimate."""
+    ...
+
 def tile_cholesky_solve(
     L: Tile[Float, tuple[int, int]],
     y: Tile[Float, tuple[int, ...]],
