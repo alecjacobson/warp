@@ -121,6 +121,25 @@ def grad_custom_square(x: float) -> float:
 
 
 @wp.func
+def tile_square_sum(x: float) -> float:
+    """Sum the squares of a shared tile that holds x in every element."""
+    t = wp.tile_ones(shape=(16, 16), dtype=float, storage="shared") * x
+    return wp.tile_sum(t * t)[0]
+
+
+@wp.func
+def nested_tile_square_sum(x: float) -> float:
+    """Call tile_square_sum() from a function that owns no tile."""
+    return tile_square_sum(x) + 1.0
+
+
+@wp.func
+def grad_nested_tile_square_sum(x: float) -> float:
+    """Differentiate nested_tile_square_sum() explicitly; its adjoint runs the adjoint of the tile function."""
+    return wp.grad(nested_tile_square_sum)(x)
+
+
+@wp.func
 def scale_add(x: float, y: float) -> float:
     """Return 2x + sin(y), a two-scalar fixture whose arguments can each be shared or per-invocation."""
     return x * 2.0 + wp.sin(y)
@@ -445,6 +464,20 @@ class TestCutileHelpers(unittest.TestCase):
         self.assertEqual(sorted(wpct.__all__), public)
         # the API reference documents every non-underscore name, so nothing else may leak
         self.assertEqual(sorted(n for n in dir(wpct) if not n.startswith("_")), public)
+
+    def test_foreign_codegen_sizes_grad_call(self):
+        """Count the adjoint frame of a ``wp.grad()`` target in a foreign function's shared memory."""
+
+        def required_shared(func):
+            # as _plan_foreign() reads it: the total belongs to the standalone build of the function
+            with warp._src.codegen._codegen_lock:
+                _cutile._codegen_warp_source(func, 64)
+                return func.adj.get_total_required_shared()
+
+        tile_bytes = required_shared(tile_square_sum)
+        self.assertGreaterEqual(tile_bytes, 16 * 16 * 4)
+        # the adjoint of the tile function holds its tile and the gradient of that tile
+        self.assertEqual(required_shared(grad_nested_tile_square_sum), 2 * tile_bytes)
 
     def test_bvh_stack_depth_matches_header(self):
         """Keep the scratch slab's per-thread depth equal to BVH_QUERY_STACK_SIZE in bvh.h."""

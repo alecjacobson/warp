@@ -509,6 +509,10 @@ def _codegen_warp_source(func, num_threads: int) -> str:
     saved = [(adj.used_by_backward_kernel, adj.force_adjoint_codegen) for adj in adjoints]
     try:
         builder._propagate_used_by_backward_kernel()
+        # as ModuleBuilder.build() does: resolve the shared memory that the adjoints
+        # reached through wp.grad() need. The totals live on the adjoints of this
+        # build, where the caller reads the function's requirement afterwards.
+        builder._propagate_backward_shared_memory()
         return builder.codegen("cuda")
     finally:
         for adj, (used, forced) in zip(adjoints, saved, strict=True):
