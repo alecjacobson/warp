@@ -799,6 +799,65 @@ def test_tile_grad_call_in_replay_reserves_shared_memory(test, device):
     test.assertEqual(grad, float(BLOCK_DIM))
 
 
+def test_tile_grad_call_reuses_builtin_workspace(test, device):
+    """Run a ``wp.grad()`` call in the shared memory that the built-in of its target already reserves."""
+    FFT_SIZE = 256
+    BLOCK_DIM = 64
+
+    # the transform of a constant signal has all its energy in the first bin
+    @wp.func
+    def spectrum_sum(x: float):
+        t = wp.tile_ones(shape=(1, FFT_SIZE), dtype=wp.vec2f) * x
+        wp.tile_fft(t)
+        return wp.tile_sum(t)[0][0]
+
+    module = "test_tile_grad_call_reuses_builtin_workspace"
+
+    @wp.kernel(module=module, enable_backward=False)
+    def call(x: wp.array[float], out: wp.array[float]):
+        out[0] = spectrum_sum(x[0])
+
+    # The adjoint of spectrum_sum() replays the transform, which releases its workspace before the
+    # adjoint of the transform takes the same amount. The transformed tile lives in registers, so
+    # every lane of the block holds its own part of the gradient.
+    @wp.kernel(module=module, enable_backward=False)
+    def call_and_grad(x: wp.array[float], out: wp.array[float]):
+        out[0] = spectrum_sum(x[0])
+        out[1] += wp.grad(spectrum_sum)(x[0])
+
+    @wp.kernel(module=module)
+    def differentiated(x: wp.array[float], out: wp.array[float]):
+        out[0] = spectrum_sum(x[0])
+
+    # the gradient that a tape accumulates over the lanes of the block
+    x_tape = wp.array([0.5], dtype=float, device=device, requires_grad=True)
+    out_tape = wp.zeros(2, dtype=float, device=device, requires_grad=True)
+    with wp.Tape() as tape:
+        wp.launch_tiled(
+            differentiated, dim=[1], inputs=[x_tape], outputs=[out_tape], block_dim=BLOCK_DIM, device=device
+        )
+    tape.backward(grads={out_tape: wp.ones_like(out_tape)})
+    tape_grad = x_tape.grad.numpy()[0]
+    test.assertGreater(tape_grad, 0.0)
+
+    x = wp.array([0.5], dtype=float, device=device)
+    out = wp.zeros(2, dtype=float, device=device)
+
+    def launch(kernel):
+        out.zero_()
+        wp.launch_tiled(kernel, dim=[1], inputs=[x], outputs=[out], block_dim=BLOCK_DIM, device=device)
+        return kernel.module.load(device, BLOCK_DIM).get_kernel_hooks(kernel)
+
+    call_bytes = launch(call).forward_smem_bytes
+    np.testing.assert_allclose(out.numpy(), [0.5 * FFT_SIZE, 0.0], rtol=1.0e-5)
+    test.assertGreaterEqual(call_bytes, FFT_SIZE * 8)
+
+    hooks = launch(call_and_grad)
+    np.testing.assert_allclose(out.numpy(), [0.5 * FFT_SIZE, tape_grad], rtol=1.0e-5)
+    # the adjoint adds the gradient of the one-element tile that tile_sum() returns, and no second workspace
+    test.assertLess(hooks.forward_smem_bytes, call_bytes + FFT_SIZE * 8)
+
+
 def round_up(a, b):
     return b * ((a + b - 1) // b)
 
@@ -1606,6 +1665,24 @@ class TestTileSharedMemoryMessages(unittest.TestCase):
         self.assertIsNone(_smem_shortfall_clause(block_dim=64, requested=101120, static=256, device_max=101376))
 
 
+def _cuda_smem_bytes(module, **options):
+    """Return functions that give the shared-memory bytes CUDA code generation reserves for a kernel.
+
+    The first is for the kernel's forward launch, the second for its backward launch. They read the
+    metadata of ``module`` at ``block_dim=64``, which needs no device.
+    """
+    options = module.resolve_options(wp.config) | {"block_dim": 64} | options
+    meta = warp_context.ModuleBuilder(module, options, target="cuda").build_meta()
+
+    def forward_bytes(kernel):
+        return meta[warp_codegen.cuda_kernel_forward_name(kernel) + "_smem_bytes"]
+
+    def backward_bytes(kernel):
+        return meta[warp_codegen.cuda_kernel_backward_name(kernel) + "_smem_bytes"]
+
+    return forward_bytes, backward_bytes
+
+
 class TestTileSharedMemorySizing(unittest.TestCase):
     """Shared-memory sizing of a module, independent of any device."""
 
@@ -1666,40 +1743,28 @@ class TestTileSharedMemorySizing(unittest.TestCase):
         def adj_leaf(x: float, adj_ret: float):
             wp.adjoint[x] += wp.grad(outer)(x) * adj_ret
 
-        # An argument-free function with no wp.grad() call below it keeps its reverse frame.
-        @wp.func
-        def two_tiles():
-            a = wp.tile_ones(shape=(DIM, DIM), dtype=float, storage="shared")
-            b = wp.tile_ones(shape=(DIM, DIM), dtype=float, storage="shared") * 2.0
-            return a + b
-
         module_name = "test_sizing_skips_adjoint_below_argument_free_call"
 
-        @wp.kernel(module=module_name)
-        def evaluate(x: wp.array[float], out: wp.array[float]):
+        @wp.kernel(module=module_name, enable_backward=False)
+        def call(x: wp.array[float], out: wp.array[float]):
             out[0] = outer(x[0])
 
+        @wp.kernel(module=module_name, enable_backward=False)
+        def call_and_grad(x: wp.array[float], out: wp.array[float]):
+            out[0] = outer(x[0]) + wp.grad(outer)(x[0])
+
         @wp.kernel(module=module_name)
-        def store(out: wp.array2d[float]):
-            wp.tile_store(out, two_tiles())
+        def differentiated(x: wp.array[float], out: wp.array[float]):
+            out[0] = outer(x[0])
 
-        module = evaluate.module
-        options = module.resolve_options(wp.config) | {"block_dim": 64}
-        meta = warp_context.ModuleBuilder(module, options, target="cuda").build_meta()
-
-        def forward_bytes(kernel):
-            return meta[warp_codegen.cuda_kernel_forward_name(kernel) + "_smem_bytes"]
-
-        def backward_bytes(kernel):
-            return meta[warp_codegen.cuda_kernel_backward_name(kernel) + "_smem_bytes"]
+        forward_bytes, backward_bytes = _cuda_smem_bytes(call.module)
 
         # the adjoint of outer() holds its tile and the gradient of that tile
-        tile_bytes = forward_bytes(evaluate)
+        tile_bytes = forward_bytes(call)
         self.assertGreaterEqual(tile_bytes, DIM * DIM * 4)
-        self.assertEqual(backward_bytes(evaluate), 2 * tile_bytes)
-
-        self.assertGreaterEqual(forward_bytes(store), 2 * DIM * DIM * 4)
-        self.assertEqual(backward_bytes(store), 2 * forward_bytes(store))
+        self.assertEqual(forward_bytes(call_and_grad), 2 * tile_bytes)
+        # a backward kernel reserves an upper bound, which counts reverse frames that do not run
+        self.assertGreaterEqual(backward_bytes(differentiated), 2 * tile_bytes)
 
     def test_sizing_skips_reverse_call_of_loop_condition(self):
         """Size a module whose custom gradient differentiates a function that calls it in a loop condition."""
@@ -1723,18 +1788,102 @@ class TestTileSharedMemorySizing(unittest.TestCase):
         def adj_condition(x: float, adj_ret: float):
             wp.adjoint[x] += wp.grad(outer)(x) * adj_ret
 
-        @wp.kernel(module="unique")
-        def evaluate(x: wp.array[float], out: wp.array[float]):
+        module_name = "test_sizing_skips_reverse_call_of_loop_condition"
+
+        @wp.kernel(module=module_name, enable_backward=False)
+        def call(x: wp.array[float], out: wp.array[float]):
             out[0] = outer(x[0])
 
-        module = evaluate.module
-        options = module.resolve_options(wp.config) | {"block_dim": 64}
-        meta = warp_context.ModuleBuilder(module, options, target="cuda").build_meta()
+        @wp.kernel(module=module_name, enable_backward=False)
+        def call_and_grad(x: wp.array[float], out: wp.array[float]):
+            out[0] = outer(x[0]) + wp.grad(outer)(x[0])
+
+        @wp.kernel(module=module_name)
+        def differentiated(x: wp.array[float], out: wp.array[float]):
+            out[0] = outer(x[0])
+
+        forward_bytes, backward_bytes = _cuda_smem_bytes(call.module)
 
         # the adjoint of outer() holds its tile and the gradient of that tile
-        tile_bytes = meta[warp_codegen.cuda_kernel_forward_name(evaluate) + "_smem_bytes"]
+        tile_bytes = forward_bytes(call)
         self.assertGreaterEqual(tile_bytes, DIM * DIM * 4)
-        self.assertEqual(meta[warp_codegen.cuda_kernel_backward_name(evaluate) + "_smem_bytes"], 2 * tile_bytes)
+        self.assertEqual(forward_bytes(call_and_grad), 2 * tile_bytes)
+        # a backward kernel reserves an upper bound, which counts reverse frames that do not run
+        self.assertGreaterEqual(backward_bytes(differentiated), 2 * tile_bytes)
+
+    def test_sizing_skips_unexecuted_adjoint_in_grad_call(self):
+        """Reserve nothing for the adjoint of an argument-free helper below a ``wp.grad()`` target."""
+        SIZE = 64
+
+        @wp.func
+        def tile_total():
+            tile = wp.tile_ones(shape=(SIZE,), dtype=float, storage="shared")
+            return wp.tile_sum(tile)[0]
+
+        @wp.func
+        def scaled(x: float):
+            return x * tile_total()
+
+        module_name = "test_sizing_skips_unexecuted_adjoint_in_grad_call"
+
+        @wp.kernel(module=module_name, enable_backward=False)
+        def call(out: wp.array[float]):
+            out[0] = scaled(2.0)
+
+        # The adjoint of scaled() replays tile_total(), which releases its tile, and emits no
+        # reverse call for it, because it takes no arguments.
+        @wp.kernel(module=module_name, enable_backward=False)
+        def call_and_grad(out: wp.array[float]):
+            out[0] = scaled(2.0)
+            out[1] = wp.grad(scaled)(2.0)
+
+        # A backward kernel reserves an upper bound, which counts the reverse frame of tile_total()
+        # although it does not run.
+        @wp.kernel(module=module_name)
+        def differentiated(out: wp.array[float]):
+            out[0] = scaled(2.0)
+
+        forward_bytes, backward_bytes = _cuda_smem_bytes(call.module)
+
+        tile_bytes = forward_bytes(call)
+        self.assertGreaterEqual(tile_bytes, SIZE * 4)
+        self.assertEqual(forward_bytes(call_and_grad), tile_bytes)
+        self.assertEqual(backward_bytes(differentiated), 2 * tile_bytes)
+
+    def test_sizing_counts_builtin_workspace_once_in_grad_call(self):
+        """Reserve the workspace of a built-in once for a ``wp.grad()`` call of the function that uses it."""
+        FFT_SIZE = 256
+
+        @wp.func
+        def transformed(x: float):
+            t = wp.tile_ones(shape=(1, FFT_SIZE), dtype=wp.vec2f) * x
+            wp.tile_fft(t)
+            return x * x
+
+        module_name = "test_sizing_counts_builtin_workspace_once_in_grad_call"
+
+        @wp.kernel(module=module_name, enable_backward=False)
+        def call(x: wp.array[float], out: wp.array[float]):
+            out[0] = transformed(x[0])
+
+        # The adjoint of transformed() replays the transform, which releases its workspace before
+        # the adjoint of the transform takes the same amount.
+        @wp.kernel(module=module_name, enable_backward=False)
+        def call_and_grad(x: wp.array[float], out: wp.array[float]):
+            out[0] = transformed(x[0]) + wp.grad(transformed)(x[0])
+
+        # a backward kernel reserves an upper bound of twice the workspace
+        @wp.kernel(module=module_name)
+        def differentiated(x: wp.array[float], out: wp.array[float]):
+            out[0] = transformed(x[0])
+
+        # without an architecture, the transform takes its workspace from shared memory on any machine
+        forward_bytes, backward_bytes = _cuda_smem_bytes(call.module, output_arch=None)
+
+        workspace_bytes = forward_bytes(call)
+        self.assertGreaterEqual(workspace_bytes, FFT_SIZE * 8)
+        self.assertEqual(forward_bytes(call_and_grad), workspace_bytes)
+        self.assertEqual(backward_bytes(differentiated), 2 * workspace_bytes)
 
     def test_sizing_counts_tile_stack_once_in_adjoint(self):
         """Reserve a tile stack once for the adjoint of the function that owns it."""
@@ -1761,18 +1910,13 @@ class TestTileSharedMemorySizing(unittest.TestCase):
         def differentiated(x: wp.array[float], out: wp.array[float]):
             out[0] = square(x[0])
 
-        module = call.module
-        options = module.resolve_options(wp.config) | {"block_dim": 64}
-        meta = warp_context.ModuleBuilder(module, options, target="cuda").build_meta()
-
-        def forward_bytes(kernel):
-            return meta[warp_codegen.cuda_kernel_forward_name(kernel) + "_smem_bytes"]
+        forward_bytes, backward_bytes = _cuda_smem_bytes(call.module)
 
         stack_bytes = forward_bytes(call)
         self.assertGreaterEqual(stack_bytes, capacity * 4)
         self.assertEqual(forward_bytes(call_and_grad), stack_bytes)
         self.assertEqual(forward_bytes(differentiated), stack_bytes)
-        self.assertEqual(meta[warp_codegen.cuda_kernel_backward_name(differentiated) + "_smem_bytes"], stack_bytes)
+        self.assertEqual(backward_bytes(differentiated), stack_bytes)
 
 
 devices = get_cuda_test_devices()
@@ -1860,6 +2004,12 @@ add_function_test(
     TestTileSharedMemory,
     "test_tile_grad_call_in_replay_reserves_shared_memory",
     test_tile_grad_call_in_replay_reserves_shared_memory,
+    devices=devices,
+)
+add_function_test(
+    TestTileSharedMemory,
+    "test_tile_grad_call_reuses_builtin_workspace",
+    test_tile_grad_call_reuses_builtin_workspace,
     devices=devices,
 )
 add_function_test(TestTileSharedMemory, "test_tile_shared_non_aligned", test_tile_shared_non_aligned, devices=devices)

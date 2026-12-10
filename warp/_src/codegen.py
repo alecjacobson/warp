@@ -2297,11 +2297,11 @@ class Adjoint:
         if callee.custom_grad_func is not None:
             # a custom gradient body is forward-emitted, with no gradient buffers of its own
             return callee.custom_grad_func.adj.get_total_required_shared(memo)
-        return callee.adj.get_total_required_shared_backward()
+        return callee.adj.get_adjoint_required_shared()
 
-    # backward counterpart of get_total_required_shared();
-    # callee frames come from ModuleBuilder._propagate_backward_shared_memory
-    def get_total_required_shared_backward(adj):
+    # returns the number of bytes that this function's own tile variables require in its reverse
+    # pass, excluding anything required by callees
+    def get_own_required_shared_backward(adj):
         # the reverse pass declares own tiles requires_grad, pairing each with an equal-sized gradient
         # buffer; a tile stack has no gradient buffer, so the reverse pass allocates it once
         own_shared = 0
@@ -2310,7 +2310,18 @@ class Adjoint:
                 own_shared += 2 * var.type.size_in_bytes()
             elif is_tile_stack(var.type):
                 own_shared += var.type.size_in_bytes()
-        return own_shared + adj.max_required_extra_shared_memory_backward
+        return own_shared
+
+    # backward counterpart of get_total_required_shared(): what a backward kernel reserves for
+    # this function's reverse pass; callee frames come from
+    # ModuleBuilder._propagate_backward_shared_memory
+    def get_total_required_shared_backward(adj):
+        return adj.get_own_required_shared_backward() + adj.max_required_extra_shared_memory_backward
+
+    # returns the number of bytes that this function's adjoint requires when a wp.grad() call runs
+    # it; callee frames come from ModuleBuilder._propagate_backward_shared_memory
+    def get_adjoint_required_shared(adj):
+        return adj.get_own_required_shared_backward() + adj.max_required_extra_shared_memory_adjoint
 
     @staticmethod
     def extract_function_source(func: Callable) -> tuple[str, int, ast.Module]:
@@ -2496,6 +2507,10 @@ class Adjoint:
 
         # backward-pass counterpart, resolved by ModuleBuilder._propagate_backward_shared_memory
         adj.max_required_extra_shared_memory_backward = 0
+
+        # counterpart for the adjoint that a wp.grad() call runs, resolved by the same pass: only
+        # what that adjoint executes, where the backward-pass estimate is an upper bound
+        adj.max_required_extra_shared_memory_adjoint = 0
 
         # recorded at call sites for ModuleBuilder's post-build propagation passes
         adj.called_user_functions = {}
