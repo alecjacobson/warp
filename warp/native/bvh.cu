@@ -615,12 +615,15 @@ bool LinearBVHBuilderGPU::build(
     }
 
     // pick the sort key layout: the Morton code gets every bit the group ids do not need (see lbvh_key_layout)
-    if (item_groups && bvh.adaptive_world_id_width) {
+    if (!bvh.adaptive_world_id_width) {
+        // fixed layout, with or without groups: a full 32-bit group id field and 10 Morton bits per axis
+        wp_launch_device(WP_CURRENT_CONTEXT, memset_kernel, 1, ((int*)max_group, -1, 1));
+    } else if (item_groups) {
         wp_launch_device(WP_CURRENT_CONTEXT, memset_kernel, 1, ((int*)max_group, 0, 1));
         wp_launch_device(WP_CURRENT_CONTEXT, compute_max_group, num_items, (item_groups, max_group, num_items));
     } else {
-        // no groups: the group id is always 0; fixed width: keep the full 32-bit group id field
-        wp_launch_device(WP_CURRENT_CONTEXT, memset_kernel, 1, ((int*)max_group, item_groups ? -1 : 0, 1));
+        // no groups: the group id is always 0, so the Morton code gets the whole key
+        wp_launch_device(WP_CURRENT_CONTEXT, memset_kernel, 1, ((int*)max_group, 0, 1));
     }
 
     // assign Morton code based on the centroid of each item, combined with its group id into the 64-bit sort key

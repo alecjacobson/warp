@@ -53,21 +53,28 @@ class _DeviceBvhHeader(ctypes.Structure):
     ]
 
 
-def _device_bvh_tree_stats(bvh, root=None):
-    """Return (max depth, max leaf size) of the part of a CUDA BVH that a query starting at ``root`` can reach."""
+def _device_bvh_nodes(bvh):
+    """Return (root, node lowers, node uppers) of a CUDA BVH, the node halves as host arrays of four uint32 each."""
     device = bvh.device
 
     def read(ptr, count, dtype):
         return wp.array(ptr=int(ptr), shape=int(count), dtype=dtype, device=device, copy=False).numpy()
 
     header = _DeviceBvhHeader.from_buffer_copy(read(bvh.id, ctypes.sizeof(_DeviceBvhHeader), wp.uint8).tobytes())
+    root = int(read(header.root, 1, wp.int32)[0])
+    lowers = read(header.node_lowers, header.max_nodes * 4, wp.uint32).reshape(-1, 4)
+    uppers = read(header.node_uppers, header.max_nodes * 4, wp.uint32).reshape(-1, 4)
+    return root, lowers, uppers
+
+
+def _device_bvh_tree_stats(bvh, root=None):
+    """Return (max depth, max leaf size) of the part of a CUDA BVH that a query starting at ``root`` can reach."""
+    global_root, lowers, uppers = _device_bvh_nodes(bvh)
     if root is None:
-        root = int(read(header.root, 1, wp.int32)[0])
-    lowers = read(header.node_lowers, header.max_nodes * 4, wp.uint32).reshape(-1, 4)[:, 3]
-    uppers = read(header.node_uppers, header.max_nodes * 4, wp.uint32).reshape(-1, 4)[:, 3]
-    is_leaf = (lowers >> 31).astype(bool)
-    left = (lowers & 0x7FFFFFFF).astype(np.int64)
-    right = (uppers & 0x7FFFFFFF).astype(np.int64)
+        root = global_root
+    is_leaf = (lowers[:, 3] >> 31).astype(bool)
+    left = (lowers[:, 3] & 0x7FFFFFFF).astype(np.int64)
+    right = (uppers[:, 3] & 0x7FFFFFFF).astype(np.int64)
 
     frontier = np.array([root], dtype=np.int64)
     depth = 0
@@ -82,6 +89,27 @@ def _device_bvh_tree_stats(bvh, root=None):
         frontier = np.concatenate([left[inner], right[inner]])
         depth += 1
     return max_depth, max_leaf_size
+
+
+def _device_bvh_query_work(bvh, query_lower, query_upper):
+    """Return the number of nodes of a CUDA BVH that an AABB query for the given box has to test."""
+    root, lowers, uppers = _device_bvh_nodes(bvh)
+    is_leaf = (lowers[:, 3] >> 31).astype(bool)
+    left = (lowers[:, 3] & 0x7FFFFFFF).astype(np.int64)
+    right = (uppers[:, 3] & 0x7FFFFFFF).astype(np.int64)
+    node_lower = lowers[:, :3].view(np.float32)
+    node_upper = uppers[:, :3].view(np.float32)
+
+    frontier = np.array([root], dtype=np.int64)
+    tested = 0
+    while frontier.size:
+        tested += frontier.size
+        overlap = np.all(node_lower[frontier] <= query_upper, axis=1) & np.all(
+            node_upper[frontier] >= query_lower, axis=1
+        )
+        inner = frontier[overlap & ~is_leaf[frontier]]
+        frontier = np.concatenate([left[inner], right[inner]])
+    return tested
 
 
 @wp.kernel
@@ -1359,6 +1387,48 @@ def test_lbvh_mixed_scale_resolution(test, device):
     assert_np_equal(bounds_intersected.numpy().astype(bool), expected)
 
 
+def test_lbvh_fixed_key_layout_without_groups(test, device):
+    """Keep 10-bit Morton codes for a tree without groups when adaptive_world_id_width is off."""
+    rng = np.random.default_rng(7)
+    num_small = 20000
+    # 20k boxes of 10 micrometers inside a 1 mm cube, and two 24 m boxes around them: a cell of the 10-bit Morton
+    # grid is far larger than the cube, so the fixed layout gives every small box the same code
+    small_lowers = rng.random((num_small, 3)).astype(np.float32) * 1.0e-3
+    small_uppers = small_lowers + np.float32(1.0e-5)
+    big_lowers = np.array([[-12.0, -4.5, -2.0], [-12.0, -4.5, 1.9]], dtype=np.float32)
+    big_uppers = np.array([[12.0, 4.5, -1.9], [12.0, 4.5, 2.0]], dtype=np.float32)
+    lowers_np = np.vstack([small_lowers, big_lowers])
+    uppers_np = np.vstack([small_uppers, big_uppers])
+    lowers = wp.array(lowers_np, dtype=wp.vec3, device=device)
+    uppers = wp.array(uppers_np, dtype=wp.vec3, device=device)
+
+    query_lower = np.array([0.25e-3, 0.25e-3, 0.25e-3], dtype=np.float32)
+    query_upper = np.array([0.5e-3, 0.5e-3, 0.5e-3], dtype=np.float32)
+    expected = np.all(lowers_np <= query_upper, axis=1) & np.all(uppers_np >= query_lower, axis=1)
+
+    work = {}
+    for adaptive in (True, False):
+        with test.subTest(adaptive=adaptive):
+            bvh = wp.Bvh(lowers, uppers, constructor="lbvh", leaf_size=1, adaptive_world_id_width=adaptive)
+            work[adaptive] = _device_bvh_query_work(bvh, query_lower, query_upper)
+            bounds_intersected = wp.zeros(len(lowers_np), dtype=int, device=device)
+            wp.launch(
+                bvh_query_aabb,
+                dim=1,
+                inputs=[bvh.id, wp.vec3(*query_lower), wp.vec3(*query_upper), bounds_intersected],
+                device=device,
+            )
+            assert_np_equal(bounds_intersected.numpy().astype(bool), expected)
+            # an in-place rebuild keeps the layout
+            bvh.rebuild()
+            test.assertEqual(_device_bvh_query_work(bvh, query_lower, query_upper), work[adaptive])
+
+    # boxes that share one code are split by their position in the sorted order, which for equal codes is the
+    # input order: their subtree has no spatial order, and a small query has to test most of its nodes. With 21
+    # bits per axis the small boxes get distinct codes and the same query tests far fewer nodes.
+    test.assertLess(work[True] * 4, work[False])
+
+
 def test_lbvh_adaptive_world_id_width_flag(test, device):
     """Both key layouts give correct query results, with and without groups."""
     rng = np.random.default_rng(11)
@@ -1533,6 +1603,12 @@ add_function_test(TestBvh, "test_lbvh_equal_keys_balanced", test_lbvh_equal_keys
 add_function_test(TestBvh, "test_lbvh_mixed_scale_resolution", test_lbvh_mixed_scale_resolution, devices=cuda_devices)
 add_function_test(
     TestBvh, "test_lbvh_adaptive_world_id_width_flag", test_lbvh_adaptive_world_id_width_flag, devices=cuda_devices
+)
+add_function_test(
+    TestBvh,
+    "test_lbvh_fixed_key_layout_without_groups",
+    test_lbvh_fixed_key_layout_without_groups,
+    devices=cuda_devices,
 )
 add_function_test(TestBvh, "test_tile_bvh_query_aabb", test_tile_bvh_query, devices=devices)
 add_function_test(TestBvh, "test_tile_bvh_query_ray", test_tile_bvh_query_ray, devices=devices)
