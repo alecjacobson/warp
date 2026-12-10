@@ -784,6 +784,8 @@ Linear Algebra
 * :func:`tile_cholesky <warp._src.lang.tile_cholesky>`
 * :func:`tile_ldlt <warp._src.lang.tile_ldlt>`
 * :func:`tile_cholesky_inplace <warp._src.lang.tile_cholesky_inplace>`
+* :func:`tile_cholesky_ex <warp._src.lang.tile_cholesky_ex>`
+* :func:`tile_cholesky_inplace_ex <warp._src.lang.tile_cholesky_inplace_ex>`
 * :func:`tile_cholesky_solve <warp._src.lang.tile_cholesky_solve>`
 * :func:`tile_cholesky_solve_inplace <warp._src.lang.tile_cholesky_solve_inplace>`
 * :func:`tile_lower_solve <warp._src.lang.tile_lower_solve>`
