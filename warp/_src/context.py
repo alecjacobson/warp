@@ -3869,6 +3869,12 @@ class ModuleBuilder:
             prepare_forward_total(adj)
             return adj.get_total_required_shared(forward_totals)
 
+        def runs_reverse_call(adj, callee):
+            # Code generation records, block by block, the reverse calls that the finished reverse
+            # pass contains. A call without arguments emits none, and a loop keeps only the replay
+            # of the calls in its condition.
+            return (callee, True) in adj.blocks[0].reverse_calls
+
         reaches_grad_call = {}
 
         def can_reach_grad_call(adj):
@@ -3908,23 +3914,23 @@ class ModuleBuilder:
                     replay = forward_total(callee.custom_replay_func.adj)
                 else:
                     replay = forward_total(callee.adj)
-                if callee in adj.reverse_called_user_functions:
+                if runs_reverse_call(adj, callee):
                     if callee.custom_grad_func is None:
                         fold(callee.adj)
                         reverse = callee.adj.get_total_required_shared_backward()
                     else:
                         reverse = forward_total(callee.custom_grad_func.adj)
                 elif callee.custom_grad_func is None and not can_reach_grad_call(callee.adj):
-                    # No reverse call was emitted, so the callee's adjoint does not run here. Its
-                    # frame is counted all the same, as it was before wp.grad() targets were
-                    # sized, so that modules without wp.grad() calls keep their reservations.
+                    # The reverse pass has no reverse call, so the callee's adjoint does not run
+                    # here. Its frame is counted all the same, as it was before wp.grad() targets
+                    # were sized, so that modules without wp.grad() calls keep their reservations.
                     fold(callee.adj)
                     reverse = callee.adj.get_total_required_shared_backward()
                 else:
-                    # No reverse call was emitted, so neither the callee's adjoint nor its custom
-                    # gradient runs here. Following one anyway could report a cycle that execution
-                    # never takes: a wp.grad() call below an argument-free function may
-                    # differentiate this very caller.
+                    # The reverse pass has no reverse call, so neither the callee's adjoint nor its
+                    # custom gradient runs here. Following one anyway could report a cycle that
+                    # execution never takes: a wp.grad() call below an argument-free function, or
+                    # below a function called in a loop condition, may differentiate this very caller.
                     reverse = 0
                 # max: the replay frame pops before the reverse frame pushes, so the two never coexist
                 required = max(required, replay, reverse)

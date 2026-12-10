@@ -2500,9 +2500,6 @@ class Adjoint:
         # recorded at call sites for ModuleBuilder's post-build propagation passes
         adj.called_user_functions = {}
 
-        # the called functions whose adjoint this function's reverse statements can run
-        adj.reverse_called_user_functions = {}
-
         # targets of wp.grad() calls, whose adjoints this function's forward statements run
         adj.grad_called_user_functions = {}
 
@@ -3373,10 +3370,8 @@ class Adjoint:
 
             # if the argument is a function (and not a builtin), then build it recursively
             if isinstance(func_arg_var, warp._src.context.Function) and not func_arg_var.is_builtin():
-                # a function-valued argument is a call-graph edge too, in both passes:
-                # the callee decides whether it runs the argument's adjoint
+                # a function-valued argument is a call-graph edge too
                 adj.called_user_functions.setdefault(func_arg_var, None)
-                adj.reverse_called_user_functions.setdefault(func_arg_var, None)
                 if adj.used_by_backward_kernel:
                     func_arg_var.adj.used_by_backward_kernel = True
                 if adj.force_adjoint_codegen:
@@ -3475,10 +3470,6 @@ class Adjoint:
             adj.blocks[-1].reverse_calls.add((func, True))
 
         if requests_reverse and supports_native_adjoint:
-            if not func_is_builtin:
-                # record the reverse edge for shared-memory sizing: only an emitted reverse call
-                # runs the callee's adjoint, and a call without arguments emits none
-                adj.reverse_called_user_functions.setdefault(func, None)
             # Ref-param functions are not automatically differentiable and a silent skip would
             # produce wrong gradients, but used_by_backward_kernel is not known yet (callers may
             # still be built); ModuleBuilder rejects the recorded calls once it is final

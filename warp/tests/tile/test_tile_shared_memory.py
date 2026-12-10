@@ -1701,6 +1701,41 @@ class TestTileSharedMemorySizing(unittest.TestCase):
         self.assertGreaterEqual(forward_bytes(store), 2 * DIM * DIM * 4)
         self.assertEqual(backward_bytes(store), 2 * forward_bytes(store))
 
+    def test_sizing_skips_reverse_call_of_loop_condition(self):
+        """Size a module whose custom gradient differentiates a function that calls it in a loop condition."""
+        DIM = 16
+
+        @wp.func
+        def condition(x: float):
+            return x - 1.0
+
+        @wp.func
+        def outer(x: float):
+            t = wp.tile_ones(shape=(DIM, DIM), dtype=float, storage="shared") * x
+            while condition(x) > 0.0:
+                break
+            return wp.tile_sum(t)[0]
+
+        # The adjoint of outer() replays condition() to decide the loop again, but a loop keeps no
+        # reverse statements of its condition. This gradient never runs from there, and following
+        # it anyway would lead back to outer().
+        @wp.func_grad(condition)
+        def adj_condition(x: float, adj_ret: float):
+            wp.adjoint[x] += wp.grad(outer)(x) * adj_ret
+
+        @wp.kernel(module="unique")
+        def evaluate(x: wp.array[float], out: wp.array[float]):
+            out[0] = outer(x[0])
+
+        module = evaluate.module
+        options = module.resolve_options(wp.config) | {"block_dim": 64}
+        meta = warp_context.ModuleBuilder(module, options, target="cuda").build_meta()
+
+        # the adjoint of outer() holds its tile and the gradient of that tile
+        tile_bytes = meta[warp_codegen.cuda_kernel_forward_name(evaluate) + "_smem_bytes"]
+        self.assertGreaterEqual(tile_bytes, DIM * DIM * 4)
+        self.assertEqual(meta[warp_codegen.cuda_kernel_backward_name(evaluate) + "_smem_bytes"], 2 * tile_bytes)
+
     def test_sizing_counts_tile_stack_once_in_adjoint(self):
         """Reserve a tile stack once for the adjoint of the function that owns it."""
         capacity = 64
