@@ -801,6 +801,9 @@ def test_tile_grad_call_in_replay_reserves_shared_memory(test, device):
 
 def test_tile_grad_call_reuses_builtin_workspace(test, device):
     """Run a ``wp.grad()`` call in the shared memory that the built-in of its target already reserves."""
+    if wp.config.llvm_cuda and wp._src.context.runtime.core.wp_is_mathdx_enabled():
+        test.skipTest("The Clang CUDA backend cannot link MathDx code")
+
     FFT_SIZE = 256
     BLOCK_DIM = 64
 
