@@ -7417,6 +7417,11 @@ class Mesh:
             elif bvh_leaf_size < 1:
                 raise ValueError(f"bvh_leaf_size must be greater than or equal to 1, current value: {bvh_leaf_size}")
 
+        # one empty descriptor stands in for every optional array that is absent
+        empty_arg = array().__ctype__() if not velocities or self._triangle_neighbors is None else None
+        velocities_arg = velocities.__ctype__() if velocities else empty_arg
+        neighbors_arg = self._triangle_neighbors.__ctype__() if self._triangle_neighbors is not None else empty_arg
+
         if self.device.is_cpu:
             if bvh_constructor == BvhConstructor.LBVH:
                 log_warning(
@@ -7426,7 +7431,7 @@ class Mesh:
 
             self.id = self.runtime.core.wp_mesh_create_host(
                 points.__ctype__(),
-                velocities.__ctype__() if velocities else array().__ctype__(),
+                velocities_arg,
                 indices.__ctype__(),
                 len(points),
                 int(indices.size // 3),
@@ -7434,13 +7439,13 @@ class Mesh:
                 bvh_constructor,
                 ctypes.c_void_p(groups.ptr) if groups else ctypes.c_void_p(0),
                 bvh_leaf_size,
-                self._triangle_neighbors.__ctype__() if self._triangle_neighbors is not None else array().__ctype__(),
+                neighbors_arg,
             )
         else:
             self.id = self.runtime.core.wp_mesh_create_device(
                 self.device.context,
                 points.__ctype__(),
-                velocities.__ctype__() if velocities else array().__ctype__(),
+                velocities_arg,
                 indices.__ctype__(),
                 len(points),
                 int(indices.size // 3),
@@ -7448,7 +7453,7 @@ class Mesh:
                 bvh_constructor,
                 ctypes.c_void_p(groups.ptr) if groups else ctypes.c_void_p(0),
                 bvh_leaf_size,
-                self._triangle_neighbors.__ctype__() if self._triangle_neighbors is not None else array().__ctype__(),
+                neighbors_arg,
             )
 
         if not self.id:

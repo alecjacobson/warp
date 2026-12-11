@@ -2570,7 +2570,7 @@ Current limitations of API Capture:
 
 - Only :class:`wp.Mesh <warp.Mesh>` object handles are serialized.
   Mesh triangle adjacency is saved and restored when present, so queries using
-  :func:`wp.mesh_query_point_sign_normal_with_topology() <warp.geometry.mesh_query_point_sign_normal_with_topology>`
+  :func:`wp.geometry.mesh_query_point_sign_normal_with_topology() <warp.geometry.mesh_query_point_sign_normal_with_topology>`
   can replay after loading. Refits and assignments to mesh points or velocities
   inside the captured graph cannot be saved on either CPU or CUDA.
   Serialization of :class:`wp.Volume <warp.Volume>`, :class:`wp.Bvh <warp.Bvh>`, and
@@ -2748,6 +2748,10 @@ hit face and barycentric coordinates, which can be passed to
 For indexed manifold meshes, enable topology-based pseudonormal signing when
 constructing the mesh. The closest-point query then gathers only the faces
 incident to its selected face, edge, or vertex, without a geometric epsilon.
+Triangles that meet at a vertex must use the same vertex index. A mesh whose
+triangles each have their own copies of their vertices (a triangle soup) has no
+shared edges, and the query returns incorrect signs for it without a diagnostic.
+Weld coincident vertices before constructing such a mesh.
 Normals and corner angles are computed at query time. Consistent orientation
 and a closed, nonintersecting surface are required for inside/outside signs.
 Sliver triangles can still produce incorrect signs: floating-point cancellation
@@ -2768,7 +2772,7 @@ graph needs to be serialized.
 
     @wp.kernel
     def topology_sign_example(mesh_id: wp.handle, signs: wp.array[float]):
-        query = wp.mesh_query_point_sign_normal_with_topology(mesh_id, wp.vec3(0.1, 0.1, 0.1), 10.0)
+        query = wp.geometry.mesh_query_point_sign_normal_with_topology(mesh_id, wp.vec3(0.1, 0.1, 0.1), 10.0)
         if query.result:
             signs[0] = query.sign
 

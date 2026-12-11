@@ -32,11 +32,17 @@ def topology_query_kernel(
     closest: wp.array[wp.vec3],
 ):
     tid = wp.tid()
-    query = wp.mesh_query_point_sign_normal_with_topology(mesh, points[tid], radius)
+    query = wp.geometry.mesh_query_point_sign_normal_with_topology(mesh, points[tid], radius)
     valid[tid] = int(query.result)
     signs[tid] = query.sign
     if query.result:
         closest[tid] = wp.mesh_eval_position(mesh, query.face, query.u, query.v)
+
+
+@wp.kernel(module="unique", module_options={"mode": "debug", "enable_backward": False})
+def topology_query_debug_kernel(mesh: wp.handle, point: wp.vec3, valid: wp.array[int]):
+    query = wp.geometry.mesh_query_point_sign_normal_with_topology(mesh, point, 10.0)
+    valid[0] = int(query.result)
 
 
 @wp.kernel
@@ -53,7 +59,7 @@ def legacy_query_kernel(mesh: wp.handle, points: wp.array[wp.vec3], signs: wp.ar
 
 @wp.kernel
 def topology_gradient_kernel(mesh: wp.handle, point: wp.array[wp.vec3], weights: wp.array[float]):
-    query = wp.mesh_query_point_sign_normal_with_topology(mesh, point[0], 10.0)
+    query = wp.geometry.mesh_query_point_sign_normal_with_topology(mesh, point[0], 10.0)
     weights[0] = query.u + 2.0 * query.v
 
 
@@ -71,10 +77,12 @@ def pseudonormal_kernel(
     signs[tid] = wp.geometry.pseudonormal_test(points, indices, neighbors, faces[tid], bary[tid], offsets[tid])
 
 
-def assert_diagnostic(test, diagnostic, output):
-    """Check for a kernel diagnostic in captured output, except on Windows, where the capture is unreliable."""
-    if sys.platform != "win32":
-        test.assertIn(diagnostic, output)
+def assert_debug_only_message(test, message, output):
+    """Check that only kernels compiled in debug mode printed the query's ``message``."""
+    if wp.config.mode != "debug":
+        test.assertNotIn("mesh_query_point_sign_normal_with_topology", output)
+    elif sys.platform != "win32":  # the capture of kernel output is unreliable on Windows
+        test.assertIn(message, output)
 
 
 def make_tetrahedron(device):
@@ -92,6 +100,18 @@ def query_mesh(mesh, points, radius=10.0):
         topology_query_kernel, len(points), inputs=[mesh.id, points, radius, valid, signs, closest], device=mesh.device
     )
     return valid.numpy(), signs.numpy(), closest.numpy()
+
+
+def query_mesh_captured(mesh, points):
+    """Query the mesh and also return everything the query printed."""
+    capture = StdOutCapture()
+    capture.begin()
+    try:
+        results = query_mesh(mesh, points)
+        wp.synchronize_device(mesh.device)  # flush device output before the capture ends
+    finally:
+        output = capture.end()
+    return *results, output
 
 
 def test_topology_sign_tetrahedron(test, device):
@@ -251,36 +271,33 @@ def test_pseudonormal_precision(test, device):
     np.testing.assert_array_equal(output.numpy(), [-1.0, 1.0])
 
 
-def test_pseudonormal_double_diagnostics(test, device):
-    """Return double-precision NaNs with diagnostics for invalid pseudonormals."""
-    indices = wp.array([0, 1, 2], dtype=int, device=device)
-    for vertices, adjacency, diagnostic in (
-        ([[0, 0, 0], [1, 0, 0], [0, 1, 0]], [], "triangle_neighbors must have the same length as indices"),
-        ([[0, 0, 0], [1, 0, 0], [2, 0, 0]], [-1, -1, -1], "undefined pseudonormal"),
-    ):
-        signs = wp.empty(1, dtype=wp.float64, device=device)
-        capture = StdOutCapture()
-        capture.begin()
-        try:
+def test_pseudonormal_undefined(test, device):
+    """Return NaN in both precisions when no pseudonormal can be formed."""
+    for vector_type, scalar_type in ((wp.vec3, wp.float32), (wp.vec3d, wp.float64)):
+        for vertices, faces, adjacency, bary in (
+            # The adjacency length differs from the index length.
+            ([[0, 0, 0], [1, 0, 0], [0, 1, 0]], [0, 1, 2], [], [0.5, 0.25, 0.25]),
+            # A collapsed face has a zero normal.
+            ([[0, 0, 0], [1, 0, 0], [2, 0, 0]], [0, 1, 2], [-1, -1, -1], [0.5, 0.25, 0.25]),
+            # The second face names itself as a neighbor, so the fan around vertex 0 never closes.
+            ([[0, 0, 0], [1, 0, 0], [0, 1, 0], [-1, 0, 0]], [0, 1, 2, 0, 2, 3], [-1, 1, -1, -1, 1, 0], [1, 0, 0]),
+        ):
+            signs = wp.zeros(1, dtype=scalar_type, device=device)
             wp.launch(
                 pseudonormal_kernel,
                 1,
                 inputs=[
-                    wp.array(vertices, dtype=wp.vec3d, device=device),
-                    indices,
+                    wp.array(vertices, dtype=vector_type, device=device),
+                    wp.array(faces, dtype=int, device=device),
                     wp.array(adjacency, dtype=int, device=device),
                     wp.array([0], dtype=int, device=device),
-                    wp.array([[0.5, 0.25, 0.25]], dtype=wp.vec3d, device=device),
-                    wp.array([[0, 0, 1]], dtype=wp.vec3d, device=device),
+                    wp.array([bary], dtype=vector_type, device=device),
+                    wp.array([[0, 0, 1]], dtype=vector_type, device=device),
                     signs,
                 ],
                 device=device,
             )
             np.testing.assert_array_equal(np.isnan(signs.numpy()), True)
-            wp.synchronize_device(device)  # Flush device diagnostics before ending stdout capture.
-        finally:
-            diagnostic_output = capture.end()
-        assert_diagnostic(test, diagnostic, diagnostic_output)
 
 
 def test_topology_sign_refit(test, device):
@@ -369,51 +386,53 @@ def test_topology_sign_gradient(test, device):
         np.testing.assert_allclose(point.grad.numpy(), [expected], atol=1e-5)
 
 
-def test_topology_sign_diagnostics(test, device):
-    """Report missing adjacency and undefined normals without returning a valid sign."""
+def test_topology_sign_undefined(test, device):
+    """Return the closest point with a NaN sign where the pseudonormal is undefined."""
     vertices = wp.array([[0, 0, 0], [1, 0, 0], [0, 1, 0]], dtype=wp.vec3, device=device)
-    for faces, support, diagnostic in (
-        ([0, 1, 2], False, "requires support_sign_normal_with_topology=True"),
-        ([0, 1, 2, 0, 2, 1], True, "undefined pseudonormal"),
-    ):
-        mesh = wp.Mesh(vertices, wp.array(faces, dtype=int, device=device), support_sign_normal_with_topology=support)
-        capture = StdOutCapture()
-        capture.begin()
-        try:
-            valid, _, _ = query_mesh(mesh, [[0.5, -1.0, 0.0]])
-            wp.synchronize_device(device)
-        finally:
-            diagnostic_output = capture.end()
-        np.testing.assert_array_equal(valid, 0)
-        assert_diagnostic(test, diagnostic, diagnostic_output)
-    signs = wp.empty(1, device=device)
-    capture = StdOutCapture()
-    capture.begin()
-    try:
-        wp.launch(
-            pseudonormal_kernel,
-            1,
-            inputs=[
-                vertices,
-                wp.array([0, 1, 2], dtype=int, device=device),
-                wp.empty(0, dtype=int, device=device),
-                wp.array([0], dtype=int, device=device),
-                wp.array([[1, 0, 0]], dtype=wp.vec3, device=device),
-                wp.array([[0, 0, 1]], dtype=wp.vec3, device=device),
-                signs,
-            ],
-            device=device,
-        )
-        np.testing.assert_array_equal(np.isnan(signs.numpy()), True)
-        wp.synchronize_device(device)
-    finally:
-        diagnostic_output = capture.end()
-    assert_diagnostic(test, "triangle_neighbors must have the same length as indices", diagnostic_output)
+    # Two coincident faces with opposite orientations: their normals cancel on the shared edges.
+    mesh = wp.Mesh(
+        vertices, wp.array([0, 1, 2, 0, 2, 1], dtype=int, device=device), support_sign_normal_with_topology=True
+    )
+    valid, signs, closest, output = query_mesh_captured(mesh, [[0.5, -1.0, 0.0]])
+    np.testing.assert_array_equal(valid, 1)
+    np.testing.assert_array_equal(np.isnan(signs), True)
+    np.testing.assert_allclose(closest, [[0.5, 0.0, 0.0]], atol=1e-6)
+    assert_debug_only_message(test, "undefined sign at face", output)
+
+    # A mesh built without topology support has no sign to return.
+    mesh = wp.Mesh(vertices, wp.array([0, 1, 2], dtype=int, device=device))
+    valid, _, _, output = query_mesh_captured(mesh, [[0.5, -1.0, 0.0]])
+    np.testing.assert_array_equal(valid, 0)
+    assert_debug_only_message(test, "requires support_sign_normal_with_topology=True", output)
+
     empty = wp.Mesh(vertices, wp.empty(0, dtype=int, device=device), support_sign_normal_with_topology=True)
     np.testing.assert_array_equal(query_mesh(empty, [[0, 0, 1]])[0], 0)
 
 
 class TestMeshQueryPointTopology(unittest.TestCase):
+    @unittest.skipIf(sys.platform == "win32", "The capture of kernel output is unreliable on Windows")
+    def test_topology_sign_debug_messages(self):
+        """Print a message for missing topology support and for a NaN sign in debug mode."""
+        vertices = wp.array([[0, 0, 0], [1, 0, 0], [0, 1, 0]], dtype=wp.vec3, device="cpu")
+        for faces, support, message, expected_valid in (
+            ([0, 1, 2], False, "requires support_sign_normal_with_topology=True", 0),
+            ([0, 1, 2, 0, 2, 1], True, "undefined sign at face", 1),
+        ):
+            mesh = wp.Mesh(
+                vertices, wp.array(faces, dtype=int, device="cpu"), support_sign_normal_with_topology=support
+            )
+            valid = wp.zeros(1, dtype=int, device="cpu")
+            capture = StdOutCapture()
+            capture.begin()
+            try:
+                wp.launch(
+                    topology_query_debug_kernel, 1, inputs=[mesh.id, wp.vec3(0.5, -1.0, 0.0), valid], device="cpu"
+                )
+            finally:
+                output = capture.end()
+            self.assertEqual(valid.numpy()[0], expected_valid)
+            self.assertIn(message, output)
+
     def test_pseudonormal_callback_cache(self):
         """Invalidate cached queries when only their pseudonormal callback changes."""
         wrapper = inspect.getsource(wp.geometry.mesh_query_point_sign_normal_with_topology.func)
@@ -423,7 +442,7 @@ class TestMeshQueryPointTopology(unittest.TestCase):
             import warp as wp
             wp.config.enable_cuda = False
 
-            @wp.func(inline=True)
+            @wp.func
             def pseudonormal_test(
                 points: wp.array[wp.vec3], indices: wp.array[int], neighbors: wp.array[int],
                 face: int, bary: wp.vec3, offset: wp.vec3,
@@ -456,18 +475,19 @@ for test_function in (
     test_topology_sign_tetrahedron,
     test_topology_sign_fans,
     test_pseudonormal_precision,
-    test_pseudonormal_double_diagnostics,
+    test_pseudonormal_undefined,
     test_topology_sign_refit,
     test_topology_sign_thin_and_radius,
     test_topology_sign_gradient,
-    test_topology_sign_diagnostics,
+    test_topology_sign_undefined,
 ):
     add_function_test(
         TestMeshQueryPointTopology,
         test_function.__name__,
         test_function,
         devices=get_test_devices(),
-        check_output=test_function not in (test_topology_sign_diagnostics, test_pseudonormal_double_diagnostics),
+        # Kernels compiled in debug mode print for an undefined sign; the test checks the output itself.
+        check_output=test_function is not test_topology_sign_undefined,
     )
 
 
