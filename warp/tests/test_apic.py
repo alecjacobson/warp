@@ -7523,6 +7523,44 @@ def test_capture_with_mesh_refit_before_assignment_save_rejected(test, device):
     _assert_capture_save_rejected(test, capture.graph, "mesh_refit_then_velocities_should_not_save", pattern)
 
 
+def test_discarded_mesh_assignment_does_not_break_save(test, device):
+    """Save a graph after a raising ``capture_if`` body assigned mesh velocities that were then released."""
+    if not wp.is_conditional_graph_supported():
+        test.skipTest("CUDA conditional graph nodes require Toolkit and driver 12.4+")
+
+    mesh = _make_triangle_mesh(device)
+    velocities = mesh.velocities
+    # Held in a list, so that the test can release the array that the branch body refers to.
+    replacement = [wp.clone(velocities)]
+    released = weakref.ref(replacement[0])
+    cond = wp.ones(1, dtype=wp.int32, device=device)
+
+    class Sentinel(Exception):
+        pass
+
+    def assign_and_raise():
+        mesh.velocities = replacement[0]
+        raise Sentinel("boom")
+
+    wp.load_module(device=device)
+    with wp.ScopedCapture(device=device, apic=True, force_module_load=False) as capture:
+        with test.assertRaises(Sentinel):
+            wp.capture_if(cond, assign_and_raise)
+
+    # The branch body was discarded, so the graph records no assignment and stays savable. Put
+    # the original velocities back and release the array the body assigned: saving must not read it.
+    test.assertEqual(capture.graph._apic_capture.operation_count, 0)
+    mesh.velocities = velocities
+    replacement.clear()
+    gc.collect()
+    test.assertIsNone(released())
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        path = os.path.join(tmpdir, "discarded_mesh_assignment")
+        wp.capture_save(capture.graph, path)
+        test.assertTrue(os.path.exists(path + ".wrp"))
+
+
 def _make_rebuildable_voxel_volume(device):
     return wp.Volume.allocate_by_voxels(
         wp.array([[0, 0, 0]], dtype=wp.int32, device=device),
@@ -7655,6 +7693,12 @@ add_function_test(
     "test_capture_with_mesh_refit_before_assignment_save_rejected",
     test_capture_with_mesh_refit_before_assignment_save_rejected,
     devices=devices_with_graph_capture_allocation,
+)
+add_function_test(
+    TestApic,
+    "test_discarded_mesh_assignment_does_not_break_save",
+    test_discarded_mesh_assignment_does_not_break_save,
+    devices=[d for d in devices if d.is_cuda],
 )
 add_function_test(
     TestApic,
