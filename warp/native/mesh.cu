@@ -431,12 +431,11 @@ int wp_mesh_set_points_device(uint64_t id, wp::array_t<wp::vec3> points)
             return 0;
         }
 
-        if (APICState* state = wp_apic_get_cuda_recording_state(WP_CURRENT_STREAM)) {
-            apic_record_mesh_set_array(
-                state, APIC_OP_MESH_SET_POINTS, id, points.data, points.grad, points.shape[0], points.strides[0],
-                points.flags
-            );
-        }
+        // Record that the assignment happened, so that saving rejects the graph, and leave the
+        // array out of the record. Registering its buffer would make a later save read the
+        // buffer, which may be released by then if a branch body that assigned it was discarded.
+        if (APICState* state = wp_apic_get_cuda_recording_state(WP_CURRENT_STREAM))
+            apic_record_mesh_set_array(state, APIC_OP_MESH_SET_POINTS, id, nullptr, nullptr, 0, 0, 0);
 
         m.points = points;
 
@@ -465,12 +464,9 @@ void wp_mesh_set_velocities_device(uint64_t id, wp::array_t<wp::vec3> velocities
             return;
         }
 
-        if (APICState* state = wp_apic_get_cuda_recording_state(WP_CURRENT_STREAM)) {
-            apic_record_mesh_set_array(
-                state, APIC_OP_MESH_SET_VELOCITIES, id, velocities.data, velocities.grad, velocities.shape[0],
-                velocities.strides[0], velocities.flags
-            );
-        }
+        // As for points: record the operation only, without the array.
+        if (APICState* state = wp_apic_get_cuda_recording_state(WP_CURRENT_STREAM))
+            apic_record_mesh_set_array(state, APIC_OP_MESH_SET_VELOCITIES, id, nullptr, nullptr, 0, 0, 0);
 
         m.velocities = velocities;
 
