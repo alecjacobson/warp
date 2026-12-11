@@ -17,6 +17,7 @@ import unittest
 import numpy as np
 
 import warp as wp
+import warp.geometry
 from warp.tests.unittest_utils import (
     add_function_test,
     get_test_devices_with_cuda_graph_module_load,
@@ -116,7 +117,7 @@ def create_tetrahedron_mesh(device):
 @wp.kernel
 def mesh_topology_query_kernel(mesh_id: wp.handle, points: wp.array[wp.vec3], results: wp.array2d[float]):
     tid = wp.tid()
-    query = wp.mesh_query_point_sign_normal_with_topology(mesh_id, points[tid], 10.0)
+    query = wp.geometry.mesh_query_point_sign_normal_with_topology(mesh_id, points[tid], 10.0)
     results[tid, 0] = float(query.result)
     results[tid, 1] = query.sign
     if query.result:

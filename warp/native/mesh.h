@@ -600,6 +600,9 @@ mesh_query_furthest_point_no_sign(uint64_t id, const vec3& point, float min_dist
 }
 
 // Carry feature support with the closest point through the strict minimum comparison.
+// The regions are those of closest_point_to_triangle(), which returns two barycentric coordinates.
+// Forming the third as 1 - u - v does not keep it exactly zero on an edge, which the pseudonormal
+// test needs to recognize the closest feature.
 CUDA_CALLABLE inline vec3
 closest_point_to_triangle_feature(const vec3& a, const vec3& b, const vec3& c, const vec3& p, vec3& closest)
 {
@@ -692,7 +695,9 @@ CUDA_CALLABLE inline bool mesh_query_point_sign_normal_with_topology(
     if (mesh.num_tris == 0 || !(max_dist > 0.0f))
         return false;
     if (!mesh.triangle_neighbors.data) {
+#ifndef NDEBUG
         printf("mesh_query_point_sign_normal_with_topology requires support_sign_normal_with_topology=True\n");
+#endif
         return false;
     }
 
@@ -786,10 +791,14 @@ CUDA_CALLABLE inline bool mesh_query_point_sign_normal_with_topology(
         v = min_bary[1];
         face = min_face;
 
+        // NaN when the pseudonormal of the closest feature is undefined or the adjacency cannot be
+        // traversed. The closest point is still valid, so the sign is returned as it is.
         inside
             = pseudonormal_test(mesh.points, mesh.indices, mesh.triangle_neighbors, face, min_bary, point - min_point);
+#ifndef NDEBUG
         if (!isfinite(inside))
-            return false;
+            printf("mesh_query_point_sign_normal_with_topology: undefined sign at face %d\n", face);
+#endif
 
         return true;
     } else {

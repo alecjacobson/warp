@@ -8,7 +8,7 @@ from typing import Any
 import warp as wp
 
 
-@wp.func(inline=True)
+@wp.func
 def _face_normal(points: wp.array[Any], indices: wp.array[int], face: int):
     a = points[indices[3 * face]]
     b = points[indices[3 * face + 1]]
@@ -16,7 +16,7 @@ def _face_normal(points: wp.array[Any], indices: wp.array[int], face: int):
     return wp.normalize(wp.cross(b - a, c - a))
 
 
-@wp.func(inline=True)
+@wp.func
 def _pseudonormal_test(
     points: wp.array[Any],
     indices: wp.array[int],
@@ -27,7 +27,6 @@ def _pseudonormal_test(
 ):
     zero = type(offset[0])(0.0)
     if triangle_neighbors.shape[0] != indices.shape[0]:
-        wp.printf("pseudonormal_test: triangle_neighbors must have the same length as indices\n")
         return type(offset[0])(wp.nan)
     positive = int(bary[0] > zero) + int(bary[1] > zero) + int(bary[2] > zero)
     normal = type(offset)(zero)
@@ -90,16 +89,15 @@ def _pseudonormal_test(
                 if current == -1:
                     break
             if step == indices.shape[0] // 3 - 1:
-                wp.printf("pseudonormal_test: invalid triangle adjacency fan\n")
+                # the fan did not close: the adjacency does not describe a manifold vertex
                 return type(offset[0])(wp.nan)
 
     if not wp.isfinite(normal) or wp.length_sq(normal) == zero:
-        wp.printf("pseudonormal_test: undefined pseudonormal\n")
         return type(offset[0])(wp.nan)
     return wp.where(wp.dot(normal, offset) >= zero, type(offset[0])(1.0), type(offset[0])(-1.0))
 
 
-@wp.func(inline=True)
+@wp.func
 def pseudonormal_test(
     points: wp.array[wp.vec3],
     indices: wp.array[int],
@@ -141,9 +139,9 @@ def pseudonormal_test(
 
     Returns:
         ``-1.0`` on the inside and ``1.0`` on the outside, including a zero dot
-        product. Returns NaN with a diagnostic if the pseudonormal is undefined,
-        the adjacency and index lengths differ, or the adjacency fan cannot be
-        traversed. The return type is ``float32`` for ``vec3`` inputs and
+        product. Returns NaN if the pseudonormal is undefined, the adjacency and
+        index lengths differ, or the adjacency fan cannot be traversed. The
+        return type is ``float32`` for ``vec3`` inputs and
         ``float64`` for ``vec3d`` inputs. The sign is not differentiable.
 
     Example:
@@ -153,7 +151,7 @@ def pseudonormal_test(
             import warp.geometry
 
             @wp.kernel
-            def test_face_side(
+            def classify_face_side(
                 points: wp.array[wp.vec3], indices: wp.array[int],
                 neighbors: wp.array[int], signs: wp.array[float],
             ):
@@ -168,7 +166,7 @@ def pseudonormal_test(
                 faces.reshape((-1, 3)), vertex_count=3, return_neighbor_edge_indices=False
             ).flatten()
             signs = wp.zeros(1)
-            wp.launch(test_face_side, 1, inputs=[vertices, faces, neighbors, signs])
+            wp.launch(classify_face_side, 1, inputs=[vertices, faces, neighbors, signs])
             print(signs.numpy())
 
         .. testoutput::
@@ -180,7 +178,7 @@ def pseudonormal_test(
         .. testcode::
 
             @wp.kernel
-            def test_face_side_double(
+            def classify_face_side_double(
                 points: wp.array[wp.vec3d], indices: wp.array[int],
                 neighbors: wp.array[int], signs: wp.array[wp.float64],
             ):
@@ -191,7 +189,7 @@ def pseudonormal_test(
 
             vertices_double = wp.array([[0, 0, 0], [1, 0, 0], [0, 1, 0]], dtype=wp.vec3d)
             signs_double = wp.empty(1, dtype=wp.float64)
-            wp.launch(test_face_side_double, 1, inputs=[vertices_double, faces, neighbors, signs_double])
+            wp.launch(classify_face_side_double, 1, inputs=[vertices_double, faces, neighbors, signs_double])
             print(signs_double.numpy())
 
         .. testoutput::
@@ -201,7 +199,7 @@ def pseudonormal_test(
     return _pseudonormal_test(points, indices, triangle_neighbors, face, bary, offset)
 
 
-@wp.func(inline=True)
+@wp.func
 def pseudonormal_test(
     points: wp.array[wp.vec3d],
     indices: wp.array[int],
@@ -213,25 +211,28 @@ def pseudonormal_test(
     """Classify the closest feature's side in double precision.
 
     Pass ``vec3d`` positions, barycentrics, and offset; receive a ``float64`` sign.
-    The topology requirements and diagnostic behavior are the same as for the
+    The topology requirements and the NaN result are the same as for the
     single-precision overload of :func:`warp.geometry.pseudonormal_test`.
     """
     return _pseudonormal_test(points, indices, triangle_neighbors, face, bary, offset)
 
 
-@wp.func(inline=True)
+@wp.func
 def mesh_query_point_sign_normal_with_topology(id: wp.uint64, point: wp.vec3, max_dist: float):
     """Find the closest point and classify its side using mesh topology.
 
     The mesh must be constructed with ``support_sign_normal_with_topology=True``.
     Triangles must be consistently oriented, vertex- and edge-manifold, with shared
-    vertices represented by shared indices. A closed, non-self-intersecting surface
+    vertices represented by shared indices. A mesh whose triangles do not share
+    vertex indices (a triangle soup) gives incorrect signs without a diagnostic;
+    weld its vertices first. A closed, non-self-intersecting surface
     is required for inside/outside classification. Open surfaces give a local side.
     Triangles with zero computed squared area are excluded from the search.
 
     The closest feature selects its incident face normals without a geometric
     epsilon. Normals and vertex angles are evaluated at query time. Call
-    :meth:`warp.Mesh.refit` after editing points or indices. Floating-point
+    :meth:`warp.Mesh.refit` after editing points, and with
+    ``rebuild_topology=True`` after editing indices. Floating-point
     degeneracies and nearly equal distances can still affect classification.
     Sliver triangles can cause cancellation in the single-precision closest-feature
     calculation and produce incorrect signs, even on otherwise valid closed meshes.
@@ -245,19 +246,23 @@ def mesh_query_point_sign_normal_with_topology(id: wp.uint64, point: wp.vec3, ma
 
     Returns:
         A :class:`warp.MeshQueryPoint`. ``result`` is true when a face is strictly
-        closer than ``max_dist`` and its pseudonormal is defined. ``sign`` is -1
-        inside and +1 outside (including a zero dot product). ``face``, ``u`` and
-        ``v`` identify the closest point, as for :func:`warp.mesh_query_point_no_sign`.
-        Missing topology or an undefined normal emits a diagnostic and returns
-        ``result=False``. Nonpositive radii and empty meshes return no result.
+        closer than ``max_dist``. ``face``, ``u`` and ``v`` then identify the closest
+        point, as for :func:`warp.mesh_query_point_no_sign`. ``sign`` is -1 inside
+        and +1 outside (including a zero dot product), or NaN when the pseudonormal
+        of the closest feature is undefined or the stored adjacency cannot be
+        traversed. A mesh built without topology support, a nonpositive radius and
+        an empty mesh return ``result=False``. Kernels compiled in debug mode print
+        a message for a mesh without topology support and for a NaN sign.
 
     Example:
 
         .. testcode::
 
+            import warp.geometry
+
             @wp.kernel
             def classify_topology(mesh_id: wp.handle, signs: wp.array[float]):
-                query = wp.mesh_query_point_sign_normal_with_topology(
+                query = wp.geometry.mesh_query_point_sign_normal_with_topology(
                     mesh_id, wp.vec3(0.1, 0.1, 0.1), 10.0
                 )
                 signs[0] = query.sign
