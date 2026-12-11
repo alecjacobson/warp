@@ -25,16 +25,6 @@ namespace wp {
 void bvh_create_host(vec3* lowers, vec3* uppers, int num_items, int constructor_type, BVH& bvh, int leaf_size);
 void bvh_destroy_host(BVH& bvh);
 
-__global__ void memset_kernel(int* dest, int value, size_t n)
-{
-    const size_t tid
-        = static_cast<size_t>(blockDim.x) * static_cast<size_t>(blockIdx.x) + static_cast<size_t>(threadIdx.x);
-
-    if (tid < n) {
-        dest[tid] = value;
-    }
-}
-
 // for LBVH: this will start with some muted leaf nodes, but that is okay, we can still trace up because there parents
 // information is still valid the only thing worth mentioning is that when the parent leaf node is also a leaf node, we
 // need to recompute its bounds, since their child information are lost for a compact tree such as those from SAH or
@@ -148,6 +138,17 @@ __global__ void bvh_refit_kernel(
 // Create a linear BVH as described in Fast and Simple Agglomerative LBVH construction
 // this is a bottom-up clustering method that outputs one node per-leaf
 //
+// What the layout of the sort key depends on, and the layout itself (see lbvh_key_layout and
+// lbvh_morton_bits_for_item_size). All of it stays on the device, so that choosing the layout needs no CPU<->GPU sync.
+struct LBVHKeyState {
+    // largest group id as uint32_t: 0 without groups, 0xFFFFFFFF for the fixed layout
+    uint32_t max_group;
+    // smallest item, measured by the longest edge of its bounds
+    float min_item_size;
+    // set by compute_total_inv_edges_and_key_layout
+    LBVHKeyLayout layout;
+};
+
 class LinearBVHBuilderGPU {
 public:
     LinearBVHBuilderGPU();
@@ -178,6 +179,8 @@ private:
     vec3* total_lower;
     vec3* total_upper;
     vec3* total_inv_edges;
+    // what the sort key layout depends on, and the layout, on the device
+    LBVHKeyState* key_state;
 };
 
 ////////////////////////////////////////////////////////
@@ -191,7 +194,8 @@ __global__ void compute_morton_codes(
     const vec3* grid_inv_edges,
     int* __restrict__ indices,
     uint64_t* __restrict__ keys,
-    const int* __restrict__ item_groups
+    const int* __restrict__ item_groups,
+    const LBVHKeyState* key_state
 )
 {
     const int index = blockDim.x * blockIdx.x + threadIdx.x;
@@ -204,15 +208,39 @@ __global__ void compute_morton_codes(
 
         vec3 local = cw_mul((center - grid_lower[0]), grid_inv_edges[0]);
 
-        // 10-bit Morton codes stored in lower 30bits (1024^3 effective resolution)
-        // Group stored in upper 32 bits
-        uint64_t morton_code = static_cast<uint64_t>(morton3<1024>(local[0], local[1], local[2]));
+        // Morton code in the low bits, group id above it; see LBVHKeyState for how the 64 bits are split
+        const LBVHKeyLayout layout = key_state->layout;
+        const uint64_t morton_code = morton3_64(local[0], local[1], local[2], layout.morton_bits);
         const uint64_t group = item_groups ? static_cast<uint32_t>(item_groups[index]) : 0u;
-        const uint64_t key = (group << 32) | morton_code;
+        const uint64_t key = (group << layout.group_shift) | morton_code;
 
         indices[index] = index;
         keys[index] = key;
     }
+}
+
+// max of two uint32_t for cub::BlockReduce::Reduce; cub::Max was removed in CCCL 3.0 (CUDA 13)
+struct MaxU32 {
+    __device__ __forceinline__ uint32_t operator()(uint32_t a, uint32_t b) const { return a > b ? a : b; }
+};
+
+// largest group id as uint32_t, reduced on the device so that the key layout needs no CPU<->GPU sync
+__global__ void compute_max_group(const int* __restrict__ item_groups, LBVHKeyState* key_state, int n)
+{
+    typedef cub::BlockReduce<uint32_t, 256> BlockReduce;
+
+    __shared__ typename BlockReduce::TempStorage temp_storage;
+
+    const int blockStart = blockDim.x * blockIdx.x;
+    const int numValid = ::min(n - blockStart, blockDim.x);
+
+    const int tid = blockStart + threadIdx.x;
+    const uint32_t group = tid < n ? static_cast<uint32_t>(item_groups[tid]) : 0u;
+
+    const uint32_t block_max = BlockReduce(temp_storage).Reduce(group, MaxU32(), numValid);
+
+    if (threadIdx.x == 0)
+        atomicMax(&key_state->max_group, block_max);
 }
 
 // Common prefix length of adjacent sort keys, in bits (larger means more similar; smaller across groups).
@@ -267,6 +295,7 @@ __global__ void build_hierarchy(
     int* root,
     const int* __restrict__ deltas,
     const uint64_t* __restrict__ keys,
+    const LBVHKeyState* key_state,
     int* __restrict__ num_children,
     volatile int* __restrict__ range_lefts,
     volatile int* __restrict__ range_rights,
@@ -279,6 +308,7 @@ __global__ void build_hierarchy(
 
     if (index < n) {
         const int internal_offset = n;
+        const int group_shift = key_state->layout.group_shift;
 
         for (;;) {
             int left = range_lefts[index];
@@ -305,14 +335,15 @@ __global__ void build_hierarchy(
                 parent_right = true;
             } else {
                 bool decided = false;
-                const uint32_t group_left = (uint32_t)(keys[left] >> 32);
-                const uint32_t group_right = (uint32_t)(keys[right] >> 32);
+                const uint32_t group_left = (uint32_t)(keys[left] >> group_shift);
+                const uint32_t group_right = (uint32_t)(keys[right] >> group_shift);
 
                 // Check if either of the neighbors keep us in the same group
                 if (group_left == group_right) {
                     const uint32_t group = group_left;
-                    const bool can_go_right_same = (right < n - 1) && ((uint32_t)(keys[right + 1] >> 32) == group);
-                    const bool can_go_left_same = ((uint32_t)(keys[left - 1] >> 32) == group);
+                    const bool can_go_right_same
+                        = (right < n - 1) && ((uint32_t)(keys[right + 1] >> group_shift) == group);
+                    const bool can_go_left_same = ((uint32_t)(keys[left - 1] >> group_shift) == group);
 
                     // If exactly one neighbor keeps us in the same group, choose that side
                     if (can_go_right_same ^ can_go_left_same) {
@@ -404,6 +435,7 @@ __global__ void mark_packed_leaf_nodes(
     const int* __restrict__ range_rights,
     const int* __restrict__ parents,
     const uint64_t* __restrict__ keys,
+    const LBVHKeyState* key_state,
     BVHPackedNodeHalf* __restrict__ lowers,
     BVHPackedNodeHalf* __restrict__ uppers,
     const int leaf_size
@@ -411,6 +443,7 @@ __global__ void mark_packed_leaf_nodes(
 {
     int node_index = blockDim.x * blockIdx.x + threadIdx.x;
     if (node_index < n) {
+        const int group_shift = key_state->layout.group_shift;
         // mark the node as leaf if its range is less than leaf_size or it is deeper than BVH_QUERY_STACK_SIZE
         // this will forever mute its child nodes so that they will never be accessed
 
@@ -429,8 +462,8 @@ __global__ void mark_packed_leaf_nodes(
 
         // avoid creating packed leaves that straddle group boundaries
         bool single_group = true;
-        const uint64_t group_left = keys[left] >> 32;
-        const uint64_t group_right = keys[right - 1] >> 32;
+        const uint64_t group_left = keys[left] >> group_shift;
+        const uint64_t group_right = keys[right - 1] >> group_shift;
         single_group = (group_left == group_right);
 
         if (single_group && (right - left <= leaf_size || depth >= BVH_QUERY_STACK_SIZE)) {
@@ -445,13 +478,26 @@ __global__ void mark_packed_leaf_nodes(
 CUDA_CALLABLE inline vec3 Vec3Max(const vec3& a, const vec3& b) { return wp::max(a, b); }
 CUDA_CALLABLE inline vec3 Vec3Min(const vec3& a, const vec3& b) { return wp::min(a, b); }
 
+// min of two floats for cub::BlockReduce::Reduce
+struct MinF32 {
+    __device__ __forceinline__ float operator()(float a, float b) const { return a < b ? a : b; }
+};
+
+// total bounds of the items, and the size of the smallest one for the sort key layout (see LBVHKeyState)
 __global__ void compute_total_bounds(
-    const vec3* item_lowers, const vec3* item_uppers, vec3* total_lower, vec3* total_upper, int num_items
+    const vec3* item_lowers,
+    const vec3* item_uppers,
+    vec3* total_lower,
+    vec3* total_upper,
+    LBVHKeyState* key_state,
+    int num_items
 )
 {
     typedef cub::BlockReduce<vec3, 256> BlockReduce;
+    typedef cub::BlockReduce<float, 256> BlockReduceSize;
 
     __shared__ typename BlockReduce::TempStorage temp_storage;
+    __shared__ typename BlockReduceSize::TempStorage temp_storage_size;
 
     const int blockStart = blockDim.x * blockIdx.x;
     const int numValid = ::min(num_items - blockStart, blockDim.x);
@@ -469,21 +515,61 @@ __global__ void compute_total_bounds(
 
         vec3 block_lower = BlockReduce(temp_storage).Reduce(lower, Vec3Min, numValid);
 
+        // an item is as large as the longest edge of its bounds
+        const vec3 edges = upper - lower;
+        const float size = wp::max(edges[0], wp::max(edges[1], edges[2]));
+        const float block_min_size = BlockReduceSize(temp_storage_size).Reduce(size, MinF32(), numValid);
+
         if (threadIdx.x == 0) {
             // write out block results, expanded by the radius
             atomic_max(total_upper, block_upper);
             atomic_min(total_lower, block_lower);
+            atomic_min(&key_state->min_item_size, block_min_size);
         }
     }
 }
 
-// compute inverse edge length, this is just done on the GPU to avoid a CPU->GPU sync point
-__global__ void compute_total_inv_edges(const vec3* total_lower, const vec3* total_upper, vec3* total_inv_edges)
+// start values of the reductions that follow: empty total bounds (unless the host supplies them and passes null),
+// and what the sort key layout is sized from (see LBVHKeyState). One launch for all of them, on the GPU to avoid a
+// CPU->GPU sync point.
+__global__ void init_build_reductions(
+    vec3* total_lower, vec3* total_upper, LBVHKeyState* key_state, uint32_t max_group_init, float min_item_size_init
+)
 {
-    vec3 edges = (total_upper[0] - total_lower[0]);
-    edges += vec3(0.0001f);
+    // a launch always starts a whole block of threads; one of them writes
+    if (threadIdx.x == 0) {
+        if (total_lower) {
+            total_lower[0] = vec3(FLT_MAX);
+            total_upper[0] = vec3(-FLT_MAX);
+        }
+        key_state->max_group = max_group_init;
+        key_state->min_item_size = min_item_size_init;
+    }
+}
 
-    total_inv_edges[0] = vec3(1.0f / edges[0], 1.0f / edges[1], 1.0f / edges[2]);
+// inverse edge lengths of the total bounds and the layout of the sort key, once the reductions are done; on the GPU
+// to avoid a CPU->GPU sync point
+__global__ void compute_total_inv_edges_and_key_layout(
+    const vec3* total_lower, const vec3* total_upper, vec3* total_inv_edges, LBVHKeyState* key_state
+)
+{
+    if (threadIdx.x == 0) {
+        vec3 edges = (total_upper[0] - total_lower[0]);
+        edges += vec3(0.0001f);
+
+        total_inv_edges[0] = vec3(1.0f / edges[0], 1.0f / edges[1], 1.0f / edges[2]);
+
+        // The Morton code can have every bit the group ids do not need. It takes no more of them than it needs for
+        // a cell of its grid to be as small as the smallest item: more would only widen the keys for the sort.
+        LBVHKeyLayout layout = lbvh_key_layout(key_state->max_group);
+        const float extent = wp::max(edges[0], wp::max(edges[1], edges[2]));
+        const int needed_bits = lbvh_morton_bits_for_item_size(extent, key_state->min_item_size);
+        if (needed_bits < layout.morton_bits) {
+            layout.morton_bits = needed_bits;
+            layout.group_shift = 3 * needed_bits;
+        }
+        key_state->layout = layout;
+    }
 }
 
 
@@ -498,10 +584,12 @@ LinearBVHBuilderGPU::LinearBVHBuilderGPU()
     , total_lower(NULL)
     , total_upper(NULL)
     , total_inv_edges(NULL)
+    , key_state(NULL)
 {
     total_lower = (vec3*)wp_alloc_device(WP_CURRENT_CONTEXT, sizeof(vec3), "(native:bvh)");
     total_upper = (vec3*)wp_alloc_device(WP_CURRENT_CONTEXT, sizeof(vec3), "(native:bvh)");
     total_inv_edges = (vec3*)wp_alloc_device(WP_CURRENT_CONTEXT, sizeof(vec3), "(native:bvh)");
+    key_state = (LBVHKeyState*)wp_alloc_device(WP_CURRENT_CONTEXT, sizeof(LBVHKeyState), "(native:bvh)");
 }
 
 LinearBVHBuilderGPU::~LinearBVHBuilderGPU()
@@ -509,6 +597,7 @@ LinearBVHBuilderGPU::~LinearBVHBuilderGPU()
     free_device_on_stream(WP_CURRENT_CONTEXT, total_lower, stream);
     free_device_on_stream(WP_CURRENT_CONTEXT, total_upper, stream);
     free_device_on_stream(WP_CURRENT_CONTEXT, total_inv_edges, stream);
+    free_device_on_stream(WP_CURRENT_CONTEXT, key_state, stream);
     free_device_on_stream(WP_CURRENT_CONTEXT, indices, stream);
     free_device_on_stream(WP_CURRENT_CONTEXT, keys, stream);
     free_device_on_stream(WP_CURRENT_CONTEXT, deltas, stream);
@@ -522,7 +611,7 @@ bool LinearBVHBuilderGPU::build(
     BVH& bvh, const vec3* item_lowers, const vec3* item_uppers, int num_items, bounds3* total_bounds, int* item_groups
 )
 {
-    if (!total_lower || !total_upper || !total_inv_edges)
+    if (!total_lower || !total_upper || !total_inv_edges || !key_state)
         return false;
 
     // Allocate temporary memory used during building.
@@ -541,51 +630,51 @@ bool LinearBVHBuilderGPU::build(
         || (bvh.max_nodes > 0 && (!range_lefts || !range_rights || !num_children)))
         return false;
 
-    // if total bounds supplied by the host then we just
-    // compute our edge length and upload it to the GPU directly
+    // The sort key layout is sized on the device from LBVHKeyState. The fixed layout, with or without groups, keeps
+    // a full 32-bit group id field and 10 Morton bits per axis. The adaptive layout sizes the group id field from
+    // the largest group id, which is 0 without groups and is otherwise reduced below, and the Morton code from the
+    // smallest item.
+    const uint32_t max_group_init = bvh.adaptive_world_id_width ? 0u : 0xFFFFFFFFu;
+
     if (total_bounds) {
-        // calculate Morton codes
-        vec3 edges = (*total_bounds).edges();
-        edges += vec3(0.0001f);
-
-        vec3 inv_edges = vec3(1.0f / edges[0], 1.0f / edges[1], 1.0f / edges[2]);
-
+        // total bounds supplied by the host: upload them. The item sizes are not reduced on this path, and a
+        // smallest size of zero lets the Morton code keep every bit it can have.
         wp_memcpy_h2d(WP_CURRENT_CONTEXT, total_lower, &total_bounds->lower[0], sizeof(vec3));
         wp_memcpy_h2d(WP_CURRENT_CONTEXT, total_upper, &total_bounds->upper[0], sizeof(vec3));
-        wp_memcpy_h2d(WP_CURRENT_CONTEXT, total_inv_edges, &inv_edges[0], sizeof(vec3));
+        wp_launch_device(
+            WP_CURRENT_CONTEXT, init_build_reductions, 1,
+            (static_cast<vec3*>(nullptr), static_cast<vec3*>(nullptr), key_state, max_group_init, 0.0f)
+        );
     } else {
-        // IEEE-754 bit patterns for ± FLT_MAX
-        constexpr int FLT_MAX_BITS = 0x7f7fffff;
-        constexpr int NEG_FLT_MAX_BITS = 0xff7fffff;
-
-        // total_lower := ( +FLT_MAX, +FLT_MAX, +FLT_MAX )
+        // total_lower := +FLT_MAX, total_upper := -FLT_MAX, and the start values of the key state
         wp_launch_device(
-            WP_CURRENT_CONTEXT, memset_kernel, sizeof(vec3) / 4, ((int*)total_lower, FLT_MAX_BITS, sizeof(vec3) / 4)
+            WP_CURRENT_CONTEXT, init_build_reductions, 1, (total_lower, total_upper, key_state, max_group_init, FLT_MAX)
         );
 
-        // total_upper := ( -FLT_MAX, -FLT_MAX, -FLT_MAX )
-        wp_launch_device(
-            WP_CURRENT_CONTEXT, memset_kernel, sizeof(vec3) / 4, ((int*)total_upper, NEG_FLT_MAX_BITS, sizeof(vec3) / 4)
-        );
-
-        // compute the total bounds on the GPU
+        // compute the total bounds and the smallest item on the GPU
         wp_launch_device(
             WP_CURRENT_CONTEXT, compute_total_bounds, num_items,
-            (item_lowers, item_uppers, total_lower, total_upper, num_items)
+            (item_lowers, item_uppers, total_lower, total_upper, key_state, num_items)
         );
-
-        // compute the total edge length
-        wp_launch_device(WP_CURRENT_CONTEXT, compute_total_inv_edges, 1, (total_lower, total_upper, total_inv_edges));
     }
 
-    // assign 30-bit Morton code based on the centroid of each triangle and bounds for each leaf
+    if (item_groups && bvh.adaptive_world_id_width) {
+        wp_launch_device(WP_CURRENT_CONTEXT, compute_max_group, num_items, (item_groups, key_state, num_items));
+    }
+
+    // compute the inverse of the total edge lengths and the layout of the sort key
     wp_launch_device(
-        WP_CURRENT_CONTEXT, compute_morton_codes, num_items,
-        (item_lowers, item_uppers, num_items, total_lower, total_inv_edges, indices, keys, item_groups)
+        WP_CURRENT_CONTEXT, compute_total_inv_edges_and_key_layout, 1,
+        (total_lower, total_upper, total_inv_edges, key_state)
     );
 
-    // sort items based on Morton key (note the 64-bit sort key includes group in upper 32 bits and morton code in lower
-    // 32 bits)
+    // assign Morton code based on the centroid of each item, combined with its group id into the 64-bit sort key
+    wp_launch_device(
+        WP_CURRENT_CONTEXT, compute_morton_codes, num_items,
+        (item_lowers, item_uppers, num_items, total_lower, total_inv_edges, indices, keys, item_groups, key_state)
+    );
+
+    // sort items based on the 64-bit key (group id in the high bits, Morton code in the low bits)
     if (!radix_sort_pairs_device(WP_CURRENT_CONTEXT, keys, indices, num_items))
         return false;
     if (!wp_memcpy_d2d(WP_CURRENT_CONTEXT, bvh.primitive_indices, indices, sizeof(int) * num_items))
@@ -607,12 +696,12 @@ bool LinearBVHBuilderGPU::build(
     // build the tree and internal node bounds
     wp_launch_device(
         WP_CURRENT_CONTEXT, build_hierarchy, num_items,
-        (num_items, bvh.root, deltas, keys, num_children, range_lefts, range_rights, bvh.node_parents, bvh.node_lowers,
-         bvh.node_uppers)
+        (num_items, bvh.root, deltas, keys, key_state, num_children, range_lefts, range_rights, bvh.node_parents,
+         bvh.node_lowers, bvh.node_uppers)
     );
     wp_launch_device(
         WP_CURRENT_CONTEXT, mark_packed_leaf_nodes, bvh.max_nodes,
-        (bvh.max_nodes, range_lefts, range_rights, bvh.node_parents, keys, bvh.node_lowers, bvh.node_uppers,
+        (bvh.max_nodes, range_lefts, range_rights, bvh.node_parents, keys, key_state, bvh.node_lowers, bvh.node_uppers,
          bvh.leaf_size)
     );
 
@@ -667,6 +756,7 @@ bool bvh_create_device(
     int constructor_type,
     int* groups,
     int leaf_size,
+    int adaptive_world_id_width,
     BVH& bvh_device_on_host
 )
 {
@@ -712,6 +802,7 @@ bool bvh_create_device(
         bvh_device_on_host.item_uppers = uppers;
         bvh_device_on_host.item_groups = groups;
         bvh_device_on_host.constructor_type = constructor_type;
+        bvh_device_on_host.adaptive_world_id_width = adaptive_world_id_width;
         // node_counts is not allocated for host tree
         bvh_device_on_host.node_counts
             = (int*)wp_alloc_device(WP_CURRENT_CONTEXT, sizeof(int) * bvh_device_on_host.max_nodes, "(native:bvh)");
@@ -728,6 +819,7 @@ bool bvh_create_device(
         bvh_device_on_host.item_groups = groups;
         bvh_device_on_host.context = context ? context : wp_cuda_context_get_current();
         bvh_device_on_host.constructor_type = constructor_type;
+        bvh_device_on_host.adaptive_world_id_width = adaptive_world_id_width;
         if (num_items == 0) {
             return true;
         }
@@ -871,13 +963,21 @@ void wp_bvh_rebuild_device(uint64_t id)
  * can still work. We will only compute the bounding box of a leaf node if its parent is not a leaf node.
  */
 uint64_t wp_bvh_create_device(
-    void* context, wp::vec3* lowers, wp::vec3* uppers, int num_items, int constructor_type, int* groups, int leaf_size
+    void* context,
+    wp::vec3* lowers,
+    wp::vec3* uppers,
+    int num_items,
+    int constructor_type,
+    int* groups,
+    int leaf_size,
+    int adaptive_world_id_width
 )
 {
     ContextGuard guard(context);
     wp::BVH bvh_device_on_host;
     if (!wp::bvh_create_device(
-            WP_CURRENT_CONTEXT, lowers, uppers, num_items, constructor_type, groups, leaf_size, bvh_device_on_host
+            WP_CURRENT_CONTEXT, lowers, uppers, num_items, constructor_type, groups, leaf_size, adaptive_world_id_width,
+            bvh_device_on_host
         )) {
         return 0;
     }
