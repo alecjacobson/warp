@@ -7504,6 +7504,25 @@ def test_capture_with_mesh_velocities_save_rejected(test, device):
     )
 
 
+def test_capture_with_mesh_refit_before_assignment_save_rejected(test, device):
+    """Report a mesh array assignment that follows a recorded refit when rejecting a CUDA save."""
+    mesh = _make_triangle_mesh(device)
+    new_velocities = wp.clone(mesh.velocities)
+
+    wp.load_module(device=device)
+    with wp.ScopedCapture(device=device, apic=True, force_module_load=False) as capture:
+        mesh.refit()
+        mesh.velocities = new_velocities
+
+    # A CUDA graph that records the assignment cannot be replayed safely, whichever operation
+    # comes first. A CPU graph can, so its error names the first operation and offers replay.
+    if device.is_cuda:
+        pattern = r"wp\.Mesh\.velocities.*before the capture"
+    else:
+        pattern = r"wp\.Mesh\.refit\(\).*in-process"
+    _assert_capture_save_rejected(test, capture.graph, "mesh_refit_then_velocities_should_not_save", pattern)
+
+
 def _make_rebuildable_voxel_volume(device):
     return wp.Volume.allocate_by_voxels(
         wp.array([[0, 0, 0]], dtype=wp.int32, device=device),
@@ -7630,6 +7649,12 @@ add_function_test(
     "test_capture_with_mesh_velocities_save_rejected",
     test_capture_with_mesh_velocities_save_rejected,
     devices=devices,
+)
+add_function_test(
+    TestApic,
+    "test_capture_with_mesh_refit_before_assignment_save_rejected",
+    test_capture_with_mesh_refit_before_assignment_save_rejected,
+    devices=devices_with_graph_capture_allocation,
 )
 add_function_test(
     TestApic,
