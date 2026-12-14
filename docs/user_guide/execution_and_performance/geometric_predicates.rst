@@ -13,6 +13,14 @@ some threads. It is a good default on CPU and for inexpensive GPU tests such as
 :func:`insphere` and :func:`insphere_weighted`, where even a few expensive
 retries can dominate a kernel.
 
+The scalar call returns the exact sign as a ``float32``: -1.0, 0.0 or +1.0. If
+the kernel also needs a magnitude, pass ``estimate=True`` to get an approximate
+determinant with the same sign from the same evaluation. Pass the flag as a
+constant, so that a sign-only kernel compiles without the estimate code. Where
+a predicate certifies its sign in the input precision, the estimate costs the
+same as the sign. A query that needs the exact expansion pays for converting
+the result, which is most visible for binary64 sites.
+
 * **If the kernel needs the sign immediately**, try ``*_cooperative`` when all
   lanes in a tiled block can reach the call. Each active lane supplies its own
   query. Padded lanes participate with finite dummy operands and ``active=False``.
@@ -52,10 +60,10 @@ two ways:
 
 * **Block size.** A launch fails with ``CUDA error 701: too many resources
   requested for launch`` when ``register_count * block_dim`` exceeds 65,536.
-  Binary64 ``*_with_estimate`` calls, and binary64 :func:`insphere` and
-  :func:`insphere_weighted` in their scalar and ``*_slow_expansion`` forms,
+  Binary64 scalar calls with ``estimate=True``, and binary64 :func:`insphere`
+  and :func:`insphere_weighted` in their scalar and ``*_slow_expansion`` forms,
   compile to the 255-register maximum. Launch them with ``block_dim`` of at
-  most 256, which is the default. The other calls take roughly 25 to 130
+  most 256, which is the default. The other calls take roughly 25 to 140
   registers in a minimal kernel, so check before using a ``block_dim`` of 512
   or more.
 * **Stack memory.** When a kernel is first launched, the driver reserves its

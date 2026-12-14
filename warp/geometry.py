@@ -30,11 +30,16 @@ A zero preserves a tie for the caller's boundary or perturbation rule.
 Multiply a circle or sphere sign by the orientation sign for a winding-independent
 inside test on a nonsingular base.
 
-Scalar calls can occur in divergent control flow. Use ``_with_estimate`` for
-a signed FP64 magnitude in determinant units and ``_approx`` for a determinant
-in the input precision. For FP64 sites the estimate may round to signed zero
-or infinity. Read the separate ``sign`` field for decisions. Only a certified ``_fast_filter`` result carries a usable
-sign. Retry uncertain cases with ``_slow_expansion`` on the original operands.
+Scalar calls can occur in divergent control flow. The base call of each family,
+such as :func:`orient3d`, returns its exact sign as a ``float32`` value of
+-1.0, 0.0 or +1.0. With ``estimate=True`` it returns an approximate determinant
+instead. A nonzero estimate is clamped to the normal ``float32`` range, so
+comparing either result with zero is exact. Pass the flag as a constant: with
+a variable, the kernel compiles both paths. Use ``_approx`` for a differentiable
+determinant in the input precision, whose sign can be wrong near a tie. The
+``_slow_expansion`` and ``_cooperative`` calls return the exact sign as an
+``int32``. Only a certified ``_fast_filter`` result carries a usable sign. Retry
+uncertain cases with ``_slow_expansion`` on the original operands.
 Nonfinite sites and weights are outside the contract: ``_fast_filter`` reports
 ``PredicateStatus.INVALID`` for them, and every other call returns an unspecified
 result.
@@ -99,7 +104,6 @@ from warp._src.geometry import super_fibonacci as super_fibonacci
 from warp._src.geometry import swept_volume_sdf as swept_volume_sdf
 
 from warp._src.geometry._predicate_math import (
-    PredicateEstimate as PredicateEstimate,
     PredicateFilterResult as PredicateFilterResult,
     PredicateStatus as PredicateStatus,
 )
@@ -116,8 +120,6 @@ from warp._src.geometry.predicates import (
     incircle_weighted_fast_filter as incircle_weighted_fast_filter,
     incircle_weighted_slow_expansion as incircle_weighted_slow_expansion,
     incircle_weighted_slow_expansion_cooperative as incircle_weighted_slow_expansion_cooperative,
-    incircle_weighted_with_estimate as incircle_weighted_with_estimate,
-    incircle_with_estimate as incircle_with_estimate,
     insphere as insphere,
     insphere_approx as insphere_approx,
     insphere_cooperative as insphere_cooperative,
@@ -130,20 +132,16 @@ from warp._src.geometry.predicates import (
     insphere_weighted_fast_filter as insphere_weighted_fast_filter,
     insphere_weighted_slow_expansion as insphere_weighted_slow_expansion,
     insphere_weighted_slow_expansion_cooperative as insphere_weighted_slow_expansion_cooperative,
-    insphere_weighted_with_estimate as insphere_weighted_with_estimate,
-    insphere_with_estimate as insphere_with_estimate,
     orient2d as orient2d,
     orient2d_approx as orient2d_approx,
     orient2d_cooperative as orient2d_cooperative,
     orient2d_fast_filter as orient2d_fast_filter,
     orient2d_slow_expansion as orient2d_slow_expansion,
     orient2d_slow_expansion_cooperative as orient2d_slow_expansion_cooperative,
-    orient2d_with_estimate as orient2d_with_estimate,
     orient3d as orient3d,
     orient3d_approx as orient3d_approx,
     orient3d_cooperative as orient3d_cooperative,
     orient3d_fast_filter as orient3d_fast_filter,
     orient3d_slow_expansion as orient3d_slow_expansion,
     orient3d_slow_expansion_cooperative as orient3d_slow_expansion_cooperative,
-    orient3d_with_estimate as orient3d_with_estimate,
 )

@@ -31,17 +31,18 @@ class PredicateFilterResult:
     sign: wp.int32
 
 
-@wp.struct
-class PredicateEstimate:
-    """Result of a geometric predicate with a determinant estimate.
+_F32_MIN = wp.constant(wp.float32(2.0**-126))
+_F32_MAX = wp.constant(wp.float32((2.0 - 2.0**-23) * 2.0**127))
 
-    ``sign`` is the exact sign of the stored inputs. ``estimate`` is a signed
-    binary64 approximation of the determinant in the original units. It can
-    overflow to signed infinity or underflow to signed zero for binary64 inputs.
-    """
 
-    sign: wp.int32
-    estimate: wp.float64
+@wp.func
+def _narrow_estimate(value: wp.float64, sign: int):
+    # A nonzero determinant stays nonzero, normal and finite in binary32, so
+    # comparing the estimate with zero gives the exact sign in any caller mode.
+    if sign == 0:
+        return wp.float32(0.0)
+    magnitude = wp.float32(wp.clamp(wp.abs(value), wp.float64(_F32_MIN), wp.float64(_F32_MAX)))
+    return wp.where(sign > 0, magnitude, -magnitude)
 
 
 @wp.func
@@ -122,8 +123,12 @@ def _magnitude_high_word(value: wp.float64):
     return wp.int32(wp.cast(value, wp.uint64) >> wp.uint64(32)) & 0x7FFFFFFF
 
 
-def _make_exponent_sign(name, dim, dtype, operations, *, lifted=False, weighted=False):
-    """First-stage sign test in the input precision, including additive power weights."""
+def _make_exponent_stage(name, dim, dtype, operations, *, lifted=False, weighted=False):
+    """First-stage test in the input precision, including additive power weights.
+
+    Returns two functions that share the test: one for the exact sign and one
+    for a binary32 determinant estimate with that sign.
+    """
     order = dim + int(lifted)
     degree = dim + 2 * int(lifted)
     lift_bits = (dim + int(weighted) - 1).bit_length() if lifted else 0
@@ -141,36 +146,48 @@ def _make_exponent_sign(name, dim, dtype, operations, *, lifted=False, weighted=
         else:
             return _magnitude_high_word(v)
 
-    @wp.func(name=f"_{name}_exponent_sign_{dtype.__name__}")
-    def sign(points: Points):
-        largest = int(0)
-        largest_weight = int(0)
-        for i in range(wp.static(order)):
-            for j in range(wp.static(dim)):
-                largest = wp.max(largest, magnitude(points[i, j] - points[wp.static(order), j]))
+    def make(estimate):
+        @wp.func(name=f"_{name}_exponent_{'estimate' if estimate else 'sign'}_{dtype.__name__}")
+        def stage(points: Points):
+            largest = int(0)
+            largest_weight = int(0)
+            for i in range(wp.static(order)):
+                for j in range(wp.static(dim)):
+                    largest = wp.max(largest, magnitude(points[i, j] - points[wp.static(order), j]))
+                if wp.static(weighted):
+                    largest_weight = wp.max(
+                        largest_weight, magnitude(points[i, wp.static(dim)] - points[wp.static(order), wp.static(dim)])
+                    )
+            # M < 2^a. Bounding |degree*a| leaves headroom for intermediate
+            # products and for absolute errors from underflow.
+            a = (largest >> wp.static(shift)) - wp.static(bias - 1)
+            in_range = a >= wp.static(-limit) and a <= wp.static(limit)
+            threshold = wp.static(degree) * a + wp.static(lift_bits - margin)
             if wp.static(weighted):
-                largest_weight = wp.max(
-                    largest_weight, magnitude(points[i, wp.static(dim)] - points[wp.static(order), wp.static(dim)])
-                )
-        # M < 2^a. Bounding |degree*a| leaves headroom for intermediate
-        # products and for absolute errors from underflow.
-        a = (largest >> wp.static(shift)) - wp.static(bias - 1)
-        in_range = a >= wp.static(-limit) and a <= wp.static(limit)
-        threshold = wp.static(degree) * a + wp.static(lift_bits - margin)
-        if wp.static(weighted):
-            # A lifted row contains squared differences and a weight difference.
-            # Enlarge its scale if weights dominate; a common weight cancels.
-            j_weight = (largest_weight >> wp.static(shift)) - wp.static(bias - 1)
-            threshold += wp.max(0, j_weight - 2 * a)
-            in_range = in_range and j_weight <= wp.static(2 * limit)
-        if in_range:
-            value = operations.approx(points)
-            exponent = (magnitude(value) >> wp.static(shift)) - wp.static(bias)
-            if exponent >= threshold:
-                return wp.where(value > dtype(0.0), 1, -1)
-        return operations.sign(points)
+                # A lifted row contains squared differences and a weight difference.
+                # Enlarge its scale if weights dominate; a common weight cancels.
+                j_weight = (largest_weight >> wp.static(shift)) - wp.static(bias - 1)
+                threshold += wp.max(0, j_weight - 2 * a)
+                in_range = in_range and j_weight <= wp.static(2 * limit)
+            if in_range:
+                value = operations.approx(points)
+                exponent = (magnitude(value) >> wp.static(shift)) - wp.static(bias)
+                if exponent >= threshold:
+                    if wp.static(estimate and narrow):
+                        # The certified value is a normal binary32 number.
+                        return value
+                    elif wp.static(estimate):
+                        return _narrow_estimate(value, wp.where(value > dtype(0.0), 1, -1))
+                    else:
+                        return wp.where(value > dtype(0.0), 1, -1)
+            if wp.static(estimate):
+                return operations.estimate(points)
+            else:
+                return operations.sign(points)
 
-    return sign
+        return stage
+
+    return make(False), make(True)
 
 
 @wp.func
@@ -484,53 +501,33 @@ def _make_operations(name, dim, lifted, weighted=False, dtype=wp.float32):
                 v = (_MASK - (words[k] & _MASK)) + carry
                 words[k] = v & _MASK
                 carry = v >> _SHIFT
-        result = PredicateEstimate()
         if wp.static(double):
-            # Convert the exact integer magnitude to binary64, including ties
-            # at the subnormal and overflow boundaries. Keep the sign separately.
+            # Binary32 accuracy needs only the three leading digits. Clamp by
+            # the exponent first so that no value leaves the binary64 range.
             top = int(-1)
             for k in range(wp.static(digits)):
                 if words[k] != wp.int64(0):
                     top = k
             if top < 0:
-                return result
-            word_exponent = int(wp.cast(wp.float64(words[top]), wp.int64) >> wp.int64(52)) - 1023
-            high = 24 * top + word_exponent
-            exponent = high - wp.static(unit_exponent * degree)
-            cut = wp.max(high - 52, wp.static(unit_exponent * degree - 1074))
-            mantissa = wp.int64(0)
-            for j in range(53):
-                pos = cut + j
-                if pos // 24 < wp.static(digits):
-                    bit = (words[pos // 24] >> wp.int64(pos % 24)) & wp.int64(1)
-                    mantissa |= bit << wp.int64(j)
-            guard_digit = (cut - 1) // 24
-            guard_mask = wp.int64(1) << wp.int64((cut - 1) % 24)
-            if (words[guard_digit] & guard_mask) != wp.int64(0):
-                sticky = words[guard_digit] & (guard_mask - wp.int64(1))
-                for k in range(guard_digit):
-                    sticky |= words[k]
-                if sticky != wp.int64(0) or (mantissa & wp.int64(1)) != wp.int64(0):
-                    mantissa += wp.int64(1)
-            encoded = mantissa
-            if exponent > 1023:
-                encoded = wp.static(wp.int64(0x7FF0000000000000))
-            elif exponent >= -1022:
-                encoded += wp.int64(exponent + 1022) << wp.int64(52)
-            bits = wp.uint64(encoded)
-            if negative:
-                bits |= wp.static(wp.uint64(1 << 63))
-            result.sign = wp.where(negative, -1, 1)
-            result.estimate = wp.cast(bits, wp.float64)
-            return result
+                return wp.float32(0.0)
+            leading = wp.float64(words[top])
+            exponent = 24 * top - wp.static(unit_exponent * degree)
+            for k in range(1, 3):
+                if top >= k:
+                    leading = leading * wp.static(wp.float64(2.0**24)) + wp.float64(words[top - k])
+                    exponent -= 24
+            high = exponent + int(wp.cast(leading, wp.int64) >> wp.int64(52)) - 1023
+            if high > 127:
+                return wp.where(negative, -_F32_MAX, _F32_MAX)
+            if high < -126:
+                return wp.where(negative, -_F32_MIN, _F32_MIN)
+            return _narrow_estimate(leading * _power_of_two(exponent), wp.where(negative, -1, 1))
         # Scale before adding. All digit powers and nonzero results fit in
         # normal FP64, even at the extremes of the finite binary32 domain.
         value = wp.float64(0.0)
         for k in range(wp.static(digits)):
             value += wp.float64(words[k]) * _power_of_two(24 * k - wp.static(149 * degree))
-        result.sign = wp.where(value == wp.float64(0.0), 0, wp.where(negative, -1, 1))
-        result.estimate = wp.where(negative, -value, value)
-        return result
+        return _narrow_estimate(value, wp.where(value == wp.float64(0.0), 0, wp.where(negative, -1, 1)))
 
     def make_expansion(finalize, suffix):
         @wp.func(name=f"_{name}_expand_{suffix}", inline=False)
@@ -573,7 +570,7 @@ def _make_operations(name, dim, lifted, weighted=False, dtype=wp.float32):
         filtered, value = filter_estimate(points)
         if filtered.status == int(PredicateStatus.UNCERTAIN):
             return expand_estimate(points)
-        return PredicateEstimate(filtered.sign, value)
+        return _narrow_estimate(value, filtered.sign)
 
     @wp.func(name=f"_{name}_expand_cooperative")
     def expand_cooperative(points: Points, lane: int):
