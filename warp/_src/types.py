@@ -7009,7 +7009,9 @@ class Bvh:
         Args:
             lowers: Array of lower bounds of data type :class:`warp.vec3`.
             uppers: Array of upper bounds of data type :class:`warp.vec3`.
-              ``lowers`` and ``uppers`` must live on the same device.
+              ``lowers`` and ``uppers`` must live on the same device. To index points, pass the same array as
+              ``lowers`` and ``uppers``. For such a tree without ``groups``, the ``"lbvh"`` constructor on CUDA
+              orders the points with one scale for all axes, which keeps queries fast on thin point clouds.
             constructor: The construction algorithm used to build the tree.
               Valid choices are ``"sah"``, ``"median"``, ``"lbvh"``, ``"cubql"``, or ``None``.
               When ``None``, the default constructor will be used (see the note).

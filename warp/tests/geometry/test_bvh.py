@@ -1459,6 +1459,41 @@ def test_lbvh_morton_width_follows_item_size(test, device):
     test.assertFalse(np.array_equal(adaptive[0], fixed[0]) and np.array_equal(adaptive[1], fixed[1]))
 
 
+def test_lbvh_point_cloud_uniform_morton_scale(test, device):
+    """Order the points of a thin cloud with one Morton scale for all axes."""
+    rng = np.random.default_rng(5)
+    # 20k points in a slab of 1 x 1 x 0.001
+    points_np = rng.random((20000, 3)).astype(np.float32)
+    points_np[:, 2] *= np.float32(1.0e-3)
+    points = wp.array(points_np, dtype=wp.vec3, device=device)
+    # one array as both bounds marks the items as points; a copy as the upper bounds does not
+    point_bvh = wp.Bvh(points, points, constructor="lbvh", leaf_size=4)
+    box_bvh = wp.Bvh(points, wp.clone(points), constructor="lbvh", leaf_size=4)
+
+    # nodes that box queries around a sample of the points have to test
+    half = np.float32(0.01)
+    point_work = 0
+    box_work = 0
+    for center in points_np[:32]:
+        point_work += _device_bvh_query_work(point_bvh, center - half, center + half)
+        box_work += _device_bvh_query_work(box_bvh, center - half, center + half)
+    test.assertLess(point_work, 0.5 * box_work)
+
+    # both trees give the same query results as a brute-force check
+    query_lower = np.array([0.4, 0.4, 0.0], dtype=np.float32)
+    query_upper = np.array([0.5, 0.5, 1.0e-3], dtype=np.float32)
+    expected = np.all((points_np >= query_lower) & (points_np <= query_upper), axis=1)
+    for bvh in (point_bvh, box_bvh):
+        bounds_intersected = wp.zeros(len(points_np), dtype=int, device=device)
+        wp.launch(
+            bvh_query_aabb,
+            dim=1,
+            inputs=[bvh.id, wp.vec3(*query_lower), wp.vec3(*query_upper), bounds_intersected],
+            device=device,
+        )
+        assert_np_equal(bounds_intersected.numpy().astype(bool), expected)
+
+
 def test_lbvh_adaptive_world_id_width_flag(test, device):
     """Return correct query results with both key layouts, with and without groups."""
     rng = np.random.default_rng(11)
@@ -1641,6 +1676,12 @@ add_function_test(
     TestBvh,
     "test_lbvh_morton_width_follows_item_size",
     test_lbvh_morton_width_follows_item_size,
+    devices=cuda_devices,
+)
+add_function_test(
+    TestBvh,
+    "test_lbvh_point_cloud_uniform_morton_scale",
+    test_lbvh_point_cloud_uniform_morton_scale,
     devices=cuda_devices,
 )
 add_function_test(
