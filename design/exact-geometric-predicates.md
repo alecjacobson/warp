@@ -34,7 +34,7 @@ ffHull's implemented `o3d_sign` applies a Shewchuk-style permanent bound, then g
 
 ## Proposed API
 
-The `warp.geometry` API is listed below. The base call of each family returns its sign as a `wp.float32` and takes an `estimate` flag that requests an approximate determinant instead. [Why the estimate is a flag](#callers-that-need-the-determinant-magnitude)
+The `warp.geometry` API is listed below. The base call of each family returns `(sign, estimate, valid)` and takes an `estimate` flag that requests the determinant estimate. [Why one call returns three values](#callers-that-need-the-determinant-magnitude)
 
 ```text
 orient2d                              incircle                              incircle_weighted
@@ -52,7 +52,7 @@ orient3d_slow_expansion               insphere_slow_expansion               insp
 orient3d_slow_expansion_cooperative   insphere_slow_expansion_cooperative   insphere_weighted_slow_expansion_cooperative
 ```
 
-Every listed function has two same-name overloads. Pass finite `wp.vec2` or `wp.vec3` sites with `wp.float32` weights, or finite `wp.vec2d` or `wp.vec3d` sites with `wp.float64` weights. Keep every site and weight in a call in the same precision. The six scalar calls below return a nondifferentiable `wp.float32` sign (−1.0, 0.0 or +1.0), take a trailing `estimate` flag, and can run in divergent control flow. Zero means the determinant of the stored inputs is exactly zero. Each variant takes the same sites and weights in the same order. The filtered cooperative calls take a trailing `active` flag. With each `*_slow_expansion_cooperative` call, the entire block supplies one common query and every lane gets its sign.
+Every listed function has two same-name overloads. Pass finite `wp.vec2` or `wp.vec3` sites with `wp.float32` weights, or finite `wp.vec2d` or `wp.vec3d` sites with `wp.float64` weights. Keep every site and weight in a call in the same precision. The six scalar calls below return a nondifferentiable `wp.int32` sign (−1, 0 or +1) as the first of three values, take a trailing `estimate` flag, and can run in divergent control flow. Zero means the determinant of the stored inputs is exactly zero. Each variant takes the same sites and weights in the same order. The filtered cooperative calls take a trailing `active` flag. With each `*_slow_expansion_cooperative` call, the entire block supplies one common query and every lane gets its sign.
 
 | Scalar call | Meaning of a positive result |
 | --- | --- |
@@ -74,9 +74,14 @@ import warp.geometry as geo
 
 @wp.func
 def should_flip(c: wp.vec2, a: wp.vec2, b: wp.vec2, d: wp.vec2):
-    if geo.orient2d(c, a, d) <= 0 or geo.orient2d(c, d, b) <= 0:
+    left, estimate, valid = geo.orient2d(c, a, d)
+    if left <= 0:
         return False
-    return geo.incircle(c, a, b, d) > 0
+    right, estimate, valid = geo.orient2d(c, d, b)
+    if right <= 0:
+        return False
+    inside, estimate, valid = geo.incircle(c, a, b, d)
+    return inside > 0
 ```
 
 For a 2D example, the fourth corner of a unit square lies exactly on the circumcircle of the other three. Giving only the query a positive weight moves it inside in the power test.
@@ -84,40 +89,42 @@ For a 2D example, the fourth corner of a unit square lies exactly on the circumc
 ```python
 # Inside a kernel
 a, b, c, q = wp.vec2(0.0, 0.0), wp.vec2(1.0, 0.0), wp.vec2(0.0, 1.0), wp.vec2(1.0, 1.0)
-ordinary = geo.incircle(a, b, c, q)  # 0
-weighted = geo.incircle_weighted(a, b, c, q, 0.0, 0.0, 0.0, 0.5)  # +1
+ordinary, estimate, valid = geo.incircle(a, b, c, q)  # 0
+weighted, estimate, valid = geo.incircle_weighted(a, b, c, q, 0.0, 0.0, 0.0, 0.5)  # +1
 ```
 
 In 3D, take `(a,b,c,d) = (0,ex,ey,ez)` and `q = (1,1,1)`. All five points lie on the same sphere. Giving only the query a positive weight makes its power distance strictly smaller than the defining sites' power distance. The orientation product handles either winding of the tetrahedron.
 
 ```python
 # Inside a kernel, with the five wp.vec3 values above
-orientation = geo.orient3d(a, b, c, d)  # -1
-ordinary = geo.insphere(a, b, c, d, q)  #  0
-weighted = geo.insphere_weighted(a, b, c, d, q, 0.0, 0.0, 0.0, 0.0, 0.5)  # -1
+orientation, estimate, valid = geo.orient3d(a, b, c, d)  # -1
+ordinary, estimate, valid = geo.insphere(a, b, c, d, q)  #  0
+weighted, estimate, valid = geo.insphere_weighted(a, b, c, d, q, 0.0, 0.0, 0.0, 0.0, 0.5)  # -1
 inside = orientation * weighted > 0  # True
 ```
 
 ### Callers that need the determinant magnitude
 
-For all six predicates, `*_approx` returns the rounded determinant in the input precision. The base call with `estimate=True` returns an approximate determinant as a `wp.float32` whose comparison with zero is exact. Take the oriented face `(0, ex, ey)` and two query points at `(0, 0, -1)` and `(0, 0, -4)`. Both have orientation sign +1. Their determinants are +1 and +4. ffHull ranks candidate points by that difference with its own rounded FP64 determinant, evaluated identically in its maximum and matching passes, which is what `_approx` provides. Warpower needs the determinant in physical units to compute tetrahedron volumes. It evaluates ordinary tetrahedra in its own FP64 arithmetic and asks the exact predicate only for nearly flat ones. [ffHull pivot selection][grow] · [Warpower stable volume][volume]
+For all six predicates, `*_approx` returns the rounded determinant in the input precision. The base call with `estimate=True` also returns an approximate determinant in the precision of the sites. Take the oriented face `(0, ex, ey)` and two query points at `(0, 0, -1)` and `(0, 0, -4)`. Both have orientation sign +1. Their determinants are +1 and +4. ffHull ranks candidate points by that difference with its own rounded FP64 determinant, evaluated identically in its maximum and matching passes, which is what `_approx` provides. Warpower needs the determinant in physical units to compute tetrahedron volumes. It evaluates ordinary tetrahedra in its own FP64 arithmetic and asks the exact predicate only for nearly flat ones. [ffHull pivot selection][grow] · [Warpower stable volume][volume]
 
 | Proposed call | Result for finite FP32 or FP64 sites | Caller |
 | --- | --- | --- |
-| `orient3d(a, b, c, d)` | Exact sign as a `wp.float32`: −1.0, 0.0 or +1.0 | Classify visibility or winding. |
+| `orient3d(a, b, c, d)` | `(sign, estimate, valid)` with the exact `wp.int32` sign and a NaN estimate | Classify visibility or winding. |
 | `orient3d_approx(a, b, c, d)` | Rounded signed determinant in the input precision | Rank candidates when the existing floating-point score is sufficient. ffHull's FP64 maximum and matching passes must evaluate the same expression in the same precision. |
-| `orient3d(a, b, c, d, estimate=True)` | Approximate determinant as a `wp.float32` with the exact sign. A nonzero value is clamped into the normal binary32 range. | Obtain a physical volume and its orientation from one evaluation where the caller's own determinant cannot be trusted. `orient2d(a, b, c, estimate=True)` supplies twice the signed area. |
+| `orient3d(a, b, c, d, estimate=True)` | The same three values, with the estimate set to an approximate determinant in the precision of the sites | Obtain a physical volume and its orientation from one evaluation where the caller's own determinant cannot be trusted. `orient2d(a, b, c, estimate=True)` supplies twice the signed area. |
 
-**Why the estimate is a flag.** A `wp.func` argument cannot change the function's return type, so one call that serves both kinds of caller needs one type, and a `wp.float32` holds the sign and the estimate alike. Earlier revisions had separate `*_with_estimate` functions that returned the exact sign together with an FP64 estimate. A sign-only caller could not reuse them, because discarding the estimate left its cost in the compiled kernel. Their FP64 value could also round a nonzero determinant to zero or infinity, which is why they carried a separate sign. When the flag is passed as a constant, the compiler drops the unused branch, and a sign-only kernel is the same size and speed as before. A variable flag keeps both branches. The cooperative calls return a `wp.int32` sign and take no flag. A cooperative estimate remains open. [Measurements](#one-call-for-the-sign-and-the-estimate)
+**Why one call returns three values.** A `wp.func` argument cannot change the function's return type, so one call that serves sign-only and magnitude callers returns the same values to both: the exact `wp.int32` sign, an estimate and a validity flag. Without the flag the estimate is a NaN constant. When the flag is passed as a constant, the compiler drops the unused branch, and a sign-only kernel runs as fast as one that calls a sign-only function. A variable flag keeps both branches. Earlier revisions had separate `*_with_estimate` functions that returned a struct with the exact sign and an FP64 estimate. A sign-only caller could not reuse them, because discarding the estimate left its cost in the compiled kernel. An intermediate revision returned a single float that held either the sign or the estimate. Converting an FP64 sign back to an integer then cost up to 4%, and the estimate needed a clamp to keep its sign exact. A tuple adds no public result type. A kernel has to unpack it into three variables before use, and `_` cannot stand in for two of them, because Warp gives each variable one type. The cooperative calls return a `wp.int32` sign and take no flag. A cooperative estimate remains open. [Measurements](#one-call-for-the-sign-and-the-estimate)
 
-With `estimate=True`, each stage returns the determinant it certified: the input-precision first stage where a family has one, then the FP64 filter. On an uncertain result, the estimate comes from the expansion that resolved the sign. This matters for the near-coplanar example above, where the raw determinant rounded to zero. The result is narrowed to `wp.float32`, and a nonzero magnitude is clamped into the normal binary32 range from `2^-126` to `(2 - 2^-23) * 2^127`. For FP32 and FP64 sites alike, the estimate therefore has the exact sign and is zero exactly on a tie, under either caller setting of `fast_math`. Its magnitude is approximate and saturates outside that range. Correct rounding, an exact ordering of nearly equal scores and an exact comparison with a nonzero threshold would each require stronger guarantees.
+With `estimate=True`, each stage returns the determinant it certified: the input-precision first stage where a family has one, then the FP64 filter. On an uncertain result, the estimate comes from the expansion that resolved the sign. This matters for the near-coplanar example above, where the raw determinant rounded to zero. The estimate has the precision of the sites. For FP64 sites the expansion's result is rounded to nearest with ties to even, including at the normal/subnormal boundary, and it can overflow to signed infinity or round to signed zero on a nonzero determinant. For FP32 sites a nonzero determinant is always a normal FP64 number, and the estimate is that number narrowed to FP32, so it can also round to zero or overflow. Read the sign from the first return value. A caller that needs the FP64 magnitude of FP32 sites can widen them and call the FP64 overload, which evaluates the same determinant. After a certified floating-point stage the magnitude is approximate. Correct rounding, an exact ordering of nearly equal scores and an exact comparison with a nonzero threshold would each require stronger guarantees.
+
+`valid` is `False` when a site or weight is not finite. The sign is then 0 and the estimate NaN, under either caller setting of `fast_math`. Validity adds no test to the fast path. A nonfinite operand makes a coordinate difference nonfinite, which no floating-point stage certifies, and the filter that runs next inspects the operand bits.
 
 Restore determinant units if the fallback rescales coordinates. For example, scaling all coordinates by `2^k` multiplies an `orient3d` determinant by `2^(3k)`. Track the exponent through the fallback and undo it when forming the estimate. For the weighted predicates, scale weights by `2^(2k)`. The determinant then scales by `2^(4k)` for a power circle and `2^(5k)` for a power sphere. A sign-only path can discard the scale.
 
 ```python
 # Warpower uses det(b-a, c-a, d-a), the opposite orientation convention.
-determinant = geo.orient3d(a, b, c, d, estimate=True)
-inverted = determinant > 0.0
+sign, determinant, valid = geo.orient3d(a, b, c, d, estimate=True)
+winding = -sign
 signed_volume = -wp.float64(determinant) / wp.float64(6.0)
 ```
 
@@ -267,7 +274,7 @@ Keep the slow helper's contract narrower than the public collective's. The helpe
 
 ## Implemented arithmetic
 
-All six families provide the six call forms in the [API list](#proposed-api), including direct block-cooperative expansion. The base call returns a `wp.float32` sign and takes the `estimate` flag. Filtered cooperative calls return each active lane's sign, with zero for padding. All six forms accept either precision. A cooperative estimate remains open. The exact path works under either caller setting for `fast_math` and `fuse_fp` using pure Warp operations. Function-local compiler options remain a separate [upstream proposal][func-fp-issue]. [Device arithmetic](../warp/_src/geometry/_predicate_math.py) · [Public wrappers](../warp/_src/geometry/predicates.py)
+All six families provide the six call forms in the [API list](#proposed-api), including direct block-cooperative expansion. The base call returns `(sign, estimate, valid)` and takes the `estimate` flag. Filtered cooperative calls return each active lane's sign, with zero for padding. All six forms accept either precision. A cooperative estimate remains open. The exact path works under either caller setting for `fast_math` and `fuse_fp` using pure Warp operations. Function-local compiler options remain a separate [upstream proposal][func-fp-issue]. [Device arithmetic](../warp/_src/geometry/_predicate_math.py) · [Public wrappers](../warp/_src/geometry/predicates.py)
 
 **Filter.** Test input exponent bits for nonfinite coordinates and weights. Widen binary32 operands before subtraction, reconstructing their subnormals from their bits. For binary64, use the input values directly within the range described below. Evaluate the translated determinant in binary64. Let `M` be the largest absolute coordinate difference. For orientation in dimension `d` use `S = M^d`. For power tests multiply this by `d M² + max |w_i-w_q|`. When the first filter is uncertain on a lifted determinant, choose an original coordinate `h_k` on each axis and replace the squared lift by `sum((p_k-q_k)(p_k-h_k)) - (w_p-w_q)`. This adds a linear combination of coordinate columns to the lift, preserving both determinant sign and magnitude. For this evaluation the lift factor in `S` is the maximum sum of absolute products and absolute weight difference in any row. This can certify every corner of an axis-aligned box with common weights.
 
@@ -283,7 +290,7 @@ For unlifted FP64 orientations, a second certificate uses the translated differe
 
 **Certifying a tie.** Strip the significand's trailing zero bits to find a common power-of-two coordinate unit `g`. Each coordinate column is divisible by `g`. A lifted column is divisible by the smaller of `g²` and the grid unit of the contributing weights. Equal weights cancel. The determinant therefore lies on a known grid of spacing `G`. If `|value| + error < G/2`, the only possible exact value is zero. The factor of two leaves room for rounding the positive interval endpoint. This step applies the lattice idea to arbitrary power-of-two scales, including translated integer shells.
 
-**Fallback.** For binary32, decode each original coordinate into a signed 24-bit significand and an exponent, and expand the homogeneous determinant in radix `2^24`. In the common integer units a power weight occupies one degree-two slot. A product needs at most five limbs. One signed bin receives at most 480 contributions of magnitude below `2^47`, so their sum and the carry fit in `int64` in any reduction order. Each coordinate in units of `2^-149` occupies at most 277 bits. For degree `k`, `277k + 10` magnitude bits plus a sign-extension digit cover the determinant. Carry propagation gives the exact sign. The estimate converts the leading digits of the normalized magnitude back to determinant units and narrows them to binary32. An estimate from a certified floating-point stage can have larger relative error near cancellation. The public `_slow_expansion` uses this fixed-radix integer expansion. It requires no error-free floating-point transform.
+**Fallback.** For binary32, decode each original coordinate into a signed 24-bit significand and an exponent, and expand the homogeneous determinant in radix `2^24`. In the common integer units a power weight occupies one degree-two slot. A product needs at most five limbs. One signed bin receives at most 480 contributions of magnitude below `2^47`, so their sum and the carry fit in `int64` in any reduction order. Each coordinate in units of `2^-149` occupies at most 277 bits. For degree `k`, `277k + 10` magnitude bits plus a sign-extension digit cover the determinant. Carry propagation gives the exact sign. The estimate converts the normalized magnitude back to determinant units, rounded to nearest in binary64 for FP64 sites and narrowed to binary32 for FP32 sites. An estimate from a certified floating-point stage can have larger relative error near cancellation. The public `_slow_expansion` uses this fixed-radix integer expansion. It requires no error-free floating-point transform.
 
 For binary64, decode 53-bit significands and multiply their three radix-`2^24` limbs with integer carries. Finite coordinates in units of `2^-1074` occupy at most 2,098 bits. A degree-five product takes at most 12 limbs. Align the negative power weight with a shift of 1,074 bits because it replaces two coordinate factors. The monomial count and per-bin contribution bounds are the same in both precisions. The FP64 fallback normalizes the final integer once, extracts the leading 53 bits for the magnitude and rounds using the discarded bits. Carry propagation establishes the sign independently of that conversion.
 
@@ -445,34 +452,36 @@ The [CUDA 13.2 timing refresh](exact-predicate-timings.md) reports the current i
 
 The benchmark harnesses and measurement CSVs are not part of the Warp repository. They are kept on the development branch at [alecjacobson/warp@9a90af93c](https://github.com/alecjacobson/warp/tree/9a90af93c8c4f032dcaa93a880f384a4f1f5dfc3/tools/experiments), and the `tools.experiments` commands in this document run from a checkout of that commit.
 
-The 84 CPU and CUDA unit tests exercise all four combinations of caller `fast_math` and `fuse_fp`. An additional 2,049 cases per family used uniformly sampled finite binary32 bit patterns, with every fifth query repeated. Scalar, forced expansion and cooperative results agreed with independent rational determinants on both devices for all 12,294 inputs. With the earlier FP64 `*_with_estimate` functions, the largest observed relative error of a nonzero estimate on the 67-case per-family regression corpus was `1.18e-10` (incircle), the sign was exact throughout, and the physical-volume adapter `-estimate / 6` agreed with Warpower on an ordinary tetrahedron, the nearly flat signed fixtures and exact zero. The unit tests now check the `wp.float32` estimate on the same corpus. Its sign matches the rational determinant on every case. Where no floating-point stage certifies the sign, it equals the determinant, clamped into the normal binary32 range, to a relative `1e-6`. Each `_approx` gradient also matched the polynomial derivative on an integer-coordinate fixture. [Regression tests](../warp/tests/geometry/test_predicates.py) · [Rational oracle](../warp/tests/geometry/_predicate_reference.py)
+The 84 CPU and CUDA unit tests exercise all four combinations of caller `fast_math` and `fuse_fp`. An additional 2,049 cases per family used uniformly sampled finite binary32 bit patterns, with every fifth query repeated. Scalar, forced expansion and cooperative results agreed with independent rational determinants on both devices for all 12,294 inputs. With the earlier FP64 `*_with_estimate` functions, the largest observed relative error of a nonzero estimate on the 67-case per-family regression corpus was `1.18e-10` (incircle), the sign was exact throughout, and the physical-volume adapter `-estimate / 6` agreed with Warpower on an ordinary tetrahedron, the nearly flat signed fixtures and exact zero. The unit tests check the estimate of the base call on the same corpus. Where no floating-point stage certifies the sign, an FP64 estimate equals the correctly rounded determinant, and an FP32 estimate equals the determinant narrowed to binary32 to a relative `1e-6`. The tests also check that nonfinite sites and weights give an invalid result under all four combinations of `fast_math` and `fuse_fp`. Each `_approx` gradient also matched the polynomial derivative on an integer-coordinate fixture. [Regression tests](../warp/tests/geometry/test_predicates.py) · [Rational oracle](../warp/tests/geometry/_predicate_reference.py)
 
 **Batch setup.** Timings use 8,192 calls unless specified. Ordinary sites and weights come from a seeded Gaussian generator. A 1% mixture replaces 82 scattered calls. `rotated` uses randomly translated and power-of-two-scaled lattice circles or spheres, and coplanar or collinear sites for orientation. `residual` displaces a planar or spherical query by `±2^-149` to demand opposite nonzero signs. `box` exercises the alternative lift on rectangular and cuboid corners. Measurements include the launch or host-call boundary, reductions to a sign, queue reset and scatter where applicable. Buffers are reused. CUDA times include stream completion. Runs alternate after warmup. The confidence intervals are percentile bootstraps of paired median time ratios. The GPU is an RTX PRO 6000 Blackwell Server Edition MIG 1g.24gb, SM 120, with driver 13.2. Warp used NVRTC 13.2 for the [Nick Leaf comparison](#native-cuda-benchmark-with-nick-leaf) and NVRTC 12.9 for the other CUDA tables. CPU runs use a single thread on an AMD EPYC 9B45 in a four-CPU-quota cgroup. During the pinned native CPU comparison the cgroup recorded 0 throttled periods and 0.0 ms of throttled CPU time.
 
 #### One call for the sign and the estimate
 
-Each row compares the base call with the earlier design, which had a sign-only call and a separate `*_with_estimate` call returning an FP64 estimate. Both ran on the RTX PRO 6000 Blackwell MIG 1g.24gb with NVRTC 13.2. An easy batch holds 1,048,576 queries that the first floating-point stage certifies. An expanded batch holds 4,096 queries that all reach the exact expansion. Three processes per design alternated under the exclusive GPU lock, and each timed 15 synchronized launches per kernel. The table gives ratios of median times.
+Each row compares the base call, which returns `(sign, estimate, valid)`, with the earlier design, which had a call returning an `int32` sign and a separate `*_with_estimate` call returning a struct with the sign and an FP64 estimate. Both ran on the RTX PRO 6000 Blackwell MIG 1g.24gb with NVRTC 13.2. An easy batch holds 1,048,576 queries that the first floating-point stage certifies. An expanded batch holds 4,096 queries that all reach the exact expansion. Three processes per design alternated under the exclusive GPU lock, and each timed 15 synchronized launches per kernel. A sign kernel stores the sign. A validity kernel stores the sign where `valid` is true. An estimate kernel stores the sign and the estimate. The table gives ratios of median times.
 
-| Predicate | Sites | Sign, new / earlier | Estimate, easy, new / earlier | Estimate / sign, easy | Estimate / sign, expanded |
-| --- | --- | ---: | ---: | ---: | ---: |
-| `orient2d` | FP32 | 0.99 | 0.26 | 1.00 | 1.18 |
-| `orient2d` | FP64 | 1.00 | 0.82 | 1.03 | 2.61 |
-| `orient3d` | FP32 | 1.00 | 0.57 | 1.00 | 1.08 |
-| `orient3d` | FP64 | 1.00 | 0.83 | 1.00 | 1.86 |
-| `incircle` | FP32 | 1.00 | 0.44 | 1.01 | 1.06 |
-| `incircle` | FP64 | 1.00 | 1.08 | 1.33 | 1.82 |
-| `incircle_weighted` | FP32 | 1.00 | 0.49 | 1.00 | 1.04 |
-| `incircle_weighted` | FP64 | 1.00 | 1.05 | 1.30 | 1.56 |
-| `insphere` | FP32 | 1.00 | 1.04 | 1.18 | 1.00 |
-| `insphere` | FP64 | 1.00 | 1.04 | 1.03 | 1.03 |
-| `insphere_weighted` | FP32 | 1.00 | 1.04 | 1.17 | 1.00 |
-| `insphere_weighted` | FP64 | 1.00 | 1.04 | 1.02 | 1.02 |
+| Predicate | Sites | Sign, easy, new / earlier | Sign with `valid` read, easy, new / earlier sign | Estimate, easy, new / earlier | Estimate, expanded, new / earlier | Estimate / sign, expanded |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `orient2d` | FP32 | 1.01 | 1.22 | 0.61 | 1.01 | 1.19 |
+| `orient2d` | FP64 | 1.00 | 1.04 | 0.82 | 1.00 | 2.64 |
+| `orient3d` | FP32 | 1.00 | 1.04 | 0.60 | 1.00 | 1.08 |
+| `orient3d` | FP64 | 1.00 | 1.01 | 0.84 | 1.00 | 1.87 |
+| `incircle` | FP32 | 1.00 | 0.99 | 0.47 | 1.00 | 1.06 |
+| `incircle` | FP64 | 1.00 | 1.00 | 1.00 | 0.99 | 1.85 |
+| `incircle_weighted` | FP32 | 1.00 | 1.04 | 0.52 | 1.00 | 1.04 |
+| `incircle_weighted` | FP64 | 1.00 | 1.00 | 1.00 | 1.00 | 1.58 |
+| `insphere` | FP32 | 1.00 | 1.00 | 1.01 | 1.00 | 1.00 |
+| `insphere` | FP64 | 1.00 | 1.00 | 1.00 | 1.00 | 1.03 |
+| `insphere_weighted` | FP32 | 1.00 | 1.00 | 1.01 | 1.00 | 1.00 |
+| `insphere_weighted` | FP64 | 1.00 | 1.00 | 1.00 | 1.00 | 1.02 |
 
-The sign column is the easy batch. Over the easy, 1% and fully expanded batches, the sign-only ratio stayed between 0.98 and 1.01, and each sign-only kernel compiled to the same register count and stack size as before. A kernel that requests an estimate compiles to what `*_with_estimate` did: 62 to 136 registers for FP32 sites and the 255-register maximum for FP64 sites. Where the base call certifies its sign in the input precision, the estimate is that stage's determinant and costs the same as the sign. FP64 `incircle`, FP64 `incircle_weighted` and both sphere predicates have no such stage, and their estimate takes 4 to 8% longer than the earlier one, which had no clamp. An expanded query pays for converting the exact result, as it did before.
+A sign-only kernel, which ignores the estimate and `valid`, took between 0.98 and 1.02 of the earlier time over the easy, 1% and fully expanded batches. It compiled to the same stack size as before and to the same register count, except for the circle predicates, which moved by -5 to +2 registers. Reading `valid` costs up to 4% on easy batches, and 22% for FP32 `orient2d`, whose easy batch is the cheapest of all at about 30 ps per query. On the other batches it costs between -3% and +5%. A kernel that requests an estimate compiles to within two registers of what `*_with_estimate` did: 64 to 138 registers for FP32 sites and the 255-register maximum for FP64 sites.
 
-On one core of the AMD EPYC 9B45, with two alternating processes per design, the sign-only ratio was between 0.96 and 1.04 over the same 36 cases.
+Where the base call certifies its sign in the input precision, the estimate is that stage's determinant, which makes the easy estimate faster than before for both orientations and the FP32 circle tests. An expanded query pays for converting the exact result, as it did before.
 
-Narrowing the earlier FP64 estimate to binary32 without the clamp lost the sign of the expanded queries in every FP64 batch that contained them, because their determinants lie below the binary32 range. The clamped estimate had the exact sign on every query.
+On one core of the AMD EPYC 9B45, with two alternating processes per design, the sign-only ratio was between 0.94 and 1.03, inside the 0.87 to 1.06 spread of a control kernel whose code did not change.
+
+Two intermediate revisions returned a single float in place of the tuple. With a `wp.float32` for every overload, the estimate needed a clamp to keep its sign exact, which made the easy FP64 estimate of the circle and sphere predicates 4 to 10% slower, and FP64 determinants saturated at the binary32 limits. With a float in the precision of the sites, converting an FP64 sign back to an integer cost up to 4% on easy batches.
 
 #### Caller compiler-flag timings
 

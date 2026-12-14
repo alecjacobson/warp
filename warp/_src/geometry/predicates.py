@@ -11,7 +11,6 @@ from warp._src.geometry._predicate_math import (
     PredicateFilterResult,
     _make_exponent_stage,
     _make_operations,
-    _narrow_estimate,
     _orient3d_exponent_certificate,
 )
 
@@ -46,25 +45,28 @@ def _pack_orient2d(a: wp.vec2d, b: wp.vec2d, c: wp.vec2d):
 
 
 @wp.func
-def orient2d(a: wp.vec2, b: wp.vec2, c: wp.vec2, estimate: bool = False) -> wp.float32:
+def orient2d(a: wp.vec2, b: wp.vec2, c: wp.vec2, estimate: bool = False) -> tuple[wp.int32, wp.float32, wp.bool]:
     """Return +1 for counterclockwise order, -1 for clockwise order, and zero for collinearity.
 
-    All sites must be finite and have the same precision (binary32 or binary64).
-    The result is nondifferentiable.
+    All sites must have the same precision (binary32 or binary64).
+    The return values are nondifferentiable.
 
     Args:
         a: First site of the triangle.
         b: Second site of the triangle.
         c: Third site of the triangle.
-        estimate: If ``True``, return an approximate determinant instead of the
-            sign. A nonzero estimate is clamped to the normal binary32 range, so
-            it keeps the exact sign. On CUDA, an estimate from binary64 operands
-            requires ``block_dim <= 256`` and reserves extra stack memory. See
+        estimate: If ``True``, also compute the estimate. Otherwise the estimate
+            is NaN. On CUDA, an estimate from binary64 operands requires
+            ``block_dim <= 256`` and reserves extra stack memory. See
             :ref:`geometric_predicates_gpu_resources`.
 
     Returns:
-        The exact sign as -1.0, 0.0 or +1.0. With ``estimate``, an approximation
-        of twice the signed area of ``abc``, which has the same sign.
+        A tuple ``(sign, estimate, valid)``. ``sign`` is the exact sign as an
+        ``int32``: -1, 0 or +1. ``estimate`` approximates twice the signed area
+        of ``abc`` in the precision of the sites. It can round to zero or
+        overflow to infinity, so use ``sign`` for decisions. ``valid`` is
+        ``False`` if any site is not finite. Then ``sign`` is 0 and ``estimate``
+        is NaN.
 
     .. testcode::
 
@@ -74,24 +76,26 @@ def orient2d(a: wp.vec2, b: wp.vec2, c: wp.vec2, estimate: bool = False) -> wp.f
         b = wp.vec2(1.0, 0.0)
         c = wp.vec2(0.0, 1.0)
         # wp.map() needs every argument, including the flag.
-        sign = wp.map(geo.orient2d, a, b, c, False).numpy()
-        doubled_area = wp.map(geo.orient2d, a, b, c, True).numpy()
-        assert sign[0] == 1.0
-        assert doubled_area[0] == 1.0
+        sign, _, _ = wp.map(geo.orient2d, a, b, c, False)
+        _, doubled_area, _ = wp.map(geo.orient2d, a, b, c, True)
+        assert sign.numpy()[0] == 1
+        assert doubled_area.numpy()[0] == 1.0
     """
     points = _pack_orient2d(a, b, c)
     if estimate:
         return _orient2d_estimate(points)
-    return wp.float32(_orient2d_sign(points))
+    sign, valid = _orient2d_sign(points)
+    return sign, wp.float32(wp.nan), valid
 
 
 @_public_predicate
 @wp.func
-def orient2d(a: wp.vec2d, b: wp.vec2d, c: wp.vec2d, estimate: bool = False) -> wp.float32:
+def orient2d(a: wp.vec2d, b: wp.vec2d, c: wp.vec2d, estimate: bool = False) -> tuple[wp.int32, wp.float64, wp.bool]:
     points = _pack_orient2d(a, b, c)
     if estimate:
         return _orient2d_estimate_f64(points)
-    return wp.float32(_orient2d_sign_f64(points))
+    sign, valid = _orient2d_sign_f64(points)
+    return sign, wp.float64(wp.nan), valid
 
 
 @wp.func
@@ -256,26 +260,30 @@ def _pack_orient3d(a: wp.vec3d, b: wp.vec3d, c: wp.vec3d, d: wp.vec3d):
 
 
 @wp.func
-def orient3d(a: wp.vec3, b: wp.vec3, c: wp.vec3, d: wp.vec3, estimate: bool = False) -> wp.float32:
+def orient3d(
+    a: wp.vec3, b: wp.vec3, c: wp.vec3, d: wp.vec3, estimate: bool = False
+) -> tuple[wp.int32, wp.float32, wp.bool]:
     """Return the exact sign of the determinant of the rows a-d, b-d and c-d.
 
-    All sites must be finite and have the same precision (binary32 or binary64).
-    The result is nondifferentiable.
+    All sites must have the same precision (binary32 or binary64).
+    The return values are nondifferentiable.
 
     Args:
         a: First site of the base triangle.
         b: Second site of the base triangle.
         c: Third site of the base triangle.
         d: Site tested against the plane of ``abc``.
-        estimate: If ``True``, return an approximate determinant instead of the
-            sign. A nonzero estimate is clamped to the normal binary32 range, so
-            it keeps the exact sign. On CUDA, an estimate from binary64 operands
-            requires ``block_dim <= 256`` and reserves extra stack memory. See
+        estimate: If ``True``, also compute the estimate. Otherwise the estimate
+            is NaN. On CUDA, an estimate from binary64 operands requires
+            ``block_dim <= 256`` and reserves extra stack memory. See
             :ref:`geometric_predicates_gpu_resources`.
 
     Returns:
-        The exact sign as -1.0, 0.0 or +1.0. With ``estimate``, an approximation
-        of the determinant, which has the same sign.
+        A tuple ``(sign, estimate, valid)``. ``sign`` is the exact sign as an
+        ``int32``: -1, 0 or +1. ``estimate`` approximates the determinant in the
+        precision of the sites. It can round to zero or overflow to infinity, so
+        use ``sign`` for decisions. ``valid`` is ``False`` if any site is not
+        finite. Then ``sign`` is 0 and ``estimate`` is NaN.
 
     .. testcode::
 
@@ -286,20 +294,23 @@ def orient3d(a: wp.vec3, b: wp.vec3, c: wp.vec3, d: wp.vec3, estimate: bool = Fa
         c = wp.vec3(0.0, 1.0, 0.0)
         d = wp.vec3(0.0, 0.0, 1.0)
         # wp.map() needs every argument, including the flag.
-        sign = wp.map(geo.orient3d, a, b, c, d, False).numpy()
-        determinant = wp.map(geo.orient3d, a, b, c, d, True).numpy()
-        assert sign[0] == -1.0
-        assert determinant[0] == -1.0
+        sign, _, _ = wp.map(geo.orient3d, a, b, c, d, False)
+        _, determinant, _ = wp.map(geo.orient3d, a, b, c, d, True)
+        assert sign.numpy()[0] == -1
+        assert determinant.numpy()[0] == -1.0
     """
     points = _pack_orient3d(a, b, c, d)
     if estimate:
         return _orient3d_estimate(points)
-    return wp.float32(_orient3d_sign(points))
+    sign, valid = _orient3d_sign(points)
+    return sign, wp.float32(wp.nan), valid
 
 
 @_public_predicate
 @wp.func
-def orient3d(a: wp.vec3d, b: wp.vec3d, c: wp.vec3d, d: wp.vec3d, estimate: bool = False) -> wp.float32:
+def orient3d(
+    a: wp.vec3d, b: wp.vec3d, c: wp.vec3d, d: wp.vec3d, estimate: bool = False
+) -> tuple[wp.int32, wp.float64, wp.bool]:
     """Return the exact orientation sign of four finite binary64 sites.
 
     .. testcode::
@@ -310,18 +321,20 @@ def orient3d(a: wp.vec3d, b: wp.vec3d, c: wp.vec3d, d: wp.vec3d, estimate: bool 
         b = wp.vec3d(1.0, 0.0, 1.0)
         c = wp.vec3d(0.0, 1.0, 1.0)
         d = wp.vec3d(0.0, 0.0, 1.0 + 2.0**-52)
-        assert wp.map(geo.orient3d, a, b, c, d, False).numpy()[0] == -1.0
+        sign, _, _ = wp.map(geo.orient3d, a, b, c, d, False)
+        assert sign.numpy()[0] == -1
     """
     points = _pack_orient3d(a, b, c, d)
     determinant = _orient3d_f64.approx(points)
     certified = _orient3d_exponent_certificate(a, b, c, d, determinant)
     if estimate:
         if certified != 0:
-            return _narrow_estimate(determinant, certified)
+            return certified, determinant, True
         return _orient3d_f64.estimate(points)
     if certified != 0:
-        return wp.float32(certified)
-    return wp.float32(_orient3d_f64.sign(points))
+        return certified, wp.float64(wp.nan), True
+    sign, valid = _orient3d_f64.sign(points)
+    return sign, wp.float64(wp.nan), valid
 
 
 @wp.func
@@ -490,26 +503,30 @@ def _pack_incircle(a: wp.vec2d, b: wp.vec2d, c: wp.vec2d, q: wp.vec2d):
 
 
 @wp.func
-def incircle(a: wp.vec2, b: wp.vec2, c: wp.vec2, q: wp.vec2, estimate: bool = False) -> wp.float32:
+def incircle(
+    a: wp.vec2, b: wp.vec2, c: wp.vec2, q: wp.vec2, estimate: bool = False
+) -> tuple[wp.int32, wp.float32, wp.bool]:
     """Return the oriented circumcircle sign, positive inside for counterclockwise abc.
 
-    All sites must be finite and have the same precision (binary32 or binary64).
-    The result is nondifferentiable.
+    All sites must have the same precision (binary32 or binary64).
+    The return values are nondifferentiable.
 
     Args:
         a: First site on the circle.
         b: Second site on the circle.
         c: Third site on the circle.
         q: Query site tested against the circle through ``abc``.
-        estimate: If ``True``, return an approximate determinant instead of the
-            sign. A nonzero estimate is clamped to the normal binary32 range, so
-            it keeps the exact sign. On CUDA, an estimate from binary64 operands
-            requires ``block_dim <= 256`` and reserves extra stack memory. See
+        estimate: If ``True``, also compute the estimate. Otherwise the estimate
+            is NaN. On CUDA, an estimate from binary64 operands requires
+            ``block_dim <= 256`` and reserves extra stack memory. See
             :ref:`geometric_predicates_gpu_resources`.
 
     Returns:
-        The exact sign as -1.0, 0.0 or +1.0. With ``estimate``, an approximation
-        of the determinant, which has the same sign.
+        A tuple ``(sign, estimate, valid)``. ``sign`` is the exact sign as an
+        ``int32``: -1, 0 or +1. ``estimate`` approximates the determinant in the
+        precision of the sites. It can round to zero or overflow to infinity, so
+        use ``sign`` for decisions. ``valid`` is ``False`` if any site is not
+        finite. Then ``sign`` is 0 and ``estimate`` is NaN.
 
     .. testcode::
 
@@ -520,24 +537,28 @@ def incircle(a: wp.vec2, b: wp.vec2, c: wp.vec2, q: wp.vec2, estimate: bool = Fa
         c = wp.vec2(0.0, 1.0)
         q = wp.vec2(0.25)
         # wp.map() needs every argument, including the flag.
-        sign = wp.map(geo.incircle, a, b, c, q, False).numpy()
-        determinant = wp.map(geo.incircle, a, b, c, q, True).numpy()
-        assert sign[0] == 1.0
-        assert determinant[0] == 0.375
+        sign, _, _ = wp.map(geo.incircle, a, b, c, q, False)
+        _, determinant, _ = wp.map(geo.incircle, a, b, c, q, True)
+        assert sign.numpy()[0] == 1
+        assert determinant.numpy()[0] == 0.375
     """
     points = _pack_incircle(a, b, c, q)
     if estimate:
         return _incircle_estimate(points)
-    return wp.float32(_incircle_sign(points))
+    sign, valid = _incircle_sign(points)
+    return sign, wp.float32(wp.nan), valid
 
 
 @_public_predicate
 @wp.func
-def incircle(a: wp.vec2d, b: wp.vec2d, c: wp.vec2d, q: wp.vec2d, estimate: bool = False) -> wp.float32:
+def incircle(
+    a: wp.vec2d, b: wp.vec2d, c: wp.vec2d, q: wp.vec2d, estimate: bool = False
+) -> tuple[wp.int32, wp.float64, wp.bool]:
     points = _pack_incircle(a, b, c, q)
     if estimate:
         return _incircle_f64.estimate(points)
-    return wp.float32(_incircle_f64.sign(points))
+    sign, valid = _incircle_f64.sign(points)
+    return sign, wp.float64(wp.nan), valid
 
 
 @wp.func
@@ -726,12 +747,12 @@ def incircle_weighted(
     wc: wp.float32,
     wq: wp.float32,
     estimate: bool = False,
-) -> wp.float32:
+) -> tuple[wp.int32, wp.float32, wp.bool]:
     """Return the oriented power-circle sign, positive inside for counterclockwise abc.
 
-    All sites and squared-distance weights must be finite and have the same precision (binary32 or binary64).
+    All sites and squared-distance weights must have the same precision (binary32 or binary64).
     A positive query weight lowers its power distance.
-    The result is nondifferentiable.
+    The return values are nondifferentiable.
 
     Args:
         a: First site defining the power circle.
@@ -742,15 +763,17 @@ def incircle_weighted(
         wb: Weight of ``b`` in squared-distance units.
         wc: Weight of ``c`` in squared-distance units.
         wq: Weight of ``q`` in squared-distance units.
-        estimate: If ``True``, return an approximate determinant instead of the
-            sign. A nonzero estimate is clamped to the normal binary32 range, so
-            it keeps the exact sign. On CUDA, an estimate from binary64 operands
-            requires ``block_dim <= 256`` and reserves extra stack memory. See
+        estimate: If ``True``, also compute the estimate. Otherwise the estimate
+            is NaN. On CUDA, an estimate from binary64 operands requires
+            ``block_dim <= 256`` and reserves extra stack memory. See
             :ref:`geometric_predicates_gpu_resources`.
 
     Returns:
-        The exact sign as -1.0, 0.0 or +1.0. With ``estimate``, an approximation
-        of the determinant, which has the same sign.
+        A tuple ``(sign, estimate, valid)``. ``sign`` is the exact sign as an
+        ``int32``: -1, 0 or +1. ``estimate`` approximates the determinant in the
+        precision of the sites. It can round to zero or overflow to infinity, so
+        use ``sign`` for decisions. ``valid`` is ``False`` if any site or weight
+        is not finite. Then ``sign`` is 0 and ``estimate`` is NaN.
 
     .. testcode::
 
@@ -761,15 +784,16 @@ def incircle_weighted(
         c = wp.vec2(0.0, 1.0)
         q = wp.vec2(2.0, 0.0)
         # wp.map() needs every argument, including the flag.
-        sign = wp.map(geo.incircle_weighted, a, b, c, q, 0.0, 0.0, 0.0, 3.0, False).numpy()
-        determinant = wp.map(geo.incircle_weighted, a, b, c, q, 0.0, 0.0, 0.0, 3.0, True).numpy()
-        assert sign[0] == 1.0
-        assert determinant[0] == 1.0
+        sign, _, _ = wp.map(geo.incircle_weighted, a, b, c, q, 0.0, 0.0, 0.0, 3.0, False)
+        _, determinant, _ = wp.map(geo.incircle_weighted, a, b, c, q, 0.0, 0.0, 0.0, 3.0, True)
+        assert sign.numpy()[0] == 1
+        assert determinant.numpy()[0] == 1.0
     """
     points = _pack_incircle_weighted(a, b, c, q, wa, wb, wc, wq)
     if estimate:
         return _incircle_weighted_estimate(points)
-    return wp.float32(_incircle_weighted_sign(points))
+    sign, valid = _incircle_weighted_sign(points)
+    return sign, wp.float32(wp.nan), valid
 
 
 @_public_predicate
@@ -784,11 +808,12 @@ def incircle_weighted(
     wc: wp.float64,
     wq: wp.float64,
     estimate: bool = False,
-) -> wp.float32:
+) -> tuple[wp.int32, wp.float64, wp.bool]:
     points = _pack_incircle_weighted(a, b, c, q, wa, wb, wc, wq)
     if estimate:
         return _incircle_weighted_f64.estimate(points)
-    return wp.float32(_incircle_weighted_f64.sign(points))
+    sign, valid = _incircle_weighted_f64.sign(points)
+    return sign, wp.float64(wp.nan), valid
 
 
 @wp.func
@@ -992,11 +1017,13 @@ def _pack_insphere(a: wp.vec3d, b: wp.vec3d, c: wp.vec3d, d: wp.vec3d, q: wp.vec
 
 
 @wp.func
-def insphere(a: wp.vec3, b: wp.vec3, c: wp.vec3, d: wp.vec3, q: wp.vec3, estimate: bool = False) -> wp.float32:
+def insphere(
+    a: wp.vec3, b: wp.vec3, c: wp.vec3, d: wp.vec3, q: wp.vec3, estimate: bool = False
+) -> tuple[wp.int32, wp.float32, wp.bool]:
     """Return the oriented circumsphere sign, positive inside for positive orient3d(a, b, c, d).
 
-    All sites must be finite and have the same precision (binary32 or binary64).
-    The result is nondifferentiable.
+    All sites must have the same precision (binary32 or binary64).
+    The return values are nondifferentiable.
 
     On CUDA, binary64 operands require ``block_dim <= 256`` and reserve extra
     stack memory. See :ref:`geometric_predicates_gpu_resources`.
@@ -1007,13 +1034,15 @@ def insphere(a: wp.vec3, b: wp.vec3, c: wp.vec3, d: wp.vec3, q: wp.vec3, estimat
         c: Third site on the sphere.
         d: Fourth site on the sphere.
         q: Query site tested against the sphere through ``abcd``.
-        estimate: If ``True``, return an approximate determinant instead of the
-            sign. A nonzero estimate is clamped to the normal binary32 range, so
-            it keeps the exact sign.
+        estimate: If ``True``, also compute the estimate. Otherwise the estimate
+            is NaN.
 
     Returns:
-        The exact sign as -1.0, 0.0 or +1.0. With ``estimate``, an approximation
-        of the determinant, which has the same sign.
+        A tuple ``(sign, estimate, valid)``. ``sign`` is the exact sign as an
+        ``int32``: -1, 0 or +1. ``estimate`` approximates the determinant in the
+        precision of the sites. It can round to zero or overflow to infinity, so
+        use ``sign`` for decisions. ``valid`` is ``False`` if any site is not
+        finite. Then ``sign`` is 0 and ``estimate`` is NaN.
 
     .. testcode::
 
@@ -1025,24 +1054,28 @@ def insphere(a: wp.vec3, b: wp.vec3, c: wp.vec3, d: wp.vec3, q: wp.vec3, estimat
         d = wp.vec3(0.0, 0.0, 1.0)
         q = wp.vec3(0.25)
         # wp.map() needs every argument, including the flag.
-        sign = wp.map(geo.insphere, a, b, c, d, q, False).numpy()
-        determinant = wp.map(geo.insphere, a, b, c, d, q, True).numpy()
-        assert sign[0] == -1.0
-        assert determinant[0] == -0.5625
+        sign, _, _ = wp.map(geo.insphere, a, b, c, d, q, False)
+        _, determinant, _ = wp.map(geo.insphere, a, b, c, d, q, True)
+        assert sign.numpy()[0] == -1
+        assert determinant.numpy()[0] == -0.5625
     """
     points = _pack_insphere(a, b, c, d, q)
     if estimate:
         return _insphere.estimate(points)
-    return wp.float32(_insphere.sign(points))
+    sign, valid = _insphere.sign(points)
+    return sign, wp.float32(wp.nan), valid
 
 
 @_public_predicate
 @wp.func
-def insphere(a: wp.vec3d, b: wp.vec3d, c: wp.vec3d, d: wp.vec3d, q: wp.vec3d, estimate: bool = False) -> wp.float32:
+def insphere(
+    a: wp.vec3d, b: wp.vec3d, c: wp.vec3d, d: wp.vec3d, q: wp.vec3d, estimate: bool = False
+) -> tuple[wp.int32, wp.float64, wp.bool]:
     points = _pack_insphere(a, b, c, d, q)
     if estimate:
         return _insphere_f64.estimate(points)
-    return wp.float32(_insphere_f64.sign(points))
+    sign, valid = _insphere_f64.sign(points)
+    return sign, wp.float64(wp.nan), valid
 
 
 @wp.func
@@ -1264,12 +1297,12 @@ def insphere_weighted(
     wd: wp.float32,
     wq: wp.float32,
     estimate: bool = False,
-) -> wp.float32:
+) -> tuple[wp.int32, wp.float32, wp.bool]:
     """Return the oriented power-sphere sign, positive inside for positive orient3d(a, b, c, d).
 
-    All sites and squared-distance weights must be finite and have the same precision (binary32 or binary64).
+    All sites and squared-distance weights must have the same precision (binary32 or binary64).
     A positive query weight lowers its power distance.
-    The result is nondifferentiable.
+    The return values are nondifferentiable.
 
     On CUDA, binary64 operands require ``block_dim <= 256`` and reserve extra
     stack memory. See :ref:`geometric_predicates_gpu_resources`.
@@ -1285,13 +1318,15 @@ def insphere_weighted(
         wc: Weight of ``c`` in squared-distance units.
         wd: Weight of ``d`` in squared-distance units.
         wq: Weight of ``q`` in squared-distance units.
-        estimate: If ``True``, return an approximate determinant instead of the
-            sign. A nonzero estimate is clamped to the normal binary32 range, so
-            it keeps the exact sign.
+        estimate: If ``True``, also compute the estimate. Otherwise the estimate
+            is NaN.
 
     Returns:
-        The exact sign as -1.0, 0.0 or +1.0. With ``estimate``, an approximation
-        of the determinant, which has the same sign.
+        A tuple ``(sign, estimate, valid)``. ``sign`` is the exact sign as an
+        ``int32``: -1, 0 or +1. ``estimate`` approximates the determinant in the
+        precision of the sites. It can round to zero or overflow to infinity, so
+        use ``sign`` for decisions. ``valid`` is ``False`` if any site or weight
+        is not finite. Then ``sign`` is 0 and ``estimate`` is NaN.
 
     .. testcode::
 
@@ -1303,15 +1338,16 @@ def insphere_weighted(
         d = wp.vec3(0.0, 0.0, 1.0)
         q = wp.vec3(2.0, 0.0, 0.0)
         # wp.map() needs every argument, including the flag.
-        sign = wp.map(geo.insphere_weighted, a, b, c, d, q, 0.0, 0.0, 0.0, 0.0, 3.0, False).numpy()
-        determinant = wp.map(geo.insphere_weighted, a, b, c, d, q, 0.0, 0.0, 0.0, 0.0, 3.0, True).numpy()
-        assert sign[0] == -1.0
-        assert determinant[0] == -1.0
+        sign, _, _ = wp.map(geo.insphere_weighted, a, b, c, d, q, 0.0, 0.0, 0.0, 0.0, 3.0, False)
+        _, determinant, _ = wp.map(geo.insphere_weighted, a, b, c, d, q, 0.0, 0.0, 0.0, 0.0, 3.0, True)
+        assert sign.numpy()[0] == -1
+        assert determinant.numpy()[0] == -1.0
     """
     points = _pack_insphere_weighted(a, b, c, d, q, wa, wb, wc, wd, wq)
     if estimate:
         return _insphere_weighted.estimate(points)
-    return wp.float32(_insphere_weighted.sign(points))
+    sign, valid = _insphere_weighted.sign(points)
+    return sign, wp.float32(wp.nan), valid
 
 
 @_public_predicate
@@ -1328,11 +1364,12 @@ def insphere_weighted(
     wd: wp.float64,
     wq: wp.float64,
     estimate: bool = False,
-) -> wp.float32:
+) -> tuple[wp.int32, wp.float64, wp.bool]:
     points = _pack_insphere_weighted(a, b, c, d, q, wa, wb, wc, wd, wq)
     if estimate:
         return _insphere_weighted_f64.estimate(points)
-    return wp.float32(_insphere_weighted_f64.sign(points))
+    sign, valid = _insphere_weighted_f64.sign(points)
+    return sign, wp.float64(wp.nan), valid
 
 
 @wp.func

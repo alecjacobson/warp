@@ -199,39 +199,49 @@ def _check_family(test, device, predicate, dim, lifted, weighted, fast_math, fus
         if active:
             if wp.static(weighted):
                 filtered = fast_filter(*p, *w)
-                measured = sign(*p, *w, estimate=True)
+                estimated_sign, measured, estimate_valid = sign(*p, *w, estimate=True)
                 forced = slow(*p, *w)
-                exact = sign(*p, *w)
+                exact, unrequested, valid = sign(*p, *w)
                 rounded = approx(*p, *w)
             else:
                 filtered = fast_filter(*p)
-                measured = sign(*p, True)
+                estimated_sign, measured, estimate_valid = sign(*p, True)
                 forced = slow(*p)
-                exact = sign(*p)
+                exact, unrequested, valid = sign(*p)
                 rounded = approx(*p)
-            results[i, 0] = filtered.status
-            results[i, 1] = filtered.sign
-            results[i, 3] = forced
+            results[i, 0] = exact
+            results[i, 1] = forced
+            results[i, 3] = estimated_sign
+            results[i, 4] = filtered.status
+            results[i, 5] = filtered.sign
+            results[i, 6] = wp.where(valid and estimate_valid, 1, 0)
             values[i, 0] = wp.float64(measured)
             values[i, 1] = wp.float64(rounded)
-            values[i, 2] = wp.float64(exact)
+            values[i, 2] = wp.float64(unrequested)
         results[i, 2] = collective
 
     sites, weights = _cases(dim, lifted, weighted, np.float32 if dtype == wp.float32 else np.float64)
 
-    # Invalid inputs are outside the scalar contract. Test the filter alone.
+    # The filter and the base call report nonfinite inputs. The other forms do not.
     @wp.kernel(module="unique", enable_backward=False, module_options={"fast_math": fast_math, "fuse_fp": fuse_fp})
-    def invalid(s: wp.array[Points], ws: wp.array[Weights], out: wp.array[int]):
+    def invalid(s: wp.array[Points], ws: wp.array[Weights], out: wp.array2d[int], estimates: wp.array[wp.float64]):
         i = wp.tid()
         p, w = s[i], ws[i]
         if wp.static(weighted):
-            out[i] = fast_filter(*p, *w).status
+            out[i, 0] = fast_filter(*p, *w).status
+            exact, _, valid = sign(*p, *w)
+            estimated_sign, measured, estimate_valid = sign(*p, *w, estimate=True)
         else:
-            out[i] = fast_filter(*p).status
+            out[i, 0] = fast_filter(*p).status
+            exact, _, valid = sign(*p)
+            estimated_sign, measured, estimate_valid = sign(*p, True)
+        out[i, 1] = wp.where(valid or estimate_valid, 1, 0)
+        out[i, 2] = wp.abs(exact) + wp.abs(estimated_sign)
+        estimates[i] = wp.float64(measured)
 
     args = [wp.array(sites, dtype=Points, device=device), wp.array(weights, dtype=Weights, device=device)]
     width = 1 if device.is_cpu else 32
-    results = wp.full((math.ceil(len(sites) / width) * width, 4), -99, dtype=int, device=device)
+    results = wp.full((math.ceil(len(sites) / width) * width, 7), -99, dtype=int, device=device)
     values = wp.zeros((len(sites), 3), dtype=wp.float64, device=device)
     wp.launch_tiled(
         evaluate,
@@ -254,48 +264,55 @@ def _check_family(test, device, predicate, dim, lifted, weighted, fast_math, fus
     data = results.numpy()
     np.testing.assert_array_equal(data[len(sites) :, 2], np.zeros(len(data) - len(sites), dtype=np.int32))
     data = data[: len(sites)]
-    measured = values.numpy()
-    # The default call returns the sign itself, as -1.0, 0.0 or +1.0.
-    np.testing.assert_array_equal(measured[:, 2], signs)
-    np.testing.assert_array_equal(data[:, 2:4], np.tile(signs[:, None], (1, 2)))
-    test.assertTrue(np.all(data[:, 0] != geo.PredicateStatus.INVALID))
-    certified = data[:, 0] == geo.PredicateStatus.CERTIFIED
+    np.testing.assert_array_equal(data[:, :4], np.tile(signs[:, None], (1, 4)))
+    np.testing.assert_array_equal(data[:, 6], 1)
+    test.assertTrue(np.all(data[:, 4] != geo.PredicateStatus.INVALID))
+    certified = data[:, 4] == geo.PredicateStatus.CERTIFIED
     if dtype == wp.float64 and not lifted:
         test.assertTrue(certified[29])
         test.assertFalse(certified[30])
     test.assertTrue(certified.any())
     test.assertTrue((~certified).any())
-    np.testing.assert_array_equal(data[certified, 1], signs[certified])
-    # An estimate compares with zero as the determinant does, and a nonzero
-    # estimate is a normal float32 value.
+    np.testing.assert_array_equal(data[certified, 5], signs[certified])
+    measured = values.numpy()
+    # Without the flag the second return value is NaN.
+    test.assertTrue(np.isnan(measured[:, 2]).all())
+    # The estimate promises determinant units but only an approximate
+    # magnitude after a certified floating-point stage with cancellation.
     estimates = measured[:, 0]
-    smallest, largest = np.finfo(np.float32).tiny, np.finfo(np.float32).max
-    np.testing.assert_array_equal(np.sign(estimates), signs)
-    magnitudes = np.abs(estimates[signs != 0])
-    test.assertTrue(np.all((magnitudes >= smallest) & (magnitudes <= largest)))
-    test.assertTrue((magnitudes == smallest).any())
+    np.testing.assert_array_equal(np.signbit(estimates), np.signbit(exact))
     if dtype == wp.float64:
-        test.assertTrue((magnitudes == largest).any())
-    # Where no floating-point stage certifies the sign, the estimate is the
-    # determinant itself, clamped into that range.
-    clamped = signs * np.clip(np.abs(exact), smallest, largest)
-    np.testing.assert_allclose(estimates[~certified], clamped[~certified], rtol=1e-6, atol=0)
-    np.testing.assert_allclose(estimates[9:12], exact[9:12], rtol=1e-4, atol=0)
+        np.testing.assert_array_equal(np.sign(estimates[certified]), signs[certified])
+        np.testing.assert_array_equal(estimates[~certified], exact[~certified])
+    else:
+        # A binary32 estimate is the determinant narrowed from binary64. Below
+        # the normal range it may vanish, because a fast-math caller flushes subnormals.
+        smallest = float(np.finfo(np.float32).tiny)
+        vanished = (estimates == 0) & (signs != 0)
+        test.assertTrue(np.all(np.abs(exact[vanished]) < smallest))
+        np.testing.assert_array_equal(np.sign(estimates[~vanished]), signs[~vanished])
+        with np.errstate(over="ignore"):
+            narrowed = exact.astype(np.float32).astype(np.float64)
+        np.testing.assert_allclose(estimates[~certified], narrowed[~certified], rtol=1e-6, atol=smallest)
+    np.testing.assert_allclose(estimates[9:12], exact[9:12], rtol=1e-12 if dtype == wp.float64 else 1e-4, atol=0)
     np.testing.assert_allclose(measured[9:12, 1], exact[9:12], rtol=1e-12 if dtype == wp.float64 else 1e-4, atol=0)
     for i, v in enumerate((np.nan, np.inf, -np.inf)):
         sites[i, 0, 1] = v
     if weighted:
         weights[3, -1] = np.inf
     n = 4 if weighted else 3
-    status = wp.empty(n, dtype=int, device=device)
+    status = wp.full((n, 3), -99, dtype=int, device=device)
+    invalid_estimates = wp.zeros(n, dtype=wp.float64, device=device)
     wp.launch(
         invalid,
         dim=n,
         inputs=[wp.array(sites[:n], dtype=Points, device=device), wp.array(weights[:n], dtype=Weights, device=device)],
-        outputs=[status],
+        outputs=[status, invalid_estimates],
         device=device,
     )
-    np.testing.assert_array_equal(status.numpy(), np.full(n, geo.PredicateStatus.INVALID))
+    # A nonfinite input gives an invalid result with a zero sign and a NaN estimate.
+    np.testing.assert_array_equal(status.numpy(), np.tile([geo.PredicateStatus.INVALID, 0, 0], (n, 1)))
+    test.assertTrue(np.isnan(invalid_estimates.numpy()).all())
 
 
 class TestGeometryPredicates(unittest.TestCase):
@@ -334,8 +351,8 @@ def test_predicate_gradients(test, device, dtype):
 
     @wp.kernel(module="unique")
     def area(a: wp.array[Vec], loss: wp.array[dtype]):
-        exact = geo.orient2d(a[0], a[1], a[2], estimate=True)
-        loss[0] = geo.orient2d_approx(a[0], a[1], a[2]) + dtype(exact)
+        sign, exact, _ = geo.orient2d(a[0], a[1], a[2], estimate=True)
+        loss[0] = geo.orient2d_approx(a[0], a[1], a[2]) + exact * dtype(sign)
 
     sites = wp.array([[0, 0], [1, 0], [0, 1]], dtype=Vec, device=device, requires_grad=True)
     loss = wp.zeros(1, dtype=dtype, device=device, requires_grad=True)
