@@ -69,12 +69,12 @@ def pseudonormal_kernel(
     indices: wp.array[int],
     neighbors: wp.array[int],
     faces: wp.array[int],
-    bary: wp.array[Any],
+    features: wp.array[int],
     offsets: wp.array[Any],
     signs: wp.array[Any],
 ):
     tid = wp.tid()
-    signs[tid] = wp.geometry.pseudonormal_test(points, indices, neighbors, faces[tid], bary[tid], offsets[tid])
+    signs[tid] = wp.geometry.pseudonormal_sign(points, indices, neighbors, faces[tid], features[tid], offsets[tid])
 
 
 def assert_debug_only_message(test, message, output):
@@ -172,7 +172,7 @@ def test_topology_sign_fans(test, device):
                     indices,
                     neighbors,
                     wp.array(np.arange(len(faces)), dtype=int, device=device),
-                    wp.array(np.tile([1, 0, 0], (len(faces), 1)), dtype=vector_type, device=device),
+                    wp.full(len(faces), wp.geometry.TriangleFeature.VERTEX_0, dtype=int, device=device),
                     wp.array(offsets, dtype=vector_type, device=device),
                     output,
                 ],
@@ -189,27 +189,24 @@ def test_pseudonormal_precision(test, device):
     neighbors = wp.geometry.tri_tri_adjacency(
         indices.reshape((-1, 3)), vertex_count=len(vertices), return_neighbor_edge_indices=False
     ).flatten()
-    barycentrics = np.array(
-        [
-            [0.5, 0.25, 0.25],
-            [0, 0.5, 0.5],
-            [0.5, 0, 0.5],
-            [0.5, 0.5, 0],
-            # Reconstructing a zero coordinate as 1 - u - v can round below zero.
-            [-1.0e-9, 0.5, 0.5],
-            [0.5, -1.0e-9, 0.5],
-            [0.5, 0.5, -1.0e-9],
-            *np.eye(3),
-        ]
-    )
+    # The corners of a face that span each of its features.
+    feature_corners = {
+        wp.geometry.TriangleFeature.VERTEX_0: [0],
+        wp.geometry.TriangleFeature.VERTEX_1: [1],
+        wp.geometry.TriangleFeature.VERTEX_2: [2],
+        wp.geometry.TriangleFeature.EDGE_01: [0, 1],
+        wp.geometry.TriangleFeature.EDGE_02: [0, 2],
+        wp.geometry.TriangleFeature.EDGE_12: [1, 2],
+        wp.geometry.TriangleFeature.FACE: [0, 1, 2],
+    }
     offsets = np.vstack((np.random.default_rng(17).normal(size=(8, 3)), np.zeros((1, 3))))
     query_faces = []
-    query_barycentrics = []
+    query_features = []
     query_offsets = []
     expected = []
     for face, corners in enumerate(faces):
-        for bary in barycentrics:
-            feature_vertices = corners[bary > 0]
+        for feature, spanned in feature_corners.items():
+            feature_vertices = corners[spanned]
             normal = np.zeros(3)
             for triangle in faces:
                 if not all(vertex in triangle for vertex in feature_vertices):
@@ -225,7 +222,7 @@ def test_pseudonormal_precision(test, device):
                 normal += weight * cross_edges / np.linalg.norm(cross_edges)
             for offset in offsets:
                 query_faces.append(face)
-                query_barycentrics.append(bary)
+                query_features.append(int(feature))
                 query_offsets.append(offset)
                 expected.append(1.0 if normal @ offset >= 0 else -1.0)
     for vector_type, scalar_type in ((wp.vec3, wp.float32), (wp.vec3d, wp.float64)):
@@ -243,7 +240,7 @@ def test_pseudonormal_precision(test, device):
                     indices,
                     neighbors,
                     wp.array(query_faces, dtype=int, device=device),
-                    wp.array(query_barycentrics, dtype=vector_type, device=device),
+                    wp.array(query_features, dtype=int, device=device),
                     wp.array(query_offsets, dtype=vector_type, device=device),
                     output,
                 ],
@@ -251,36 +248,25 @@ def test_pseudonormal_precision(test, device):
             )
             np.testing.assert_array_equal(output.numpy(), expected)
 
-    # A tiny positive barycentric must still select the face; rounding it to zero
-    # selects an edge whose pseudonormal gives the opposite sign for this offset.
-    output = wp.empty(2, dtype=wp.float64, device=device)
-    wp.launch(
-        pseudonormal_kernel,
-        2,
-        inputs=[
-            wp.array(vertices, dtype=wp.vec3d, device=device),
-            indices,
-            neighbors,
-            wp.array([0, 0], dtype=int, device=device),
-            wp.array([[0.5, 0.5, 1.0e-100], [0.5, 0.5, 0]], dtype=wp.vec3d, device=device),
-            wp.array([[-2, 0, 1.0e-100], [-2, 0, 1]], dtype=wp.vec3d, device=device),
-            output,
-        ],
-        device=device,
-    )
-    np.testing.assert_array_equal(output.numpy(), [-1.0, 1.0])
-
 
 def test_pseudonormal_undefined(test, device):
     """Return NaN in both precisions when no pseudonormal can be formed."""
     for vector_type, scalar_type in ((wp.vec3, wp.float32), (wp.vec3d, wp.float64)):
-        for vertices, faces, adjacency, bary in (
+        for vertices, faces, adjacency, feature in (
             # The adjacency length differs from the index length.
-            ([[0, 0, 0], [1, 0, 0], [0, 1, 0]], [0, 1, 2], [], [0.5, 0.25, 0.25]),
+            ([[0, 0, 0], [1, 0, 0], [0, 1, 0]], [0, 1, 2], [], wp.geometry.TriangleFeature.FACE),
             # A collapsed face has a zero normal.
-            ([[0, 0, 0], [1, 0, 0], [2, 0, 0]], [0, 1, 2], [-1, -1, -1], [0.5, 0.25, 0.25]),
+            ([[0, 0, 0], [1, 0, 0], [2, 0, 0]], [0, 1, 2], [-1, -1, -1], wp.geometry.TriangleFeature.FACE),
             # The second face names itself as a neighbor, so the fan around vertex 0 never closes.
-            ([[0, 0, 0], [1, 0, 0], [0, 1, 0], [-1, 0, 0]], [0, 1, 2, 0, 2, 3], [-1, 1, -1, -1, 1, 0], [1, 0, 0]),
+            (
+                [[0, 0, 0], [1, 0, 0], [0, 1, 0], [-1, 0, 0]],
+                [0, 1, 2, 0, 2, 3],
+                [-1, 1, -1, -1, 1, 0],
+                wp.geometry.TriangleFeature.VERTEX_0,
+            ),
+            # The feature is not a TriangleFeature value.
+            ([[0, 0, 0], [1, 0, 0], [0, 1, 0]], [0, 1, 2], [-1, -1, -1], 7),
+            ([[0, 0, 0], [1, 0, 0], [0, 1, 0]], [0, 1, 2], [-1, -1, -1], -1),
         ):
             signs = wp.zeros(1, dtype=scalar_type, device=device)
             wp.launch(
@@ -291,7 +277,7 @@ def test_pseudonormal_undefined(test, device):
                     wp.array(faces, dtype=int, device=device),
                     wp.array(adjacency, dtype=int, device=device),
                     wp.array([0], dtype=int, device=device),
-                    wp.array([bary], dtype=vector_type, device=device),
+                    wp.array([int(feature)], dtype=int, device=device),
                     wp.array([[0, 0, 1]], dtype=vector_type, device=device),
                     signs,
                 ],
@@ -352,6 +338,24 @@ def test_topology_sign_refit(test, device):
     with tempfile.TemporaryDirectory() as directory:
         with suppress_native_error_output(), test.assertRaisesRegex(RuntimeError, r"wp\.Mesh\.refit\(\)"):
             wp.capture_save(topology_capture.graph, str(Path(directory) / "refit"))
+
+
+def test_topology_sign_translated(test, device):
+    """Keep the sign and the query radius when the mesh and the query point sit far from the origin."""
+    vertices = np.array([[0, 0, 0], [4, -1, -3], [1, 3, -4], [0, 0, -4]], dtype=np.float64)
+    indices = wp.array([0, 1, 2, 0, 3, 1, 0, 2, 3, 1, 3, 2], dtype=int, device=device)
+    # Inside the tetrahedron, about 0.036 from its surface. At 1e6 the float32 spacing is 0.0625,
+    # so a closest point rounded in mesh coordinates would land on the query point.
+    inside = np.array([[0.5, 0.25, -0.8125]])
+    for shift in (0.0, 1.0e6):
+        mesh = wp.Mesh(
+            wp.array(vertices + shift, dtype=wp.vec3, device=device), indices, support_sign_normal_with_topology=True
+        )
+        valid, signs, _ = query_mesh(mesh, inside + shift)
+        np.testing.assert_array_equal(valid, 1)
+        np.testing.assert_array_equal(signs, -1.0)
+        np.testing.assert_array_equal(query_mesh(mesh, inside + shift, 0.02)[0], 0)
+        np.testing.assert_array_equal(query_mesh(mesh, inside + shift, 0.05)[0], 1)
 
 
 def test_topology_sign_thin_and_radius(test, device):
@@ -443,9 +447,9 @@ class TestMeshQueryPointTopology(unittest.TestCase):
             wp.config.enable_cuda = False
 
             @wp.func
-            def pseudonormal_test(
+            def pseudonormal_sign(
                 points: wp.array[wp.vec3], indices: wp.array[int], neighbors: wp.array[int],
-                face: int, bary: wp.vec3, offset: wp.vec3,
+                face: int, feature: int, offset: wp.vec3,
             ):
                 return SIGN
             """)
@@ -477,6 +481,7 @@ for test_function in (
     test_pseudonormal_precision,
     test_pseudonormal_undefined,
     test_topology_sign_refit,
+    test_topology_sign_translated,
     test_topology_sign_thin_and_radius,
     test_topology_sign_gradient,
     test_topology_sign_undefined,

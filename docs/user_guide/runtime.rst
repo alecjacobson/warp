@@ -2864,12 +2864,14 @@ Captured queries support CPU and CUDA graph replay and serialization with
 ``wp.capture_save()`` and ``wp.capture_load()``. Graphs containing mesh refits or
 assignments to mesh points or velocities support replay but cannot be serialized.
 The core test can also be called directly as
-``wp.geometry.pseudonormal_test(points, indices, triangle_neighbors, face, bary, offset)``
-without constructing a mesh. Pass flattened index and adjacency arrays, a closest
-face with its original three barycentric coordinates, and the query-minus-closest-point
-offset. Adjacency can be obtained from ``wp.geometry.tri_tri_adjacency()``.
-Use ``vec3`` positions, barycentrics, and offset for a ``float32`` sign, or
-``vec3d`` for a ``float64`` sign. All three vector inputs must have the same
+``wp.geometry.pseudonormal_sign(points, indices, triangle_neighbors, face, feature, offset)``
+without constructing a mesh. Pass flattened index and adjacency arrays, the closest
+face, the :class:`wp.geometry.TriangleFeature <warp.geometry.TriangleFeature>` of that
+face that holds the closest point, and the query-minus-closest-point
+offset. Adjacency can be obtained from ``wp.geometry.tri_tri_adjacency()``, and the
+feature from :func:`wp.geometry.closest_point_point_tri() <warp.geometry.closest_point_point_tri>`.
+Use ``vec3`` positions and offset for a ``float32`` sign, or
+``vec3d`` for a ``float64`` sign. Both vector inputs must have the same
 precision. The double-precision overload evaluates normals, corner angles, and
 the sign in double precision, using the closest feature supplied by the caller.
 ``wp.Mesh`` and its closest-point queries continue to use single precision.
