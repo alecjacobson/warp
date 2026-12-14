@@ -7607,6 +7607,11 @@ class Mesh:
             current ``points``. Such a graph is replay-only and cannot be serialized
             with :func:`warp.capture_save`.
 
+            Rebuilding the adjacency allocates memory, so capturing
+            ``refit(rebuild_topology=True)`` on a CUDA device requires the
+            device's memory pool to be enabled, see
+            :func:`warp.set_mempool_enabled`.
+
         Raises:
             RuntimeError: On the CPU, if an index is out of range. Under a CPU
                 graph capture, :func:`warp.capture_launch` raises it instead. On

@@ -299,11 +299,25 @@ def test_topology_sign_refit(test, device):
     actual_adjacency = wp.empty(len(mesh.indices), dtype=int, device=device)
     wp.launch(read_adjacency_kernel, len(mesh.indices), inputs=[mesh.id, actual_adjacency], device=device)
     original_adjacency = actual_adjacency.numpy().copy()
-    with wp.ScopedCapture(device=device, apic=True, force_module_load=False) as topology_capture:
+
+    def rebuild_topology_and_query():
         mesh.refit(rebuild_topology=True)
         wp.launch(topology_query_kernel, 2, inputs=[mesh.id, positions, 10.0, valid, signs, closest], device=device)
-    with wp.ScopedCapture(device=device, apic=True, force_module_load=False) as points_capture:
-        mesh.refit()
+
+    # Rebuilding the adjacency allocates, so capturing that refit on CUDA needs the
+    # device's memory pool. Without the pool, the same steps run outside a capture.
+    capture_refits = device.is_cpu or wp.is_mempool_enabled(device)
+    if capture_refits:
+        with wp.ScopedCapture(device=device, apic=True, force_module_load=False) as topology_capture:
+            rebuild_topology_and_query()
+        with wp.ScopedCapture(device=device, apic=True, force_module_load=False) as points_capture:
+            mesh.refit()
+
+    def refit_points():
+        if capture_refits:
+            wp.capture_launch(points_capture.graph)
+        else:
+            mesh.refit()
 
     # A different index array is rejected, and the error names the refit that this mesh needs.
     with test.assertRaisesRegex(AttributeError, r"refit\(rebuild_topology=True\)"):
@@ -318,26 +332,30 @@ def test_topology_sign_refit(test, device):
         .flatten()
     )
     test.assertFalse(np.array_equal(expected_adjacency, original_adjacency))
-    wp.capture_launch(points_capture.graph)
+    refit_points()
     wp.launch(read_adjacency_kernel, len(mesh.indices), inputs=[mesh.id, actual_adjacency], device=device)
     np.testing.assert_array_equal(actual_adjacency.numpy(), original_adjacency)
     mesh.points = wp.array(mesh.points.numpy() + np.array([3, 0, 0]), dtype=wp.vec3, device=device)
     wp.launch(read_adjacency_kernel, len(mesh.indices), inputs=[mesh.id, actual_adjacency], device=device)
     np.testing.assert_array_equal(actual_adjacency.numpy(), original_adjacency)
 
-    wp.capture_launch(topology_capture.graph)
+    if capture_refits:
+        wp.capture_launch(topology_capture.graph)
+    else:
+        rebuild_topology_and_query()
     np.testing.assert_array_equal(signs.numpy(), [1.0, 1.0])
     mesh.points.assign(mesh.points.numpy() - [3, 0, 0])
-    wp.capture_launch(points_capture.graph)
+    refit_points()
     wp.launch(topology_query_kernel, 2, inputs=[mesh.id, positions, 10.0, valid, signs, closest], device=device)
     np.testing.assert_array_equal(signs.numpy(), [1.0, -1.0])
     wp.launch(read_adjacency_kernel, len(mesh.indices), inputs=[mesh.id, actual_adjacency], device=device)
     np.testing.assert_array_equal(actual_adjacency.numpy(), expected_adjacency)
     mesh.points = wp.array(mesh.points.numpy() + np.array([3, 0, 0]), dtype=wp.vec3, device=device)
     np.testing.assert_array_equal(query_mesh(mesh, positions.numpy())[1], [1.0, 1.0])
-    with tempfile.TemporaryDirectory() as directory:
-        with suppress_native_error_output(), test.assertRaisesRegex(RuntimeError, r"wp\.Mesh\.refit\(\)"):
-            wp.capture_save(topology_capture.graph, str(Path(directory) / "refit"))
+    if capture_refits:
+        with tempfile.TemporaryDirectory() as directory:
+            with suppress_native_error_output(), test.assertRaisesRegex(RuntimeError, r"wp\.Mesh\.refit\(\)"):
+                wp.capture_save(topology_capture.graph, str(Path(directory) / "refit"))
 
 
 def test_topology_sign_translated(test, device):

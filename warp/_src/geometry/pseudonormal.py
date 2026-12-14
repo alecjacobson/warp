@@ -106,10 +106,14 @@ def pseudonormal_sign(
     its vertices, one of its edges, or its interior. The sign is taken from the
     normals of the faces that share that feature: the face itself, the two
     faces of an edge, or every face around a vertex, weighted by its corner
-    angle. Triangles must be
-    consistently oriented and vertex- and edge-manifold. Closed, nonintersecting
-    surfaces are required for inside/outside classification; on an open surface
-    the result describes the local oriented side. No geometric epsilon is used.
+    angle. No geometric epsilon is used.
+
+    Triangles must be consistently oriented and vertex- and edge-manifold. The
+    positive side is the one the face normals point to. Inside/outside
+    classification therefore requires a closed, nonintersecting surface whose
+    faces are wound counterclockwise when seen from outside; a mesh wound the
+    other way gives the opposite signs. On an open surface the result describes
+    the local oriented side.
 
     Use either ``vec3`` or ``vec3d`` consistently for positions and offset.
     Arithmetic and the returned scalar use the corresponding
@@ -121,9 +125,10 @@ def pseudonormal_sign(
             ``vec3d`` values.
         indices: Flattened triangle vertex indices, with three ``int32`` values
             per face. Each index must refer to a vertex in ``points``.
-        triangle_neighbors: Flattened ``int32`` adjacency from
-            :func:`warp.geometry.tri_tri_adjacency`, with the same length as
-            ``indices``. Entry ``3 * f + c`` is the face across the edge opposite
+        triangle_neighbors: Flattened ``int32`` triangle adjacency with the
+            same length as ``indices``, as returned by
+            ``wp.geometry.tri_tri_adjacency(indices.reshape((-1, 3)), vertex_count=len(points), return_neighbor_edge_indices=False).flatten()``.
+            Entry ``3 * f + c`` is the face across the edge opposite
             corner ``c`` of face ``f``, or -1 at a boundary.
         face: Index of the closest triangle, in ``[0, len(indices) // 3)``.
         feature: Feature of ``face`` that holds the closest point, as a
@@ -172,28 +177,6 @@ def pseudonormal_sign(
         .. testoutput::
 
             [1.]
-
-        For double-precision inputs and output:
-
-        .. testcode::
-
-            @wp.kernel
-            def classify_face_side_double(
-                points: wp.array[wp.vec3d], indices: wp.array[int],
-                neighbors: wp.array[int], signs: wp.array[wp.float64],
-            ):
-                signs[0] = wp.geometry.pseudonormal_sign(
-                    points, indices, neighbors, 0, wp.geometry.TriangleFeature.FACE, wp.vec3d(0.0, 0.0, 1.0)
-                )
-
-            vertices_double = wp.array([[0, 0, 0], [1, 0, 0], [0, 1, 0]], dtype=wp.vec3d)
-            signs_double = wp.empty(1, dtype=wp.float64)
-            wp.launch(classify_face_side_double, 1, inputs=[vertices_double, faces, neighbors, signs_double])
-            print(signs_double.numpy())
-
-        .. testoutput::
-
-            [1.]
     """
     return _pseudonormal_sign(points, indices, triangle_neighbors, face, feature, offset)
 
@@ -207,11 +190,36 @@ def pseudonormal_sign(
     feature: int,
     offset: wp.vec3d,
 ) -> wp.float64:
-    """Classify the closest feature's side in double precision.
+    """Classify a point using the pseudonormal of its closest mesh feature, in double precision.
 
-    Pass ``vec3d`` positions and offset; receive a ``float64`` sign.
-    The topology requirements and the NaN result are the same as for the
-    single-precision overload of :func:`warp.geometry.pseudonormal_sign`.
+    See the ``wp.geometry.pseudonormal_sign(points, indices, triangle_neighbors, face, feature, wp.vec3(...))``
+    overload, which takes a ``wp.array[wp.vec3]`` of positions, for the mesh
+    requirements and a usage example.
+
+    Args:
+        points: Vertex positions as a one-dimensional array of ``vec3d`` values.
+        indices: Flattened triangle vertex indices, with three ``int32`` values
+            per face. Each index must refer to a vertex in ``points``.
+        triangle_neighbors: Flattened ``int32`` triangle adjacency with the
+            same length as ``indices``, as returned by
+            ``wp.geometry.tri_tri_adjacency(indices.reshape((-1, 3)), vertex_count=len(points), return_neighbor_edge_indices=False).flatten()``.
+            Entry ``3 * f + c`` is the face across the edge opposite
+            corner ``c`` of face ``f``, or -1 at a boundary.
+        face: Index of the closest triangle, in ``[0, len(indices) // 3)``.
+        feature: Feature of ``face`` that holds the closest point, as a
+            :class:`warp.geometry.TriangleFeature` value.
+            :func:`warp.geometry.closest_point_point_tri` returns it when given
+            the query point and the three vertices of ``face`` in the order of
+            ``indices``.
+        offset: Query point minus the closest point, in mesh coordinates, as a
+            ``vec3d``.
+
+    Returns:
+        ``-1.0`` on the inside and ``1.0`` on the outside, as a ``float64``,
+        including a zero dot product. Returns NaN if the pseudonormal is
+        undefined, ``feature`` is not a :class:`warp.geometry.TriangleFeature`
+        value, the adjacency and index lengths differ, or the adjacency fan
+        cannot be traversed. The sign is not differentiable.
     """
     return _pseudonormal_sign(points, indices, triangle_neighbors, face, feature, offset)
 
@@ -224,8 +232,10 @@ def mesh_query_point_sign_normal_with_topology(id: wp.uint64, point: wp.vec3, ma
     Triangles must be consistently oriented, vertex- and edge-manifold, with shared
     vertices represented by shared indices. A mesh whose triangles do not share
     vertex indices (a triangle soup) gives incorrect signs without a diagnostic;
-    weld its vertices first. A closed, non-self-intersecting surface
-    is required for inside/outside classification. Open surfaces give a local side.
+    weld its vertices first. Inside/outside classification requires a closed,
+    non-self-intersecting surface whose faces are wound counterclockwise when
+    seen from outside; a mesh wound the other way gives the opposite signs.
+    Open surfaces give a local side.
     Triangles with zero computed squared area are excluded from the search.
 
     The closest feature selects its incident face normals without a geometric

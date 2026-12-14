@@ -7691,8 +7691,9 @@ def mesh_query_point_sign_normal(
     """Compute the closest point on the :class:`warp.Mesh` with identifier ``id`` to the given ``point`` in space.
 
     Identifies the sign of the distance (inside/outside) using the angle-weighted pseudo normal.
-    The query welds vertices "just in time" using the ``epsilon`` tolerance, which can cause wrong signs even for
-    well conditioned meshes that are closed and non-self-intersecting.
+    Every face whose distance to the query point is within the ``epsilon`` tolerance of the closest distance
+    contributes to the normal sum, even when its closest point lies on an unrelated feature. The sign can therefore
+    be wrong even for well conditioned meshes that are closed and non-self-intersecting.
     It is comparatively fast to compute.
 
     Triangles that are degenerate or nearly degenerate relative to their edge lengths are excluded from

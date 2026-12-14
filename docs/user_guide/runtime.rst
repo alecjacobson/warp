@@ -2799,20 +2799,20 @@ hit face and barycentric coordinates, which can be passed to
 For indexed manifold meshes, enable topology-based pseudonormal signing when
 constructing the mesh. The closest-point query then gathers only the faces
 incident to its selected face, edge, or vertex, without a geometric epsilon.
+Normals and corner angles are computed at query time.
+
 Triangles that meet at a vertex must use the same vertex index. A mesh whose
 triangles each have their own copies of their vertices (a triangle soup) has no
 shared edges, and the query returns incorrect signs for it without a diagnostic.
-Weld coincident vertices before constructing such a mesh.
-Normals and corner angles are computed at query time. Consistent orientation
-and a closed, nonintersecting surface are required for inside/outside signs.
+Weld coincident vertices before constructing such a mesh. Inside/outside signs
+also require a closed, nonintersecting surface whose faces are consistently
+wound counterclockwise when seen from outside. A mesh wound the other way gives
+the opposite signs.
+
 Sliver triangles can still produce incorrect signs: floating-point cancellation
 in the single-precision closest-feature calculation can select the wrong feature,
 even on an otherwise valid closed mesh. Topology-based accumulation does not
 remove this numerical limitation.
-Captured queries support :func:`wp.capture_save() <warp.capture_save>` and
-:func:`wp.capture_load() <warp.capture_load>` on CPU and CUDA; stored adjacency
-is restored with the mesh. Prepare and refit the mesh before capture when the
-graph needs to be serialized.
 
 .. testcode::
 
@@ -2834,10 +2834,9 @@ graph needs to be serialized.
 
     [-1.]
 
-Call ``topology_mesh.refit()`` after changing positions in place. The keyword-only
-``rebuild_topology`` argument defaults to ``False``, so position-only refits
-preserve adjacency. After changing triangle indices, including face or corner
-order, call ``topology_mesh.refit(rebuild_topology=True)`` before querying:
+After changing vertex positions in place, call ``topology_mesh.refit()``. After
+changing triangle indices in place, including face or corner order, call
+``topology_mesh.refit(rebuild_topology=True)`` before querying:
 
 .. testcode::
 
@@ -2852,29 +2851,19 @@ order, call ``topology_mesh.refit(rebuild_topology=True)`` before querying:
 
     [-1.]
 
-Vertex and triangle counts must stay fixed. ``mesh.indices`` is read-only:
-edit its contents in place, or construct a new mesh to use a different index array.
-Assigning a new array to
-``topology_mesh.points`` automatically refits the BVH and preserves adjacency;
-it does not replace the explicit topology rebuild required after index edits.
-BVH bounds and any winding-number data are refreshed regardless of
-``rebuild_topology``. Meshes without topology support ignore that argument.
-The mesh retains an additional 12 bytes per triangle for adjacency.
-Captured queries support CPU and CUDA graph replay and serialization with
-``wp.capture_save()`` and ``wp.capture_load()``. Graphs containing mesh refits or
-assignments to mesh points or velocities support replay but cannot be serialized.
-The core test can also be called directly as
-``wp.geometry.pseudonormal_sign(points, indices, triangle_neighbors, face, feature, offset)``
-without constructing a mesh. Pass flattened index and adjacency arrays, the closest
-face, the :class:`wp.geometry.TriangleFeature <warp.geometry.TriangleFeature>` of that
-face that holds the closest point, and the query-minus-closest-point
-offset. Adjacency can be obtained from ``wp.geometry.tri_tri_adjacency()``, and the
-feature from :func:`wp.geometry.closest_point_point_tri() <warp.geometry.closest_point_point_tri>`.
-Use ``vec3`` positions and offset for a ``float32`` sign, or
-``vec3d`` for a ``float64`` sign. Both vector inputs must have the same
-precision. The double-precision overload evaluates normals, corner angles, and
-the sign in double precision, using the closest feature supplied by the caller.
-``wp.Mesh`` and its closest-point queries continue to use single precision.
+Assigning a new array to ``topology_mesh.points`` refits the mesh and keeps its
+adjacency, so index edits still need ``refit(rebuild_topology=True)``. Vertex and
+triangle counts must stay fixed, and ``mesh.indices`` is read-only: edit its
+contents in place, or construct a new mesh to use a different index array.
+
+A graph that queries a mesh prepared before the capture can be saved and loaded
+on CPU and CUDA. A graph that records a refit can be replayed but not saved. A
+graph that records an assignment to mesh points or velocities can be replayed on
+CPU; on CUDA, make the assignment before the capture. The limitations listed
+under :ref:`cpu_graphs` and :ref:`apic_save_load` have the details.
+
+The sign test is also available without a mesh, in single and double precision,
+as :func:`wp.geometry.pseudonormal_sign() <warp.geometry.pseudonormal_sign>`.
 
 The result object returned by :func:`wp.mesh_query_ray() <warp._src.lang.mesh_query_ray>` exposes the hit distance,
 face normal, face index, and barycentric coordinates:
