@@ -32,6 +32,8 @@ class TileCholeskyChecked:
     )
     param_names = ["workload", "precision", "mathdx", "checked"]
     timer = CudaEventTimer()
+    number = 1
+    repeat = 5
 
     @setup_once
     def setup(self, workload, precision, mathdx, checked):
