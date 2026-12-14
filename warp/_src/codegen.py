@@ -2858,7 +2858,7 @@ class Adjoint:
 
         return output
 
-    def resolve_func(adj, func, arg_types, kwarg_types, min_outputs):
+    def resolve_func(adj, func, arg_types, kwarg_types, min_outputs, prefer_void=False):
         if not func.is_builtin():
             # user-defined function
             overload = func.get_overload(arg_types, kwarg_types)
@@ -2887,7 +2887,21 @@ class Adjoint:
                         if not isinstance(value_type, Sequence) or len(value_type) != min_outputs:
                             continue
 
-                    # found a match, use it
+                    # Preserve input-overload priority. An ignored result may use
+                    # a void counterpart only with the exact same input contract.
+                    if prefer_void and not min_outputs:
+                        for alternative in func.overloads:
+                            if (
+                                alternative is not f
+                                and alternative.signature == f.signature
+                                and alternative.variadic == f.variadic
+                                and alternative.input_types.keys() == f.input_types.keys()
+                                and all(types_equal(t, alternative.input_types[k]) for k, t in f.input_types.items())
+                                and alternative.value_func(None, None) is None
+                            ):
+                                if f.value_func(None, None) is not None:
+                                    return alternative
+                                break
                     return f
 
         # unresolved function, report error
@@ -3010,13 +3024,15 @@ class Adjoint:
 
         return ref_var
 
-    def resolve_call(adj, func, args, kwargs, type_args=None, min_outputs=None, arg_nodes=None, kwarg_nodes=None):
+    def resolve_call(
+        adj, func, args, kwargs, type_args=None, min_outputs=None, arg_nodes=None, kwarg_nodes=None, prefer_void=False
+    ):
         # Extract the types and values passed as arguments to the function call.
         arg_types = tuple(get_arg_type(x) for x in args)
         kwarg_types = {k: get_arg_type(v) for k, v in kwargs.items()}
 
         # Resolve the exact function signature among any existing overload.
-        func = adj.resolve_func(func, arg_types, kwarg_types, min_outputs)
+        func = adj.resolve_func(func, arg_types, kwarg_types, min_outputs, prefer_void=prefer_void)
 
         # Bind the positional and keyword arguments to the function's signature
         # in order to process them as Python does it.
@@ -3144,6 +3160,7 @@ class Adjoint:
             min_outputs,
             arg_nodes=arg_nodes,
             kwarg_nodes=kwarg_nodes,
+            prefer_void=not return_value_used,
         )
 
         func_is_builtin = func.is_builtin()

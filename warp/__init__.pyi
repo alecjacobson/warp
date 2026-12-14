@@ -12090,8 +12090,8 @@ def tile_cholesky_inplace(
         An ``int32`` tile in shared storage with ``shape=(1,)``. Zero means no
         failure was detected; a positive value identifies the first nonpositive
         pivot, numbered from one. Status is overwritten on every call and may
-        be ignored by callers guaranteeing positive-definite input. The contract
-        requires finite input and no arithmetic overflow; it is not a finiteness,
+        be ignored by callers guaranteeing positive-definite input. A call without
+        an assignment avoids allocating the status tile. The contract requires finite input and no arithmetic overflow; it is not a finiteness,
         conditioning or rank check. Factor contents are unspecified on failure.
         No pivot regularization is applied."""
     ...

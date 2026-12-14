@@ -19893,7 +19893,8 @@ def _tile_cholesky_generic_lto_dispatch_func(
 
         if inplace:
             var = Var(lto_symbol, str, False, True, False)
-            return ((var, a, return_values[0]), template_args, [lto_code_data], 0)
+            args = (var, a, return_values[0]) if with_info else (var, a)
+            return (args, template_args, [lto_code_data], 0)
 
         # for out-of-place Cholesky, build backward LTOs for adjoint
         # we need a GEMM and two trsm solves for the adjoint
@@ -20091,11 +20092,33 @@ add_builtin(
         An ``int32`` tile in shared storage with ``shape=(1,)``. Zero means no
         failure was detected; a positive value identifies the first nonpositive
         pivot, numbered from one. Status is overwritten on every call and may
-        be ignored by callers guaranteeing positive-definite input. The contract
-        requires finite input and no arithmetic overflow; it is not a finiteness,
+        be ignored by callers guaranteeing positive-definite input. A call without
+        an assignment avoids allocating the status tile. The contract requires finite input and no arithmetic overflow; it is not a finiteness,
         conditioning or rank check. Factor contents are unspecified on failure.
         No pivot regularization is applied.""",
     group="Tile Primitives",
+    export=False,
+    is_differentiable=False,
+)
+
+
+def tile_cholesky_inplace_void_value_func(arg_types, arg_values):
+    return _tile_cholesky_generic_value_func(True, arg_types, arg_values)
+
+
+def tile_cholesky_inplace_void_lto_dispatch_func(*args, **kwargs):
+    return _tile_cholesky_generic_lto_dispatch_func(True, *args, **kwargs)
+
+
+# The compiler selects this exact-input counterpart when the result is ignored.
+add_builtin(
+    "tile_cholesky_inplace",
+    input_types={"A": tile(dtype=Float, shape=tuple[int, int]), "fill_mode": str, "zero_opposite": builtins.bool},
+    defaults={"fill_mode": "lower", "zero_opposite": True},
+    value_func=tile_cholesky_inplace_void_value_func,
+    lto_dispatch_func=tile_cholesky_inplace_void_lto_dispatch_func,
+    variadic=True,
+    hidden=True,
     export=False,
     is_differentiable=False,
 )

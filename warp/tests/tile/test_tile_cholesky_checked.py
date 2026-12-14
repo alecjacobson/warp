@@ -193,6 +193,35 @@ def check_gradients(mathdx):
     return test
 
 
+def test_ignored_status_dispatch(test, device):
+    """Select the void implementation without allocating a discarded status tile."""
+    for mathdx in (False, True) if wp.get_device(device).is_cuda else (False,):
+
+        @wp.kernel(module="unique", enable_backward=False)
+        def ignored_status_kernel(source: wp.array2d[wp.float64], output: wp.array2d[wp.float64]):
+            values = wp.tile_load(source, shape=(8, 8))
+            wp.tile_cholesky_inplace(values)
+            wp.tile_store(output, values)
+
+        wp.set_module_options({"enable_mathdx_solver": mathdx}, module=ignored_status_kernel.module)
+        selected = wp.get_device(device)
+        block_dim = 32 if selected.is_cuda else 8
+        options = ignored_status_kernel.module.resolve_options(wp.config, block_dim=block_dim)
+        options["output_arch"] = selected.arch if selected.is_cuda else None
+        ModuleBuilder(ignored_status_kernel.module, options, target="cuda" if selected.is_cuda else "cpu")
+        calls = [
+            line.strip()
+            for line in ignored_status_kernel.adj.blocks[0].body_forward
+            if "wp::tile_cholesky_inplace<" in line
+        ]
+        test.assertEqual(len(calls), 1)
+        test.assertTrue(calls[0].startswith("wp::tile_cholesky_inplace<"), calls[0])
+        source = wp.array(np.eye(8) * 4, dtype=wp.float64, device=device)
+        output = wp.empty_like(source)
+        wp.launch_tiled(ignored_status_kernel, dim=1, inputs=[source, output], block_dim=block_dim, device=device)
+        np.testing.assert_array_equal(output.numpy(), np.eye(8) * 2)
+
+
 class TestTileCholeskyChecked(unittest.TestCase):
     pass
 
@@ -212,6 +241,10 @@ for mathdx in (False, True):
         check_gradients(mathdx),
         devices=get_cuda_test_devices() if mathdx else get_test_devices(),
     )
+
+add_function_test(
+    TestTileCholeskyChecked, "test_ignored_status_dispatch", test_ignored_status_dispatch, devices=get_test_devices()
+)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
