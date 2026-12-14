@@ -630,7 +630,7 @@ CUDA_CALLABLE inline bool mesh_query_point_sign_normal_with_topology(
     float min_dist_sq = max_dist * max_dist;
     int min_face;
     int min_feature;
-    vec2 min_weights;
+    vec3 min_weights;
     vec3 min_offset;
 
     while (count) {
@@ -660,11 +660,11 @@ CUDA_CALLABLE inline bool mesh_query_point_sign_normal_with_topology(
                 vec3 r = mesh.points[k];
 
                 int feature;
-                vec2 weights = closest_point_to_triangle_feature(p, q, r, point, feature);
+                vec3 weights = closest_point_to_triangle_feature(p, q, r, point, feature);
 
                 // Form the offset from differences to the first vertex. A closest point rounded in
                 // mesh coordinates would make the distance and the sign depend on where the mesh sits.
-                vec3 offset = (point - p) - (weights[0] * (q - p) + weights[1] * (r - p));
+                vec3 offset = (point - p) - (weights[1] * (q - p) + weights[2] * (r - p));
                 float dist_sq = length_sq(offset);
 
                 if (dist_sq < min_dist_sq) {
@@ -713,8 +713,8 @@ CUDA_CALLABLE inline bool mesh_query_point_sign_normal_with_topology(
 
     // check if we found a point, and write outputs
     if (min_dist_sq < max_dist * max_dist) {
-        u = 1.0f - min_weights[0] - min_weights[1];
-        v = min_weights[0];
+        u = min_weights[0];
+        v = min_weights[1];
         face = min_face;
 
         // NaN when the pseudonormal of the closest feature is undefined or the adjacency cannot be
