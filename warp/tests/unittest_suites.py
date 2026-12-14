@@ -307,6 +307,7 @@ def default_suite(test_loader: unittest.TestLoader = unittest.defaultTestLoader)
     from warp.tests.tile.test_tile_atomic_bitwise import TestTileAtomicBitwise
     from warp.tests.tile.test_tile_block_dim_mismatch import TestTileBlockDimMismatch
     from warp.tests.tile.test_tile_cholesky import TestTileCholesky
+    from warp.tests.tile.test_tile_cholesky_checked import TestTileCholeskyChecked
     from warp.tests.tile.test_tile_cholesky_no_mathdx import TestTileCholeskyNoMathDx
     from warp.tests.tile.test_tile_composite_row import TestTileCompositeRow
     from warp.tests.tile.test_tile_construction import TestTileConstruction
@@ -533,6 +534,7 @@ def default_suite(test_loader: unittest.TestLoader = unittest.defaultTestLoader)
         TestTileAtomicBitwise,
         TestTileBlockDimMismatch,
         TestTileCholesky,
+        TestTileCholeskyChecked,
         TestTileCholeskyNoMathDx,
         TestTileLU,
         TestTileCompositeRow,
@@ -813,6 +815,7 @@ def debug_suite(test_loader: unittest.TestLoader = unittest.defaultTestLoader):
     from warp.tests.tile.test_tile_atomic_bitwise import TestTileAtomicBitwise
     from warp.tests.tile.test_tile_block_dim_mismatch import TestTileBlockDimMismatch
     from warp.tests.tile.test_tile_cholesky import TestTileCholesky
+    from warp.tests.tile.test_tile_cholesky_checked import TestTileCholeskyChecked
     from warp.tests.tile.test_tile_cholesky_no_mathdx import TestTileCholeskyNoMathDx
     from warp.tests.tile.test_tile_composite_row import TestTileCompositeRow
     from warp.tests.tile.test_tile_construction import TestTileConstruction
@@ -1068,6 +1071,7 @@ def debug_suite(test_loader: unittest.TestLoader = unittest.defaultTestLoader):
         TestOptionResolution,
         TestVecScalarOps,
         TestTileCholesky,
+        TestTileCholeskyChecked,
         TestTileMatmul,
     ]
 

@@ -11922,6 +11922,7 @@ def tile_ldlt(
             2 2"""
     ...
 
+@over
 def tile_cholesky(A: Tile[Float, tuple[int, int]], fill_mode: str = "lower") -> Tile[Float, tuple[int, int]]:
     """Compute the Cholesky factor of a symmetric positive-definite matrix ``A`` and return it in a new tile.
 
@@ -11933,7 +11934,8 @@ def tile_cholesky(A: Tile[Float, tuple[int, int]], fill_mode: str = "lower") -> 
     may hold anything. ``A`` itself is not modified; use
     :func:`~warp.tile_cholesky_inplace` to factor ``A`` in place instead.
 
-    ``A`` must be symmetric positive definite.
+    ``A`` must be symmetric positive definite. To detect nonpositive pivots,
+    use the two-output form ``factor, info = wp.tile_cholesky(A)``.
 
     This is a cooperative operation, so every thread in the block must call it.
 
@@ -11993,11 +11995,69 @@ def tile_cholesky(A: Tile[Float, tuple[int, int]], fill_mode: str = "lower") -> 
             [1. 2. 3.]"""
     ...
 
+@over
+def tile_cholesky(
+    A: Tile[Float, tuple[int, int]],
+    fill_mode: str = "lower",
+) -> tuple[Tile[Float, tuple[int, int]], Tile[int32, tuple[int]]]:
+    """Compute a Cholesky factor and return its numerical status.
+
+    Use ``factor, info = wp.tile_cholesky(A)`` to request both outputs. Assigning
+    a single output retains the original factor-only overload. Both overloads
+    read only the selected triangle, leave ``A`` unchanged, and support the same
+    CPU/CUDA backends and floating-point types.
+
+    Every thread in the block must participate. Check ``info[0]`` before using
+    the factor. A nonzero status leaves factor contents unspecified. The status
+    does not estimate conditioning or numerical rank, and does not validate
+    input finiteness or detect every arithmetic overflow. Callers requiring
+    those checks must perform them separately. No pivot regularization is applied.
+
+    The factor supports the same derivatives as the single-output overload for
+    positive-definite input. The integer status is not differentiable. Gradients
+    are undefined when factorization fails.
+
+    Args:
+        A: A square ``float32`` or ``float64`` tile of positive order.
+        fill_mode: ``"lower"`` for ``A = L @ L^T``, or ``"upper"`` for ``A = U^T @ U``.
+            Must be a compile-time constant.
+
+    Returns:
+        A tuple ``(factor, info)`` in shared storage. ``factor`` is triangular,
+        with the opposite triangle zero on success. ``info`` is an ``int32`` tile
+        with ``shape=(1,)``, overwritten on every call: zero means no failure was
+        detected; a positive value identifies the first nonpositive pivot,
+        numbered from one. The status contract requires finite input and no
+        arithmetic overflow.
+
+    Example:
+
+        .. testcode::
+
+            @wp.kernel
+            def factor_with_status(a: wp.array2d[float], l: wp.array2d[float], status: wp.array[int]):
+                values = wp.tile_load(a, shape=(2, 2))
+                factor, info = wp.tile_cholesky(values)
+                wp.tile_store(status, info)
+                if info[0] == 0:
+                    wp.tile_store(l, factor)
+
+            a = wp.array([[4.0, 0.0], [0.0, -1.0]], dtype=float)
+            l = wp.zeros((2, 2), dtype=float)
+            status = wp.zeros(1, dtype=int)
+            wp.launch_tiled(factor_with_status, dim=1, inputs=[a, l, status], block_dim=32)
+            print(status.numpy())
+
+        .. testoutput::
+
+            [2]"""
+    ...
+
 def tile_cholesky_inplace(
     A: Tile[Float, tuple[int, int]],
     fill_mode: str = "lower",
     zero_opposite: bool | _builtins.bool = True,
-) -> None:
+) -> Tile[int32, tuple[int]]:
     """Compute the Cholesky factorization of a symmetric positive-definite matrix ``A`` in place.
 
     With ``fill_mode="lower"`` the lower triangle of ``A`` is replaced by
@@ -12024,7 +12084,16 @@ def tile_cholesky_inplace(
             this only when the factor is passed to solves with the same ``fill_mode``,
             such as :func:`~warp.tile_cholesky_solve`, which read only that triangle, and
             not to operations that read the whole tile, such as :func:`~warp.tile_matmul`.
-            Must be a compile-time constant."""
+            Must be a compile-time constant.
+
+    Returns:
+        An ``int32`` tile in shared storage with ``shape=(1,)``. Zero means no
+        failure was detected; a positive value identifies the first nonpositive
+        pivot, numbered from one. Status is overwritten on every call and may
+        be ignored by callers guaranteeing positive-definite input. A call without
+        an assignment avoids allocating the status tile. The contract requires finite input and no arithmetic overflow; it is not a finiteness,
+        conditioning or rank check. Factor contents are unspecified on failure.
+        No pivot regularization is applied."""
     ...
 
 def tile_cholesky_solve(

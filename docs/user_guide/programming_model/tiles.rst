@@ -792,6 +792,18 @@ Linear Algebra
 * :func:`tile_upper_solve_inplace <warp._src.lang.tile_upper_solve_inplace>`
 * :func:`tile_diag_add <warp._src.lang.tile_diag_add>`
 
+Cholesky can report numerical failure without a host readback. Use
+``factor, info = wp.tile_cholesky(a)`` or
+``info = wp.tile_cholesky_inplace(a)`` and inspect ``info[0]`` on device before
+using the factor. Existing single-output and ignored-return calls remain valid.
+Zero means no failure was detected; a positive status identifies the first
+nonpositive pivot, numbered from one. The status assumes finite input and no
+arithmetic overflow; it is not a condition estimate or a comprehensive
+nonfinite-value check. Applications requiring additional validation or pivot
+regularization must implement that policy themselves. Out-of-place factors
+retain their derivatives for positive-definite input; status is not differentiable.
+
+
 Spatial Queries
 ^^^^^^^^^^^^^^^
 

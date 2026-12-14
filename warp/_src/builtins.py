@@ -19736,11 +19736,13 @@ add_builtin(
 ##
 ## Cholesky
 ##
-def _tile_cholesky_generic_value_func(inplace: bool, arg_types, arg_values):
+def _tile_cholesky_generic_value_func(inplace: bool, arg_types, arg_values, with_info=False):
     if arg_types is None:
-        if inplace:
-            return None
-        return tile(dtype=Float, shape=tuple[int, int])
+        factor = tile(dtype=Float, shape=tuple[int, int])
+        if with_info:
+            info = tile(dtype=int32, shape=tuple[int])
+            return info if inplace else (factor, info)
+        return None if inplace else factor
 
     if inplace:
         if len(arg_types) > 3:
@@ -19763,9 +19765,13 @@ def _tile_cholesky_generic_value_func(inplace: bool, arg_types, arg_values):
     if a.shape[0] != a.shape[1]:
         raise ValueError("tile_cholesky() argument must be square")
 
-    if inplace:
-        return None
-    return tile(dtype=a.dtype, shape=a.shape, layout=a.layout, strides=a.strides, storage="shared")
+    if with_info and a.shape[0] == 0:
+        raise ValueError("Cholesky status requires a positive matrix order")
+    factor = tile(dtype=a.dtype, shape=a.shape, layout=a.layout, strides=a.strides, storage="shared")
+    if with_info:
+        info = tile(dtype=int32, shape=(1,), storage="shared")
+        return info if inplace else (factor, info)
+    return None if inplace else factor
 
 
 def tile_cholesky_generic_value_func(arg_types, arg_values):
@@ -19773,7 +19779,7 @@ def tile_cholesky_generic_value_func(arg_types, arg_values):
 
 
 def tile_cholesky_inplace_generic_value_func(arg_types, arg_values):
-    return _tile_cholesky_generic_value_func(True, arg_types, arg_values)
+    return _tile_cholesky_generic_value_func(True, arg_types, arg_values, with_info=True)
 
 
 def _tile_cholesky_extract_fill_mode(arg_values, func_name="tile_cholesky"):
@@ -19808,6 +19814,7 @@ def _tile_cholesky_generic_lto_dispatch_func(
     arg_values: Mapping[str, Var],
     options: Mapping[str, Any],
     builder: warp._src.context.ModuleBuilder,
+    with_info=False,
 ):
     upper = _tile_cholesky_extract_fill_mode(arg_values)
     if inplace:
@@ -19824,8 +19831,8 @@ def _tile_cholesky_generic_lto_dispatch_func(
     M, N = a.type.shape
 
     if not inplace:
-        if len(return_values) != 1:
-            raise TypeError("tile_cholesky() returns one output")
+        if len(return_values) != (2 if with_info else 1):
+            raise TypeError(f"tile_cholesky() expects {2 if with_info else 1} output(s)")
         out = return_values[0]
 
         # We already ensured a is square in tile_cholesky_generic_value_func()
@@ -19841,6 +19848,9 @@ def _tile_cholesky_generic_lto_dispatch_func(
     ):
         # CPU/no-MathDx/disabled dispatch -- falls into the cooperative scalar
         # branch via wp_is_null_func<Fwd>.
+        if with_info:
+            args = (0, a, return_values[0]) if inplace else (0, 0, 0, a)
+            return (args, template_args, [], 0)
         if inplace:
             return ((0, a), template_args, [], 0)
         return ((0, 0, 0, a, out), template_args, [], 0)
@@ -19883,7 +19893,8 @@ def _tile_cholesky_generic_lto_dispatch_func(
 
         if inplace:
             var = Var(lto_symbol, str, False, True, False)
-            return ((var, a), template_args, [lto_code_data], 0)
+            args = (var, a, return_values[0]) if with_info else (var, a)
+            return (args, template_args, [lto_code_data], 0)
 
         # for out-of-place Cholesky, build backward LTOs for adjoint
         # we need a GEMM and two trsm solves for the adjoint
@@ -19947,7 +19958,8 @@ def _tile_cholesky_generic_lto_dispatch_func(
         else:
             var_gemm = 0
             var_trsm = 0
-        result = ((var_fwd, var_gemm, var_trsm, a, out), template_args, lto_list, 0)
+        args = (var_fwd, var_gemm, var_trsm, a) if with_info else (var_fwd, var_gemm, var_trsm, a, out)
+        result = (args, template_args, lto_list, 0)
         return result
 
 
@@ -19956,7 +19968,7 @@ def tile_cholesky_generic_lto_dispatch_func(*args, **kwargs):
 
 
 def tile_cholesky_inplace_generic_lto_dispatch_func(*args, **kwargs):
-    return _tile_cholesky_generic_lto_dispatch_func(True, *args, **kwargs)
+    return _tile_cholesky_generic_lto_dispatch_func(True, *args, **kwargs, with_info=True)
 
 
 add_builtin(
@@ -19976,7 +19988,8 @@ add_builtin(
     may hold anything. ``A`` itself is not modified; use
     :func:`~warp.tile_cholesky_inplace` to factor ``A`` in place instead.
 
-    ``A`` must be symmetric positive definite.
+    ``A`` must be symmetric positive definite. To detect nonpositive pivots,
+    use the two-output form ``factor, info = wp.tile_cholesky(A)``.
 
     This is a cooperative operation, so every thread in the block must call it.
 
@@ -20073,10 +20086,113 @@ add_builtin(
             this only when the factor is passed to solves with the same ``fill_mode``,
             such as :func:`~warp.tile_cholesky_solve`, which read only that triangle, and
             not to operations that read the whole tile, such as :func:`~warp.tile_matmul`.
-            Must be a compile-time constant.""",
+            Must be a compile-time constant.
+
+    Returns:
+        An ``int32`` tile in shared storage with ``shape=(1,)``. Zero means no
+        failure was detected; a positive value identifies the first nonpositive
+        pivot, numbered from one. Status is overwritten on every call and may
+        be ignored by callers guaranteeing positive-definite input. A call without
+        an assignment avoids allocating the status tile. The contract requires finite input and no arithmetic overflow; it is not a finiteness,
+        conditioning or rank check. Factor contents are unspecified on failure.
+        No pivot regularization is applied.""",
     group="Tile Primitives",
     export=False,
     is_differentiable=False,
+)
+
+
+def tile_cholesky_inplace_void_value_func(arg_types, arg_values):
+    return _tile_cholesky_generic_value_func(True, arg_types, arg_values)
+
+
+def tile_cholesky_inplace_void_lto_dispatch_func(*args, **kwargs):
+    return _tile_cholesky_generic_lto_dispatch_func(True, *args, **kwargs)
+
+
+# The compiler selects this exact-input counterpart when the result is ignored.
+add_builtin(
+    "tile_cholesky_inplace",
+    input_types={"A": tile(dtype=Float, shape=tuple[int, int]), "fill_mode": str, "zero_opposite": builtins.bool},
+    defaults={"fill_mode": "lower", "zero_opposite": True},
+    value_func=tile_cholesky_inplace_void_value_func,
+    lto_dispatch_func=tile_cholesky_inplace_void_lto_dispatch_func,
+    variadic=True,
+    hidden=True,
+    export=False,
+    is_differentiable=False,
+)
+
+
+def tile_cholesky_info_value_func(arg_types, arg_values):
+    return _tile_cholesky_generic_value_func(False, arg_types, arg_values, with_info=True)
+
+
+def tile_cholesky_info_lto_dispatch_func(*args, **kwargs):
+    return _tile_cholesky_generic_lto_dispatch_func(False, *args, **kwargs, with_info=True)
+
+
+add_builtin(
+    "tile_cholesky",
+    input_types={"A": tile(dtype=Float, shape=tuple[int, int]), "fill_mode": str},
+    defaults={"fill_mode": "lower"},
+    value_func=tile_cholesky_info_value_func,
+    lto_dispatch_func=tile_cholesky_info_lto_dispatch_func,
+    variadic=True,
+    doc="""Compute a Cholesky factor and return its numerical status.
+
+    Use ``factor, info = wp.tile_cholesky(A)`` to request both outputs. Assigning
+    a single output retains the original factor-only overload. Both overloads
+    read only the selected triangle, leave ``A`` unchanged, and support the same
+    CPU/CUDA backends and floating-point types.
+
+    Every thread in the block must participate. Check ``info[0]`` before using
+    the factor. A nonzero status leaves factor contents unspecified. The status
+    does not estimate conditioning or numerical rank, and does not validate
+    input finiteness or detect every arithmetic overflow. Callers requiring
+    those checks must perform them separately. No pivot regularization is applied.
+
+    The factor supports the same derivatives as the single-output overload for
+    positive-definite input. The integer status is not differentiable. Gradients
+    are undefined when factorization fails.
+
+    Args:
+        A: A square ``float32`` or ``float64`` tile of positive order.
+        fill_mode: ``"lower"`` for ``A = L @ L^T``, or ``"upper"`` for ``A = U^T @ U``.
+            Must be a compile-time constant.
+
+    Returns:
+        A tuple ``(factor, info)`` in shared storage. ``factor`` is triangular,
+        with the opposite triangle zero on success. ``info`` is an ``int32`` tile
+        with ``shape=(1,)``, overwritten on every call: zero means no failure was
+        detected; a positive value identifies the first nonpositive pivot,
+        numbered from one. The status contract requires finite input and no
+        arithmetic overflow.
+
+    Example:
+
+        .. testcode::
+
+            @wp.kernel
+            def factor_with_status(a: wp.array2d[float], l: wp.array2d[float], status: wp.array[int]):
+                values = wp.tile_load(a, shape=(2, 2))
+                factor, info = wp.tile_cholesky(values)
+                wp.tile_store(status, info)
+                if info[0] == 0:
+                    wp.tile_store(l, factor)
+
+            a = wp.array([[4.0, 0.0], [0.0, -1.0]], dtype=float)
+            l = wp.zeros((2, 2), dtype=float)
+            status = wp.zeros(1, dtype=int)
+            wp.launch_tiled(factor_with_status, dim=1, inputs=[a, l, status], block_dim=32)
+            print(status.numpy())
+
+        .. testoutput::
+
+            [2]""",
+    group="Tile Primitives",
+    export=False,
+    is_differentiable=True,
 )
 
 

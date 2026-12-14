@@ -34,8 +34,8 @@ namespace partitioned_gemm {
 // blocks retain the register-local diagonal: sharing adds communication without
 // eliminating a whole warp's work. FP32 uses the same register-local path.
 // All threads participate in the barriers, including cooperative CPU fibers.
-template <bool Upper, bool ZeroOpposite = true, typename TileA, typename TileOut>
-inline CUDA_CALLABLE void scalar_cholesky_impl(TileA& A, TileOut& Out)
+template <bool Upper, bool ZeroOpposite = true, bool Checked = false, typename TileA, typename TileOut>
+inline CUDA_CALLABLE void scalar_cholesky_impl(TileA& A, TileOut& Out, int* info = nullptr)
 {
     using T = typename TileA::Type;
     constexpr int n = TileA::Layout::Shape::dim(1);
@@ -54,6 +54,10 @@ inline CUDA_CALLABLE void scalar_cholesky_impl(TileA& A, TileOut& Out)
                 for (int k = 0; k < j; ++k) {
                     T value = Out.data(idx(j, k));
                     diagonal -= value * value;
+                }
+                if constexpr (Checked) {
+                    if (*info == 0 && (!wp::isfinite(diagonal) || diagonal <= T(0)))
+                        *info = j + 1;
                 }
                 diagonal = wp::sqrt(diagonal);
                 Out.data(idx(j, j)) = diagonal;
@@ -74,6 +78,10 @@ inline CUDA_CALLABLE void scalar_cholesky_impl(TileA& A, TileOut& Out)
             for (int k = 0; k < j; ++k) {
                 T value = Out.data(idx(j, k));
                 diagonal -= value * value;
+            }
+            if constexpr (Checked) {
+                if (WP_TILE_THREAD_IDX == 0 && *info == 0 && (!wp::isfinite(diagonal) || diagonal <= T(0)))
+                    *info = j + 1;
             }
             diagonal = wp::sqrt(diagonal);
             inv_s = 1.0 / diagonal;
@@ -396,35 +404,41 @@ adj_tile_cholesky_impl(BkwdGemm fun_bkwd_gemm, BkwdTrsm fun_bkwd_trsm, TileOut& 
 }
 
 // Cholesky factorization (inplace) implementation.
-template <bool Upper, bool ZeroOpposite, typename Fwd, typename TileA>
-CUDA_CALLABLE void tile_cholesky_inplace_impl(Fwd fun_forward, TileA& A)
+template <bool Upper, bool ZeroOpposite, bool Checked = false, typename Fwd, typename TileA>
+CUDA_CALLABLE void tile_cholesky_inplace_impl(Fwd fun_forward, TileA& A, int* result_info = nullptr)
 {
     static_assert(TileA::Layout::Shape::N == 2, "Expected TileA::Layout::Shape::N == 2");
     static_assert(TileA::Layout::Shape::dim(0) == TileA::Layout::Shape::dim(1), "Expected TileA to be square");
 
+    if constexpr (Checked) {
+        if (WP_TILE_THREAD_IDX == 0)
+            *result_info = 0;
+        WP_TILE_SYNC();
+    }
+
 #if !defined(__CUDA_ARCH__) || WP_ENABLE_MATHDX == 0
-    partitioned_gemm::scalar_cholesky_impl<Upper, ZeroOpposite>(A, A);
+    partitioned_gemm::scalar_cholesky_impl<Upper, ZeroOpposite, Checked>(A, A, result_info);
 #else
     if constexpr (wp_is_null_func<Fwd>::value) {
-        partitioned_gemm::scalar_cholesky_impl<Upper, ZeroOpposite>(A, A);
+        partitioned_gemm::scalar_cholesky_impl<Upper, ZeroOpposite, Checked>(A, A, result_info);
     } else {
         // TODO: for batched Cholesky, need one info per batch
         __shared__ int info[1];
 
-        if (WP_TILE_THREAD_IDX == 0) {
-            info[0] = 0;
+        if constexpr (!Checked) {
+            if (WP_TILE_THREAD_IDX == 0)
+                info[0] = 0;
+            WP_TILE_SYNC();
         }
 
-        WP_TILE_SYNC();
-
-        fun_forward(A.data.ptr, info);
+        fun_forward(A.data.ptr, Checked ? result_info : info);
 
         WP_TILE_SYNC();
 
         // TODO: for batched Cholesky, check all batches
 #if defined(_DEBUG)
-        if (WP_TILE_THREAD_IDX == 0 && info[0] != 0) {
-            printf("Non-zero status in Cholesky factorization, got %d\n", info[0]);
+        if (WP_TILE_THREAD_IDX == 0 && (Checked ? *result_info : info[0]) != 0) {
+            printf("Non-zero status in Cholesky factorization, got %d\n", Checked ? *result_info : info[0]);
         }
 #endif
 
@@ -442,6 +456,60 @@ CUDA_CALLABLE void tile_cholesky_inplace_impl(Fwd fun_forward, TileA& A)
         }
     }
 #endif
+}
+
+// The status overloads share the same factorization and do not regularize pivots.
+template <
+    bool Upper,
+    typename Fwd,
+    typename BkwdGemm,
+    typename BkwdTrsm,
+    typename TileA,
+    typename TileOut,
+    typename TileInfo>
+CUDA_CALLABLE void
+tile_cholesky(Fwd fun_forward, BkwdGemm fun_bkwd_gemm, BkwdTrsm fun_bkwd_trsm, TileA& A, TileOut& Out, TileInfo& info)
+{
+    Out = A;
+    tile_cholesky_inplace_impl<Upper, true, true>(fun_forward, Out, info.data.ptr);
+}
+
+template <
+    bool Upper,
+    typename Fwd,
+    typename BkwdGemm,
+    typename BkwdTrsm,
+    typename TileA,
+    typename TileOut,
+    typename TileInfo>
+CUDA_CALLABLE void adj_tile_cholesky(
+    Fwd fun_forward,
+    BkwdGemm fun_bkwd_gemm,
+    BkwdTrsm fun_bkwd_trsm,
+    TileA& A,
+    TileOut& Out,
+    TileInfo& info,
+    Fwd adj_fun_forward,
+    BkwdGemm adj_fun_bkwd_gemm,
+    BkwdTrsm adj_fun_bkwd_trsm,
+    TileA& adj_A,
+    TileOut& adj_Out,
+    TileInfo& adj_info
+)
+{
+    adj_tile_cholesky_impl<Upper>(fun_bkwd_gemm, fun_bkwd_trsm, Out, adj_A, adj_Out);
+}
+
+template <bool Upper, bool ZeroOpposite, typename Fwd, typename TileA, typename TileInfo>
+CUDA_CALLABLE tile_empty_t tile_cholesky_inplace(Fwd fun_forward, TileA& A, TileInfo& info)
+{
+    if (info.initialized)
+        WP_TILE_SYNC();
+    tile_cholesky_inplace_impl<Upper, ZeroOpposite, true>(fun_forward, A, info.data.ptr);
+    info.initialized = true;
+    // The output storage is already populated. Avoid a shared-tile self-copy
+    // (and its barrier) when the generated call assigns the return value.
+    return tile_empty_t {};
 }
 
 // Cholesky (out-of-place): tile_cholesky<false>(...) for lower, tile_cholesky<true>(...) for upper
