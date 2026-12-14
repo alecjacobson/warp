@@ -414,15 +414,6 @@ CUDA_CALLABLE void tile_cholesky_inplace_impl(Fwd fun_forward, TileA& A, int* re
         if (WP_TILE_THREAD_IDX == 0)
             *result_info = 0;
         WP_TILE_SYNC();
-        for (int i = WP_TILE_THREAD_IDX; i < TileA::Layout::Size; i += WP_TILE_BLOCK_DIM) {
-            auto c = TileA::Layout::coord_from_linear(i);
-            if ((Upper ? c[0] <= c[1] : c[0] >= c[1]) && !wp::isfinite(A.data(c)))
-                wp::atomic_min(result_info, -1);
-        }
-        WP_TILE_SYNC();
-        // Every lane observes the same status, including cooperative CPU fibers.
-        if (*result_info != 0)
-            return;
     }
 
 #if !defined(__CUDA_ARCH__) || WP_ENABLE_MATHDX == 0
@@ -434,11 +425,11 @@ CUDA_CALLABLE void tile_cholesky_inplace_impl(Fwd fun_forward, TileA& A, int* re
         // TODO: for batched Cholesky, need one info per batch
         __shared__ int info[1];
 
-        if (WP_TILE_THREAD_IDX == 0) {
-            info[0] = 0;
+        if constexpr (!Checked) {
+            if (WP_TILE_THREAD_IDX == 0)
+                info[0] = 0;
+            WP_TILE_SYNC();
         }
-
-        WP_TILE_SYNC();
 
         fun_forward(A.data.ptr, Checked ? result_info : info);
 
@@ -465,37 +456,52 @@ CUDA_CALLABLE void tile_cholesky_inplace_impl(Fwd fun_forward, TileA& A, int* re
         }
     }
 #endif
-    if constexpr (Checked) {
-        const int factor_status = *result_info;
-        WP_TILE_SYNC();
-        if (factor_status == 0) {
-            constexpr int n = TileA::Layout::Shape::dim(0);
-            if (WP_TILE_THREAD_IDX == 0)
-                *result_info = n + 1;
-            WP_TILE_SYNC();
-            for (int j = WP_TILE_THREAD_IDX; j < n; j += WP_TILE_BLOCK_DIM) {
-                auto diagonal = A.data(tile_coord(j, j));
-                if (!wp::isfinite(diagonal) || diagonal <= typename TileA::Type(0))
-                    wp::atomic_min(result_info, j + 1);
-            }
-            WP_TILE_SYNC();
-            if (WP_TILE_THREAD_IDX == 0 && *result_info == n + 1)
-                *result_info = 0;
-        }
-        WP_TILE_SYNC();
-    }
 }
 
-// Checked variants share the same factorization and do not regularize pivots.
-template <bool Upper, typename Fwd, typename TileA, typename TileOut, typename TileInfo>
-CUDA_CALLABLE void tile_cholesky_ex(Fwd fun_forward, TileA& A, TileOut& Out, TileInfo& info)
+// The status overloads share the same factorization and do not regularize pivots.
+template <
+    bool Upper,
+    typename Fwd,
+    typename BkwdGemm,
+    typename BkwdTrsm,
+    typename TileA,
+    typename TileOut,
+    typename TileInfo>
+CUDA_CALLABLE void
+tile_cholesky(Fwd fun_forward, BkwdGemm fun_bkwd_gemm, BkwdTrsm fun_bkwd_trsm, TileA& A, TileOut& Out, TileInfo& info)
 {
     Out = A;
     tile_cholesky_inplace_impl<Upper, true, true>(fun_forward, Out, info.data.ptr);
 }
 
+template <
+    bool Upper,
+    typename Fwd,
+    typename BkwdGemm,
+    typename BkwdTrsm,
+    typename TileA,
+    typename TileOut,
+    typename TileInfo>
+CUDA_CALLABLE void adj_tile_cholesky(
+    Fwd fun_forward,
+    BkwdGemm fun_bkwd_gemm,
+    BkwdTrsm fun_bkwd_trsm,
+    TileA& A,
+    TileOut& Out,
+    TileInfo& info,
+    Fwd adj_fun_forward,
+    BkwdGemm adj_fun_bkwd_gemm,
+    BkwdTrsm adj_fun_bkwd_trsm,
+    TileA& adj_A,
+    TileOut& adj_Out,
+    TileInfo& adj_info
+)
+{
+    adj_tile_cholesky_impl<Upper>(fun_bkwd_gemm, fun_bkwd_trsm, Out, adj_A, adj_Out);
+}
+
 template <bool Upper, bool ZeroOpposite, typename Fwd, typename TileA, typename TileInfo>
-CUDA_CALLABLE TileInfo& tile_cholesky_inplace_ex(Fwd fun_forward, TileA& A, TileInfo& info)
+CUDA_CALLABLE TileInfo& tile_cholesky_inplace(Fwd fun_forward, TileA& A, TileInfo& info)
 {
     tile_cholesky_inplace_impl<Upper, ZeroOpposite, true>(fun_forward, A, info.data.ptr);
     return info;

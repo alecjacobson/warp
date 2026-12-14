@@ -14,7 +14,7 @@ def make_checked_kernel(n, dtype, mathdx):
     def checked_kernel(matrices: wp.array3d[dtype], factors: wp.array3d[dtype], status: wp.array[int]):
         batch = wp.tid()
         values = wp.tile_load(matrices[batch], shape=(n, n))
-        info = wp.tile_cholesky_inplace_ex(values)
+        info = wp.tile_cholesky_inplace(values)
         wp.tile_store(factors[batch], values)
         wp.tile_store(status, info, offset=batch)
 

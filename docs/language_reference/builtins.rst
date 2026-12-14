@@ -197,8 +197,6 @@ Tile Primitives
    tile_bvh_query_ray
    tile_cholesky
    tile_cholesky_inplace
-   tile_cholesky_ex
-   tile_cholesky_inplace_ex
    tile_cholesky_solve
    tile_cholesky_solve_inplace
    tile_diag_add

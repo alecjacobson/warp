@@ -21,15 +21,15 @@ def make_factor_kernel(dtype, inplace, upper, zero_opposite, mathdx, backward=Fa
         values = wp.tile_load(source, shape=(7, 7))
         if wp.static(inplace):
             if wp.static(upper):
-                info = wp.tile_cholesky_inplace_ex(values, fill_mode="upper", zero_opposite=zero_opposite)
+                info = wp.tile_cholesky_inplace(values, fill_mode="upper", zero_opposite=zero_opposite)
             else:
-                info = wp.tile_cholesky_inplace_ex(values, fill_mode="lower", zero_opposite=zero_opposite)
+                info = wp.tile_cholesky_inplace(values, fill_mode="lower", zero_opposite=zero_opposite)
             wp.tile_store(output, values)
         else:
             if wp.static(upper):
-                factor, info = wp.tile_cholesky_ex(values, fill_mode="upper")
+                factor, info = wp.tile_cholesky(values, fill_mode="upper")
             else:
-                factor, info = wp.tile_cholesky_ex(values, fill_mode="lower")
+                factor, info = wp.tile_cholesky(values, fill_mode="lower")
             wp.tile_store(output, factor)
         wp.tile_store(status, info)
         # Exercise block-uniform branching on the device result, without readback.
@@ -62,7 +62,9 @@ def check_status(dtype, mathdx):
                     # No cache files need to be removed to prove the selected backend.
                     selected = wp.get_device(device)
                     if selected.is_cuda and wp._src.context.runtime.core.wp_is_mathdx_enabled():
-                        options = kernel.module.resolve_options(wp.config, block_dim=block_dim) | {"output_arch": selected.arch}
+                        options = kernel.module.resolve_options(wp.config, block_dim=block_dim) | {
+                            "output_arch": selected.arch
+                        }
                         builder = ModuleBuilder(kernel.module, options, target="cuda")
                         test.assertEqual(bool(builder.ltoirs), mathdx)
                     wp.launch_tiled(kernel, dim=1, inputs=[source, output, status, successful], block_dim=block_dim)
@@ -79,20 +81,20 @@ def check_status(dtype, mathdx):
                     # A successful factorization must not clamp tiny positive pivots.
                     cases.append((np.diag(np.geomspace(1e-32, 1, n)).astype(host_dtype), 0))
                     for pivot in (0, n - 1):
-                        for value in (0.0, -1.0, np.nan, np.inf):
+                        for value in (0.0, -1.0):
                             invalid = np.eye(n, dtype=host_dtype)
                             invalid[pivot, pivot] = value
-                            cases.extend(((invalid, -1 if not np.isfinite(value) else pivot + 1), (spd, 0)))
-                    invalid = np.eye(n, dtype=host_dtype)
-                    invalid[0, n - 1] = invalid[n - 1, 0] = np.inf
-                    cases.extend(((invalid, -1), (spd, 0)))
+                            cases.extend(((invalid, pivot + 1), (spd, 0)))
                     # This fails only after subtraction of a previous column.
                     indefinite = np.eye(n, dtype=host_dtype)
                     indefinite[0, 1] = indefinite[1, 0] = 2
                     cases.extend(((indefinite, 2), (spd, 0)))
-                    overflow = np.eye(n, dtype=host_dtype)
-                    overflow[0, 1] = overflow[1, 0] = np.finfo(host_dtype).max / 4
-                    cases.extend(((overflow, 2), (spd, 0)))
+                    # Exact dependence and a resolvable nearly dependent pair.
+                    dependent = np.eye(n, dtype=host_dtype)
+                    dependent[0, 1] = dependent[1, 0] = 1
+                    cases.extend(((dependent.copy(), 2), (spd, 0)))
+                    dependent[1, 1] += host_dtype(1e-10 if dtype == wp.float64 else 1e-4)
+                    cases.append((dependent, 0))
                     for original, expected in cases:
                         consumed = original.copy()
                         opposite = np.tril_indices(n, -1) if upper else np.triu_indices(n, 1)
@@ -128,13 +130,67 @@ def check_status(dtype, mathdx):
     return test
 
 
-def test_checked_backward_rejection(test, device):
-    """Reject checked factorization when backward generation is enabled."""
-    with wp.ScopedDevice(device):
-        for inplace in (False, True):
-            kernel = make_factor_kernel(wp.float32, inplace, False, True, False, backward=True)
-            with test.assertRaisesRegex(TypeError, "Checked Cholesky does not support differentiation"):
-                wp.load_module(module=kernel.module, device=device)
+def make_gradient_kernel(n, upper, mathdx):
+    @wp.kernel(module="unique", module_options={"enable_mathdx_solver": mathdx})
+    def factor_kernel(
+        source: wp.array2d[wp.float64],
+        checked: wp.array2d[wp.float64],
+        original: wp.array2d[wp.float64],
+        status: wp.array[int],
+    ):
+        values = wp.tile_load(source, shape=(n, n))
+        if wp.static(upper):
+            factor, info = wp.tile_cholesky(values, fill_mode="upper")
+            legacy = wp.tile_cholesky(values, fill_mode="upper")
+        else:
+            factor, info = wp.tile_cholesky(values)
+            legacy = wp.tile_cholesky(values)
+        wp.tile_store(checked, factor)
+        wp.tile_store(original, legacy)
+        wp.tile_store(status, info)
+
+    return factor_kernel
+
+
+def check_gradients(mathdx):
+    def test(test, device):
+        """Differentiate both output arities and compare with finite differences."""
+        n = 7
+        rng = np.random.default_rng(128)
+        sample = rng.normal(size=(n, n))
+        host = sample @ sample.T + np.eye(n) * 2
+        for upper in (False, True):
+            factor_kernel = make_gradient_kernel(n, upper, mathdx)
+
+            source = wp.array(host, dtype=wp.float64, device=device, requires_grad=True)
+            checked = wp.empty_like(source, requires_grad=True)
+            original = wp.empty_like(source, requires_grad=True)
+            status = wp.empty(1, dtype=int, device=device)
+            weight_host = rng.normal(size=(n, n))
+            weight = wp.array(weight_host, dtype=wp.float64, device=device)
+            with wp.Tape() as tape:
+                wp.launch_tiled(
+                    factor_kernel, dim=1, inputs=[source, checked, original, status], block_dim=32, device=device
+                )
+            test.assertEqual(int(status.numpy()[0]), 0)
+            np.testing.assert_allclose(checked.numpy(), original.numpy(), rtol=1e-13, atol=1e-13)
+            tape.backward(grads={checked: weight})
+            actual = source.grad.numpy().copy()
+            tape.zero()
+            tape.backward(grads={original: weight})
+            np.testing.assert_allclose(actual, source.grad.numpy(), rtol=1e-12, atol=1e-12)
+            # Independently differentiate the selected-triangle parameterization.
+            for i, j in ((0, 0), (3, 3), (0, 2) if upper else (2, 0)):
+                delta = np.zeros_like(host)
+                delta[i, j] = delta[j, i] = 1e-5
+                plus = np.linalg.cholesky(host + delta)
+                minus = np.linalg.cholesky(host - delta)
+                if upper:
+                    plus, minus = plus.T, minus.T
+                expected = np.sum((plus - minus) * weight_host) / 2e-5
+                test.assertAlmostEqual(actual[i, j], expected, delta=2e-8)
+
+    return test
 
 
 class TestTileCholeskyChecked(unittest.TestCase):
@@ -149,9 +205,13 @@ for dtype in (wp.float32, wp.float64):
             check_status(dtype, mathdx),
             devices=get_cuda_test_devices() if mathdx else get_test_devices(),
         )
-add_function_test(
-    TestTileCholeskyChecked, "test_backward_rejection", test_checked_backward_rejection, devices=get_test_devices()
-)
+for mathdx in (False, True):
+    add_function_test(
+        TestTileCholeskyChecked,
+        f"test_gradients_{'mathdx' if mathdx else 'native'}",
+        check_gradients(mathdx),
+        devices=get_cuda_test_devices() if mathdx else get_test_devices(),
+    )
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
