@@ -6,6 +6,7 @@
 from typing import Any
 
 import warp as wp
+from warp._src.geometry.closest import TriangleFeature
 
 
 @wp.func
@@ -17,37 +18,30 @@ def _face_normal(points: wp.array[Any], indices: wp.array[int], face: int):
 
 
 @wp.func
-def _pseudonormal_test(
+def _pseudonormal_sign(
     points: wp.array[Any],
     indices: wp.array[int],
     triangle_neighbors: wp.array[int],
     face: int,
-    bary: Any,
+    feature: int,
     offset: Any,
 ):
     zero = type(offset[0])(0.0)
     if triangle_neighbors.shape[0] != indices.shape[0]:
         return type(offset[0])(wp.nan)
-    positive = int(bary[0] > zero) + int(bary[1] > zero) + int(bary[2] > zero)
+    # Any other feature value leaves the normal at zero, which is reported as NaN below.
     normal = type(offset)(zero)
-    if positive == 3:
+    if feature == TriangleFeature.FACE:
         normal = _face_normal(points, indices, face)
-    elif positive == 2:
-        edge = int(0)
-        if not (bary[1] > zero):
-            edge = 1
-        elif not (bary[2] > zero):
-            edge = 2
+    elif feature >= TriangleFeature.EDGE_01 and feature <= TriangleFeature.EDGE_12:
+        # The adjacency is indexed by the corner opposite the edge: 2 for EDGE_01, 1 for EDGE_02, 0 for EDGE_12.
+        edge = TriangleFeature.EDGE_12 - feature
         normal = _face_normal(points, indices, face)
         neighbor = triangle_neighbors[3 * face + edge]
         if neighbor >= 0:
             normal += _face_normal(points, indices, neighbor)
-    elif positive == 1:
-        corner = int(0)
-        if bary[1] > zero:
-            corner = 1
-        elif bary[2] > zero:
-            corner = 2
+    elif feature >= TriangleFeature.VERTEX_0 and feature <= TriangleFeature.VERTEX_2:
+        corner = feature
         vertex = indices[3 * face + corner]
         current = face
         previous = int(-1)
@@ -98,27 +92,27 @@ def _pseudonormal_test(
 
 
 @wp.func
-def pseudonormal_test(
+def pseudonormal_sign(
     points: wp.array[wp.vec3],
     indices: wp.array[int],
     triangle_neighbors: wp.array[int],
     face: int,
-    bary: wp.vec3,
+    feature: int,
     offset: wp.vec3,
 ) -> float:
     """Classify a point using the pseudonormal of its closest mesh feature.
 
-    Supply the barycentric coordinates produced by the closest-point
-    search, preserving exact zeros for edges and vertices. Nonpositive coordinates
-    are treated as zero, including small negative roundoff; positive coordinates
-    are never rounded to zero. Recomputing coordinates from a rounded Cartesian
-    point can select a different feature. Triangles must be
+    ``feature`` names the part of ``face`` that holds the closest point: one of
+    its vertices, one of its edges, or its interior. The sign is taken from the
+    normals of the faces that share that feature: the face itself, the two
+    faces of an edge, or every face around a vertex, weighted by its corner
+    angle. Triangles must be
     consistently oriented and vertex- and edge-manifold. Closed, nonintersecting
     surfaces are required for inside/outside classification; on an open surface
     the result describes the local oriented side. No geometric epsilon is used.
 
-    Use either ``vec3`` or ``vec3d`` consistently for positions, barycentrics,
-    and offset. Arithmetic and the returned scalar use the corresponding
+    Use either ``vec3`` or ``vec3d`` consistently for positions and offset.
+    Arithmetic and the returned scalar use the corresponding
     precision. Double precision requires a caller-supplied closest feature;
     :class:`warp.Mesh` queries use single precision.
 
@@ -132,14 +126,18 @@ def pseudonormal_test(
             ``indices``. Entry ``3 * f + c`` is the face across the edge opposite
             corner ``c`` of face ``f``, or -1 at a boundary.
         face: Index of the closest triangle, in ``[0, len(indices) // 3)``.
-        bary: Three barycentric coordinates of the closest point on ``face``,
-            with the same vector type as ``points``.
+        feature: Feature of ``face`` that holds the closest point, as a
+            :class:`warp.geometry.TriangleFeature` value.
+            :func:`warp.geometry.closest_point_point_tri` returns it when given
+            the query point and the three vertices of ``face`` in the order of
+            ``indices``.
         offset: Query point minus the closest point, in mesh coordinates,
             with the same vector type as ``points``.
 
     Returns:
         ``-1.0`` on the inside and ``1.0`` on the outside, including a zero dot
-        product. Returns NaN if the pseudonormal is undefined, the adjacency and
+        product. Returns NaN if the pseudonormal is undefined, ``feature`` is
+        not a :class:`warp.geometry.TriangleFeature` value, the adjacency and
         index lengths differ, or the adjacency fan cannot be traversed. The
         return type is ``float32`` for ``vec3`` inputs and
         ``float64`` for ``vec3d`` inputs. The sign is not differentiable.
@@ -153,12 +151,14 @@ def pseudonormal_test(
             @wp.kernel
             def classify_face_side(
                 points: wp.array[wp.vec3], indices: wp.array[int],
-                neighbors: wp.array[int], signs: wp.array[float],
+                neighbors: wp.array[int], query: wp.vec3, signs: wp.array[float],
             ):
-                signs[0] = wp.geometry.pseudonormal_test(
-                    points, indices, neighbors, 0,
-                    wp.vec3(0.5, 0.25, 0.25), wp.vec3(0.0, 0.0, 1.0)
-                )
+                v0 = points[indices[0]]
+                v1 = points[indices[1]]
+                v2 = points[indices[2]]
+                bary, distance_squared, feature = wp.geometry.closest_point_point_tri(query, v0, v1, v2)
+                closest = v0 + (bary[0] * (v1 - v0) + bary[1] * (v2 - v0))
+                signs[0] = wp.geometry.pseudonormal_sign(points, indices, neighbors, 0, feature, query - closest)
 
             vertices = wp.array([[0, 0, 0], [1, 0, 0], [0, 1, 0]], dtype=wp.vec3)
             faces = wp.array([0, 1, 2], dtype=wp.int32)
@@ -166,7 +166,7 @@ def pseudonormal_test(
                 faces.reshape((-1, 3)), vertex_count=3, return_neighbor_edge_indices=False
             ).flatten()
             signs = wp.zeros(1)
-            wp.launch(classify_face_side, 1, inputs=[vertices, faces, neighbors, signs])
+            wp.launch(classify_face_side, 1, inputs=[vertices, faces, neighbors, wp.vec3(0.25, 0.25, 1.0), signs])
             print(signs.numpy())
 
         .. testoutput::
@@ -182,9 +182,8 @@ def pseudonormal_test(
                 points: wp.array[wp.vec3d], indices: wp.array[int],
                 neighbors: wp.array[int], signs: wp.array[wp.float64],
             ):
-                signs[0] = wp.geometry.pseudonormal_test(
-                    points, indices, neighbors, 0,
-                    wp.vec3d(0.5, 0.25, 0.25), wp.vec3d(0.0, 0.0, 1.0)
+                signs[0] = wp.geometry.pseudonormal_sign(
+                    points, indices, neighbors, 0, wp.geometry.TriangleFeature.FACE, wp.vec3d(0.0, 0.0, 1.0)
                 )
 
             vertices_double = wp.array([[0, 0, 0], [1, 0, 0], [0, 1, 0]], dtype=wp.vec3d)
@@ -196,25 +195,25 @@ def pseudonormal_test(
 
             [1.]
     """
-    return _pseudonormal_test(points, indices, triangle_neighbors, face, bary, offset)
+    return _pseudonormal_sign(points, indices, triangle_neighbors, face, feature, offset)
 
 
 @wp.func
-def pseudonormal_test(
+def pseudonormal_sign(
     points: wp.array[wp.vec3d],
     indices: wp.array[int],
     triangle_neighbors: wp.array[int],
     face: int,
-    bary: wp.vec3d,
+    feature: int,
     offset: wp.vec3d,
 ) -> wp.float64:
     """Classify the closest feature's side in double precision.
 
-    Pass ``vec3d`` positions, barycentrics, and offset; receive a ``float64`` sign.
+    Pass ``vec3d`` positions and offset; receive a ``float64`` sign.
     The topology requirements and the NaN result are the same as for the
-    single-precision overload of :func:`warp.geometry.pseudonormal_test`.
+    single-precision overload of :func:`warp.geometry.pseudonormal_sign`.
     """
-    return _pseudonormal_test(points, indices, triangle_neighbors, face, bary, offset)
+    return _pseudonormal_sign(points, indices, triangle_neighbors, face, feature, offset)
 
 
 @wp.func
@@ -278,9 +277,9 @@ def mesh_query_point_sign_normal_with_topology(id: wp.uint64, point: wp.vec3, ma
 
             [-1.]"""
     # Bind the callable locally so its implementation participates in the kernel cache key.
-    pseudonormal_callback = pseudonormal_test
+    pseudonormal_callback = pseudonormal_sign
     return wp._mesh_query_point_sign_normal_with_topology(id, point, max_dist, pseudonormal_callback)
 
 
-wp._src.context.register_api_function(pseudonormal_test, module="warp.geometry", differentiable=False)
+wp._src.context.register_api_function(pseudonormal_sign, module="warp.geometry", differentiable=False)
 wp._src.context.register_api_function(mesh_query_point_sign_normal_with_topology, module="warp.geometry")

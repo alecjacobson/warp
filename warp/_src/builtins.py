@@ -11010,7 +11010,7 @@ add_builtin(
 
 add_builtin(
     "_mesh_query_point_sign_normal_with_topology",
-    input_types={"id": uint64, "point": vec3, "max_dist": float, "pseudonormal_test": Callable},
+    input_types={"id": uint64, "point": vec3, "max_dist": float, "pseudonormal_sign": Callable},
     value_type=MeshQueryPoint,
     native_func="mesh_query_point_sign_normal_with_topology",
     group="Geometry",
