@@ -786,12 +786,12 @@ Linear Algebra
 * :func:`tile_cholesky_inplace <warp._src.lang.tile_cholesky_inplace>`
 * :func:`tile_cholesky_solve <warp._src.lang.tile_cholesky_solve>`
 * :func:`tile_cholesky_solve_inplace <warp._src.lang.tile_cholesky_solve_inplace>`
-
 * :func:`tile_lower_solve <warp._src.lang.tile_lower_solve>`
 * :func:`tile_lower_solve_inplace <warp._src.lang.tile_lower_solve_inplace>`
 * :func:`tile_upper_solve <warp._src.lang.tile_upper_solve>`
 * :func:`tile_upper_solve_inplace <warp._src.lang.tile_upper_solve_inplace>`
 * :func:`tile_diag_add <warp._src.lang.tile_diag_add>`
+
 Cholesky can report numerical failure without a host readback. Use
 ``factor, info = wp.tile_cholesky(a)`` or
 ``info = wp.tile_cholesky_inplace(a)`` and inspect ``info[0]`` on device before
