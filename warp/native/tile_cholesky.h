@@ -501,10 +501,15 @@ CUDA_CALLABLE void adj_tile_cholesky(
 }
 
 template <bool Upper, bool ZeroOpposite, typename Fwd, typename TileA, typename TileInfo>
-CUDA_CALLABLE TileInfo& tile_cholesky_inplace(Fwd fun_forward, TileA& A, TileInfo& info)
+CUDA_CALLABLE tile_empty_t tile_cholesky_inplace(Fwd fun_forward, TileA& A, TileInfo& info)
 {
+    if (info.initialized)
+        WP_TILE_SYNC();
     tile_cholesky_inplace_impl<Upper, ZeroOpposite, true>(fun_forward, A, info.data.ptr);
-    return info;
+    info.initialized = true;
+    // The output storage is already populated. Avoid a shared-tile self-copy
+    // (and its barrier) when the generated call assigns the return value.
+    return tile_empty_t {};
 }
 
 // Cholesky (out-of-place): tile_cholesky<false>(...) for lower, tile_cholesky<true>(...) for upper
