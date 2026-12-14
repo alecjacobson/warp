@@ -554,11 +554,16 @@ __global__ void init_build_reductions(
 // inverse edge lengths of the total bounds and the layout of the sort key, once the reductions are done; on the GPU
 // to avoid a CPU->GPU sync point
 __global__ void compute_total_inv_edges_and_key_layout(
-    const vec3* total_lower, const vec3* total_upper, vec3* total_inv_edges, LBVHKeyState* key_state
+    const vec3* total_lower, const vec3* total_upper, vec3* total_inv_edges, LBVHKeyState* key_state, bool uniform_scale
 )
 {
     if (threadIdx.x == 0) {
         vec3 edges = (total_upper[0] - total_lower[0]);
+        // One scale for all axes keeps the Morton order of points close to their Euclidean order. Scaling every axis
+        // to the full range of the code would stretch a thin cloud into a cube, where points that are neighbors in
+        // the code are far apart along the long axes.
+        if (uniform_scale)
+            edges = vec3(wp::max(edges[0], wp::max(edges[1], edges[2])));
         edges += vec3(0.0001f);
 
         total_inv_edges[0] = vec3(1.0f / edges[0], 1.0f / edges[1], 1.0f / edges[2]);
@@ -666,10 +671,12 @@ bool LinearBVHBuilderGPU::build(
         wp_launch_device(WP_CURRENT_CONTEXT, compute_max_group, num_items, (item_groups, key_state, num_items));
     }
 
-    // compute the inverse of the total edge lengths and the layout of the sort key
+    // compute the inverse of the total edge lengths and the layout of the sort key. Items given by one array as
+    // both bounds are points; without groups their Morton grid gets one scale for all axes.
+    const bool uniform_scale = item_lowers == item_uppers && !item_groups;
     wp_launch_device(
         WP_CURRENT_CONTEXT, compute_total_inv_edges_and_key_layout, 1,
-        (total_lower, total_upper, total_inv_edges, key_state)
+        (total_lower, total_upper, total_inv_edges, key_state, uniform_scale)
     );
 
     // assign Morton code based on the centroid of each item, combined with its group id into the 64-bit sort key
