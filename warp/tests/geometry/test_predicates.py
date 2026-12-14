@@ -175,7 +175,6 @@ def _check_family(test, device, predicate, dim, lifted, weighted, fast_math, fus
     Points = wp.types.matrix((count, dim), dtype)
     Weights = wp.types.vector(count, dtype)
     sign = getattr(geo, name)
-    estimate = getattr(geo, name + "_with_estimate")
     approx = getattr(geo, name + "_approx")
     fast_filter = getattr(geo, name + "_fast_filter")
     slow = getattr(geo, name + "_slow_expansion")
@@ -200,23 +199,22 @@ def _check_family(test, device, predicate, dim, lifted, weighted, fast_math, fus
         if active:
             if wp.static(weighted):
                 filtered = fast_filter(*p, *w)
-                measured = estimate(*p, *w)
+                measured = sign(*p, *w, estimate=True)
                 forced = slow(*p, *w)
                 exact = sign(*p, *w)
                 rounded = approx(*p, *w)
             else:
                 filtered = fast_filter(*p)
-                measured = estimate(*p)
+                measured = sign(*p, True)
                 forced = slow(*p)
                 exact = sign(*p)
                 rounded = approx(*p)
-            results[i, 0] = exact
-            results[i, 1] = forced
-            results[i, 3] = measured.sign
-            results[i, 4] = filtered.status
-            results[i, 5] = filtered.sign
-            values[i, 0] = measured.estimate
+            results[i, 0] = filtered.status
+            results[i, 1] = filtered.sign
+            results[i, 3] = forced
+            values[i, 0] = wp.float64(measured)
             values[i, 1] = wp.float64(rounded)
+            values[i, 2] = wp.float64(exact)
         results[i, 2] = collective
 
     sites, weights = _cases(dim, lifted, weighted, np.float32 if dtype == wp.float32 else np.float64)
@@ -233,8 +231,8 @@ def _check_family(test, device, predicate, dim, lifted, weighted, fast_math, fus
 
     args = [wp.array(sites, dtype=Points, device=device), wp.array(weights, dtype=Weights, device=device)]
     width = 1 if device.is_cpu else 32
-    results = wp.full((math.ceil(len(sites) / width) * width, 6), -99, dtype=int, device=device)
-    values = wp.zeros((len(sites), 2), dtype=wp.float64, device=device)
+    results = wp.full((math.ceil(len(sites) / width) * width, 4), -99, dtype=int, device=device)
+    values = wp.zeros((len(sites), 3), dtype=wp.float64, device=device)
     wp.launch_tiled(
         evaluate,
         dim=math.ceil(len(sites) / width),
@@ -256,24 +254,33 @@ def _check_family(test, device, predicate, dim, lifted, weighted, fast_math, fus
     data = results.numpy()
     np.testing.assert_array_equal(data[len(sites) :, 2], np.zeros(len(data) - len(sites), dtype=np.int32))
     data = data[: len(sites)]
-    np.testing.assert_array_equal(data[:, :4], np.tile(signs[:, None], (1, 4)))
-    test.assertTrue(np.all(data[:, 4] != geo.PredicateStatus.INVALID))
-    certified = data[:, 4] == geo.PredicateStatus.CERTIFIED
+    measured = values.numpy()
+    # The default call returns the sign itself, as -1.0, 0.0 or +1.0.
+    np.testing.assert_array_equal(measured[:, 2], signs)
+    np.testing.assert_array_equal(data[:, 2:4], np.tile(signs[:, None], (1, 2)))
+    test.assertTrue(np.all(data[:, 0] != geo.PredicateStatus.INVALID))
+    certified = data[:, 0] == geo.PredicateStatus.CERTIFIED
     if dtype == wp.float64 and not lifted:
         test.assertTrue(certified[29])
         test.assertFalse(certified[30])
     test.assertTrue(certified.any())
     test.assertTrue((~certified).any())
-    np.testing.assert_array_equal(data[certified, 5], signs[certified])
-    measured = values.numpy()
-    np.testing.assert_array_equal(np.signbit(measured[:, 0]), np.signbit(exact))
-    np.testing.assert_array_equal(np.sign(measured[certified, 0]), signs[certified])
-    # The estimate promises determinant units but only an approximate
-    # magnitude after a certified filter with cancellation.
+    np.testing.assert_array_equal(data[certified, 1], signs[certified])
+    # An estimate compares with zero as the determinant does, and a nonzero
+    # estimate is a normal float32 value.
+    estimates = measured[:, 0]
+    smallest, largest = np.finfo(np.float32).tiny, np.finfo(np.float32).max
+    np.testing.assert_array_equal(np.sign(estimates), signs)
+    magnitudes = np.abs(estimates[signs != 0])
+    test.assertTrue(np.all((magnitudes >= smallest) & (magnitudes <= largest)))
+    test.assertTrue((magnitudes == smallest).any())
     if dtype == wp.float64:
-        np.testing.assert_array_equal(measured[~certified, 0], exact[~certified])
-    else:
-        np.testing.assert_allclose(measured[~certified, 0], exact[~certified], rtol=1e-14, atol=0)
+        test.assertTrue((magnitudes == largest).any())
+    # Where no floating-point stage certifies the sign, the estimate is the
+    # determinant itself, clamped into that range.
+    clamped = signs * np.clip(np.abs(exact), smallest, largest)
+    np.testing.assert_allclose(estimates[~certified], clamped[~certified], rtol=1e-6, atol=0)
+    np.testing.assert_allclose(estimates[9:12], exact[9:12], rtol=1e-4, atol=0)
     np.testing.assert_allclose(measured[9:12, 1], exact[9:12], rtol=1e-12 if dtype == wp.float64 else 1e-4, atol=0)
     for i, v in enumerate((np.nan, np.inf, -np.inf)):
         sites[i, 0, 1] = v
@@ -327,8 +334,8 @@ def test_predicate_gradients(test, device, dtype):
 
     @wp.kernel(module="unique")
     def area(a: wp.array[Vec], loss: wp.array[dtype]):
-        exact = geo.orient2d_with_estimate(a[0], a[1], a[2])
-        loss[0] = geo.orient2d_approx(a[0], a[1], a[2]) + dtype(exact.estimate)
+        exact = geo.orient2d(a[0], a[1], a[2], estimate=True)
+        loss[0] = geo.orient2d_approx(a[0], a[1], a[2]) + dtype(exact)
 
     sites = wp.array([[0, 0], [1, 0], [0, 1]], dtype=Vec, device=device, requires_grad=True)
     loss = wp.zeros(1, dtype=dtype, device=device, requires_grad=True)

@@ -36,7 +36,6 @@ Kernel API
    :nosignatures:
    :toctree: _generated
 
-   PredicateEstimate
    PredicateFilterResult
    PredicateStatus
    SegmentFeature
@@ -57,8 +56,6 @@ Kernel API
    incircle_weighted_fast_filter
    incircle_weighted_slow_expansion
    incircle_weighted_slow_expansion_cooperative
-   incircle_weighted_with_estimate
-   incircle_with_estimate
    insphere
    insphere_approx
    insphere_cooperative
@@ -71,8 +68,6 @@ Kernel API
    insphere_weighted_fast_filter
    insphere_weighted_slow_expansion
    insphere_weighted_slow_expansion_cooperative
-   insphere_weighted_with_estimate
-   insphere_with_estimate
    intersect_aabb_aabb
    intersect_seg_aabb
    intersect_seg_tri
@@ -85,13 +80,11 @@ Kernel API
    orient2d_fast_filter
    orient2d_slow_expansion
    orient2d_slow_expansion_cooperative
-   orient2d_with_estimate
    orient3d
    orient3d_approx
    orient3d_cooperative
    orient3d_fast_filter
    orient3d_slow_expansion
    orient3d_slow_expansion_cooperative
-   orient3d_with_estimate
    super_fibonacci
    swept_volume_sdf
