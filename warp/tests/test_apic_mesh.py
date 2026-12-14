@@ -380,6 +380,35 @@ def test_apic_mesh_topology_resave(test, device):
     np.testing.assert_array_equal(neighbors.numpy(), expected_neighbors)
 
 
+def test_apic_mesh_topology_resave_positions(test, device):
+    """Save the current positions with the current indices of a mesh when its graph is saved again."""
+    points = wp.array([[0, 0, -2], [1, 0, -2], [0, 1, -2]], dtype=wp.vec3, device=device)
+    indices = wp.array([0, 1, 2], dtype=int, device=device)
+    # The graph reads the mesh only through its handle.
+    mesh = wp.Mesh(points, indices, support_sign_normal_with_topology=True)
+    positions = wp.array([[0.25, 0.25, 0.0]], dtype=wp.vec3, device=device)
+    results = wp.zeros((1, 5), device=device)
+    wp.load_module(device=device)
+    with wp.ScopedCapture(device=device, apic=True, force_module_load=False) as capture:
+        wp.launch(mesh_topology_query_kernel, 1, inputs=[mesh.id, positions, results], device=device)
+    with tempfile.TemporaryDirectory() as tmpdir:
+        path = os.path.join(tmpdir, "resave_positions")
+        wp.capture_save(capture.graph, path, outputs={"results": results})
+        # Move the triangle to the other side of the query point and reverse its winding, in place.
+        points.assign([[0, 0, 2], [1, 0, 2], [0, 1, 2]])
+        indices.assign([0, 2, 1])
+        mesh.refit(rebuild_topology=True)
+        wp.capture_launch(capture.graph)
+        expected = results.numpy().copy()
+        np.testing.assert_array_equal(expected, [[1, 1, 0.25, 0.25, 2]])
+        wp.capture_save(capture.graph, path, outputs={"results": results})
+        loaded = wp.capture_load(path, device=device)
+        results.zero_()
+        wp.capture_launch(loaded)
+        loaded.get_param("results", results)
+    np.testing.assert_array_equal(results.numpy(), expected)
+
+
 def test_apic_mesh_query_point(test, device):
     """Test mesh point queries through APIC save/load."""
     mesh = create_unit_cube_mesh(device)
@@ -1113,6 +1142,12 @@ devices = get_test_devices_with_cuda_graph_module_load()
 
 add_function_test(TestApicMesh, "test_apic_mesh_topology_query", test_apic_mesh_topology_query, devices=devices)
 add_function_test(TestApicMesh, "test_apic_mesh_topology_resave", test_apic_mesh_topology_resave, devices=devices)
+add_function_test(
+    TestApicMesh,
+    "test_apic_mesh_topology_resave_positions",
+    test_apic_mesh_topology_resave_positions,
+    devices=devices,
+)
 add_function_test(TestApicMesh, "test_apic_mesh_query_point", test_apic_mesh_query_point, devices=devices)
 add_function_test(TestApicMesh, "test_apic_mesh_query_ray", test_apic_mesh_query_ray, devices=devices)
 add_function_test(TestApicMesh, "test_apic_mesh_eval_position", test_apic_mesh_eval_position, devices=devices)
