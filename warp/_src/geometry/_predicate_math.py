@@ -31,20 +31,6 @@ class PredicateFilterResult:
     sign: wp.int32
 
 
-_F32_MIN = wp.constant(wp.float32(2.0**-126))
-_F32_MAX = wp.constant(wp.float32((2.0 - 2.0**-23) * 2.0**127))
-
-
-@wp.func
-def _narrow_estimate(value: wp.float64, sign: int):
-    # A nonzero determinant stays nonzero, normal and finite in binary32, so
-    # comparing the estimate with zero gives the exact sign in any caller mode.
-    if sign == 0:
-        return wp.float32(0.0)
-    magnitude = wp.float32(wp.clamp(wp.abs(value), wp.float64(_F32_MIN), wp.float64(_F32_MAX)))
-    return wp.where(sign > 0, magnitude, -magnitude)
-
-
 @wp.func
 def _widen(x: wp.float32):
     # A fast-math caller may flush a subnormal during float-to-double conversion.
@@ -113,7 +99,9 @@ def _orientation_certificate(value: wp.float64, scale: wp.float64):
     # error, normalized by the corresponding power of M, is below 2^-760.
     bits = wp.cast(scale, wp.int64)
     if bits >= wp.static(wp.int64((1023 - 256) << 52)) and bits <= wp.static(wp.int64((1023 + 256) << 52)):
-        if wp.abs(value) > wp.static(wp.float64(2.0**-40)) * scale:
+        # The integer test keeps a NaN determinant from passing the comparison
+        # when the caller compiles with fast-math.
+        if wp.abs(value) > wp.static(wp.float64(2.0**-40)) * scale and _magnitude_high_word(value) < 0x7FF00000:
             return wp.where(value > wp.float64(0.0), 1, -1)
     return 0
 
@@ -126,8 +114,9 @@ def _magnitude_high_word(value: wp.float64):
 def _make_exponent_stage(name, dim, dtype, operations, *, lifted=False, weighted=False):
     """First-stage test in the input precision, including additive power weights.
 
-    Returns two functions that share the test: one for the exact sign and one
-    for a binary32 determinant estimate with that sign.
+    Returns two functions that share the test. One returns the exact sign and
+    whether the operands are finite. The other also returns a determinant
+    estimate in the input precision, between those two values.
     """
     order = dim + int(lifted)
     degree = dim + 2 * int(lifted)
@@ -173,13 +162,12 @@ def _make_exponent_stage(name, dim, dtype, operations, *, lifted=False, weighted
                 value = operations.approx(points)
                 exponent = (magnitude(value) >> wp.static(shift)) - wp.static(bias)
                 if exponent >= threshold:
-                    if wp.static(estimate and narrow):
-                        # The certified value is a normal binary32 number.
-                        return value
-                    elif wp.static(estimate):
-                        return _narrow_estimate(value, wp.where(value > dtype(0.0), 1, -1))
+                    # A nonfinite operand makes a difference nonfinite, which puts
+                    # the scale out of range, so a certified call has finite operands.
+                    if wp.static(estimate):
+                        return wp.where(value > dtype(0.0), 1, -1), value, True
                     else:
-                        return wp.where(value > dtype(0.0), 1, -1)
+                        return wp.where(value > dtype(0.0), 1, -1), True
             if wp.static(estimate):
                 return operations.estimate(points)
             else:
@@ -502,32 +490,49 @@ def _make_operations(name, dim, lifted, weighted=False, dtype=wp.float32):
                 words[k] = v & _MASK
                 carry = v >> _SHIFT
         if wp.static(double):
-            # Binary32 accuracy needs only the three leading digits. Clamp by
-            # the exponent first so that no value leaves the binary64 range.
+            # Convert the exact integer magnitude to binary64, including ties
+            # at the subnormal and overflow boundaries. The sign is returned separately.
             top = int(-1)
             for k in range(wp.static(digits)):
                 if words[k] != wp.int64(0):
                     top = k
             if top < 0:
-                return wp.float32(0.0)
-            leading = wp.float64(words[top])
-            exponent = 24 * top - wp.static(unit_exponent * degree)
-            for k in range(1, 3):
-                if top >= k:
-                    leading = leading * wp.static(wp.float64(2.0**24)) + wp.float64(words[top - k])
-                    exponent -= 24
-            high = exponent + int(wp.cast(leading, wp.int64) >> wp.int64(52)) - 1023
-            if high > 127:
-                return wp.where(negative, -_F32_MAX, _F32_MAX)
-            if high < -126:
-                return wp.where(negative, -_F32_MIN, _F32_MIN)
-            return _narrow_estimate(leading * _power_of_two(exponent), wp.where(negative, -1, 1))
-        # Scale before adding. All digit powers and nonzero results fit in
-        # normal FP64, even at the extremes of the finite binary32 domain.
-        value = wp.float64(0.0)
-        for k in range(wp.static(digits)):
-            value += wp.float64(words[k]) * _power_of_two(24 * k - wp.static(149 * degree))
-        return _narrow_estimate(value, wp.where(value == wp.float64(0.0), 0, wp.where(negative, -1, 1)))
+                return 0, wp.float64(0.0)
+            word_exponent = int(wp.cast(wp.float64(words[top]), wp.int64) >> wp.int64(52)) - 1023
+            high = 24 * top + word_exponent
+            exponent = high - wp.static(unit_exponent * degree)
+            cut = wp.max(high - 52, wp.static(unit_exponent * degree - 1074))
+            mantissa = wp.int64(0)
+            for j in range(53):
+                pos = cut + j
+                if pos // 24 < wp.static(digits):
+                    bit = (words[pos // 24] >> wp.int64(pos % 24)) & wp.int64(1)
+                    mantissa |= bit << wp.int64(j)
+            guard_digit = (cut - 1) // 24
+            guard_mask = wp.int64(1) << wp.int64((cut - 1) % 24)
+            if (words[guard_digit] & guard_mask) != wp.int64(0):
+                sticky = words[guard_digit] & (guard_mask - wp.int64(1))
+                for k in range(guard_digit):
+                    sticky |= words[k]
+                if sticky != wp.int64(0) or (mantissa & wp.int64(1)) != wp.int64(0):
+                    mantissa += wp.int64(1)
+            encoded = mantissa
+            if exponent > 1023:
+                encoded = wp.static(wp.int64(0x7FF0000000000000))
+            elif exponent >= -1022:
+                encoded += wp.int64(exponent + 1022) << wp.int64(52)
+            bits = wp.uint64(encoded)
+            if negative:
+                bits |= wp.static(wp.uint64(1 << 63))
+            return wp.where(negative, -1, 1), wp.cast(bits, wp.float64)
+        else:
+            # Scale before adding. All digit powers and nonzero results fit in
+            # normal FP64, even at the extremes of the finite binary32 domain.
+            value = wp.float64(0.0)
+            for k in range(wp.static(digits)):
+                value += wp.float64(words[k]) * _power_of_two(24 * k - wp.static(149 * degree))
+            sign = wp.where(value == wp.float64(0.0), 0, wp.where(negative, -1, 1))
+            return sign, wp.float32(wp.where(negative, -value, value))
 
     def make_expansion(finalize, suffix):
         @wp.func(name=f"_{name}_expand_{suffix}", inline=False)
@@ -546,31 +551,32 @@ def _make_operations(name, dim, lifted, weighted=False, dtype=wp.float32):
 
     @wp.func(name=f"_{name}_checked_sign", inline=False if double and not lifted else None)
     def checked_sign(points: Points):
+        # Returns 2 for nonfinite operands. A second return value would go
+        # through memory where this function is not inlined.
         filtered = fast_filter(points)
         if filtered.status == int(PredicateStatus.UNCERTAIN):
             return expand_sign(points)
-        return filtered.sign
+        return wp.where(filtered.status == int(PredicateStatus.INVALID), 2, filtered.sign)
 
-    if double and not lifted:
-
-        @wp.func(name=f"_{name}_sign")
-        def sign(points: Points):
-            # Scalar inputs are finite by contract. Usually the translated
-            # determinant certifies its own sign before inspecting operand bits.
+    @wp.func(name=f"_{name}_sign")
+    def sign(points: Points):
+        if wp.static(double and not lifted):
+            # Usually the translated determinant certifies its own sign before
+            # inspecting operand bits. It cannot do so for nonfinite operands.
             value, scale = evaluate_wide(points)
             certified = _orientation_certificate(value, scale)
             if certified != 0:
-                return certified
-            return checked_sign(points)
-    else:
-        sign = checked_sign
+                return certified, True
+        code = checked_sign(points)
+        return wp.where(code == 2, 0, code), code != 2
 
     @wp.func(name=f"_{name}_estimate")
     def estimate(points: Points):
         filtered, value = filter_estimate(points)
         if filtered.status == int(PredicateStatus.UNCERTAIN):
-            return expand_estimate(points)
-        return _narrow_estimate(value, filtered.sign)
+            sign, magnitude = expand_estimate(points)
+            return sign, magnitude, True
+        return filtered.sign, dtype(value), filtered.status == int(PredicateStatus.CERTIFIED)
 
     @wp.func(name=f"_{name}_expand_cooperative")
     def expand_cooperative(points: Points, lane: int):

@@ -31,18 +31,18 @@ Multiply a circle or sphere sign by the orientation sign for a winding-independe
 inside test on a nonsingular base.
 
 Scalar calls can occur in divergent control flow. The base call of each family,
-such as :func:`orient3d`, returns its exact sign as a ``float32`` value of
--1.0, 0.0 or +1.0. With ``estimate=True`` it returns an approximate determinant
-instead. A nonzero estimate is clamped to the normal ``float32`` range, so
-comparing either result with zero is exact. Pass the flag as a constant: with
-a variable, the kernel compiles both paths. Use ``_approx`` for a differentiable
-determinant in the input precision, whose sign can be wrong near a tie. The
-``_slow_expansion`` and ``_cooperative`` calls return the exact sign as an
-``int32``. Only a certified ``_fast_filter`` result carries a usable sign. Retry
-uncertain cases with ``_slow_expansion`` on the original operands.
-Nonfinite sites and weights are outside the contract: ``_fast_filter`` reports
-``PredicateStatus.INVALID`` for them, and every other call returns an unspecified
-result.
+such as :func:`orient3d`, returns ``(sign, estimate, valid)``, which a kernel
+unpacks into three variables. ``sign`` is the exact sign as an ``int32``.
+``estimate`` is NaN unless the call passes ``estimate=True``, which requests an
+approximate determinant in the precision of the sites. Pass the flag as a
+constant: with a variable, the kernel compiles both paths. ``valid`` is ``False``
+when a site or weight is not finite. Use ``_approx`` for a differentiable
+determinant in the input precision, whose sign can be wrong near a tie. Only a
+certified ``_fast_filter`` result carries a usable sign. Retry uncertain cases
+with ``_slow_expansion`` on the original operands.
+The base call reports nonfinite sites and weights through ``valid``, and
+``_fast_filter`` reports them as ``PredicateStatus.INVALID``. Every other call
+returns an unspecified result for them.
 For the filtered ``_cooperative`` calls, every lane supplies its own query
 or passes ``active=False`` for padding. With ``*_slow_expansion_cooperative``,
 all lanes supply the same query and receive the same exact sign. Exact calls accept

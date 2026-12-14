@@ -13,9 +13,11 @@ some threads. It is a good default on CPU and for inexpensive GPU tests such as
 :func:`insphere` and :func:`insphere_weighted`, where even a few expensive
 retries can dominate a kernel.
 
-The scalar call returns the exact sign as a ``float32``: -1.0, 0.0 or +1.0. If
-the kernel also needs a magnitude, pass ``estimate=True`` to get an approximate
-determinant with the same sign from the same evaluation. Pass the flag as a
+The scalar call returns three values, which a kernel unpacks as
+``sign, estimate, valid = orient3d(a, b, c, d)``. ``sign`` is the exact sign as
+an ``int32`` and ``valid`` is ``False`` for nonfinite input. If the kernel also
+needs a magnitude, pass ``estimate=True`` to get an approximate determinant from
+the same evaluation. Without the flag ``estimate`` is NaN. Pass the flag as a
 constant, so that a sign-only kernel compiles without the estimate code. Where
 a predicate certifies its sign in the input precision, the estimate costs the
 same as the sign. A query that needs the exact expansion pays for converting
