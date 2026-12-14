@@ -7492,6 +7492,11 @@ class Mesh:
             Under a CPU graph capture the refit is recorded and re-run on replay against the
             current ``points``. Such a graph is replay-only and cannot be serialized
             with :func:`warp.capture_save`.
+
+            Rebuilding the adjacency allocates memory, so capturing
+            ``refit(rebuild_topology=True)`` on a CUDA device requires the
+            device's memory pool to be enabled, see
+            :func:`warp.set_mempool_enabled`.
         """
 
         if rebuild_topology:
