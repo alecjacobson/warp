@@ -114,19 +114,28 @@ bool wp_apic_register_mesh(APICState* state, uint64_t mesh_id)
     for (const auto& rec : state->mesh_records) {
         if (rec.original_ptr != mesh_id)
             continue;
-        // Adjacency must describe the indices saved with it. Each save takes a new
-        // snapshot of indices that are also a kernel argument, so take a new
-        // snapshot of both buffers here.
+        // A saved mesh with adjacency must be one that existed: the adjacency describes
+        // the indices saved with it, and the indices refer to the points saved with them.
+        // Each save takes a new snapshot of any of these arrays that is also a kernel
+        // argument, so take a new snapshot of all of them here.
         if (rec.triangle_neighbors_region_id == 0)
             return true;
-        const uint64_t indices_size = mesh.num_tris * (3 * sizeof(int));
-        // A larger snapshot belongs to an array that starts with the indices.
+        // A larger snapshot belongs to an array that starts with the mesh's data.
         // This save has already copied that array, so leave it whole.
-        const auto indices_region = state->memory_regions.find(rec.indices_region_id);
-        if ((indices_region == state->memory_regions.end() || indices_region->second.size <= indices_size)
-            && !apic_register_region_from_device(
-                state, rec.indices_region_id, indices_size, sizeof(int), mesh.indices.data
-            ))
+        auto refresh = [&](uint32_t region_id, uint64_t size, uint32_t element_size, const void* data) {
+            const auto region = state->memory_regions.find(region_id);
+            if (region != state->memory_regions.end() && region->second.size > size)
+                return true;
+            return apic_register_region_from_device(state, region_id, size, element_size, data);
+        };
+        const uint64_t points_size = mesh.num_points * sizeof(wp::vec3);
+        const uint64_t indices_size = mesh.num_tris * (3 * sizeof(int));
+        if (!refresh(rec.points_region_id, points_size, sizeof(wp::vec3), mesh.points.data))
+            return false;
+        if (rec.velocities_region_id != 0 && mesh.velocities.data
+            && !refresh(rec.velocities_region_id, points_size, sizeof(wp::vec3), mesh.velocities.data))
+            return false;
+        if (!refresh(rec.indices_region_id, indices_size, sizeof(int), mesh.indices.data))
             return false;
         return apic_register_region_from_device(
             state, rec.triangle_neighbors_region_id, indices_size, sizeof(int), mesh.triangle_neighbors.data
