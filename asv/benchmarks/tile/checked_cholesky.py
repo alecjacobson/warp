@@ -22,7 +22,7 @@ def make_checked_kernel(n, dtype, mathdx):
 
 
 class TileCholeskyChecked:
-    """Compare checked and unchecked in-place factors for projected and batched SPD tiles."""
+    """Compare ignored and stored status for projected and batched SPD tiles."""
 
     params = (
         [(24, 1, 128), (48, 1, 128), (96, 1, 128), (8, 4096, 128)],
