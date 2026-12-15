@@ -1385,6 +1385,10 @@ def func_match_args(func, arg_types, kwarg_types, allow_erasure=False):
 
 
 def _match_bound_arg_types(func, bound_arg_types, allow_erasure):
+    # An instantiation of a generic function is built for the shape of each tile
+    # argument, which the comparison of tile types does not include.
+    match_tile_shapes = func.generic_parent is not None
+
     # Check the given argument types against the ones defined on the function.
     for bound_arg_type, func_arg_type in zip(bound_arg_types, func.input_types.values(), strict=True):
         # Let the `value_func` callback infer the type.
@@ -1418,6 +1422,14 @@ def _match_bound_arg_types(func, bound_arg_types, allow_erasure):
                 issubclass(func_concrete, bound_concrete) or issubclass(bound_concrete, func_concrete)
             ) and types_equal_generic(param_type.dtype, bound_arg_type_stripped.dtype, match_generic=True):
                 continue
+
+        if (
+            match_tile_shapes
+            and is_tile(param_type)
+            and is_tile(bound_arg_type_stripped)
+            and param_type.shape != bound_arg_type_stripped.shape
+        ):
+            return False
 
         # check arg type matches input variable type
         if not types_equal_generic(param_type, bound_arg_type_stripped):
