@@ -178,7 +178,7 @@ def _check_family(test, device, predicate, dim, lifted, weighted, fast_math, fus
     approx = getattr(geo, name + "_approx")
     fast_filter = getattr(geo, name + "_fast_filter")
     slow = getattr(geo, name + "_slow_expansion")
-    coop = getattr(geo, name + "_cooperative")
+    tiled = getattr(geo, "tile_" + name)
 
     @wp.kernel(module="unique", enable_backward=False, module_options={"fast_math": fast_math, "fuse_fp": fuse_fp})
     def evaluate(
@@ -192,10 +192,53 @@ def _check_family(test, device, predicate, dim, lifted, weighted, fast_math, fus
         active = i < sites.shape[0]
         p = sites[wp.min(i, sites.shape[0] - 1)]
         w = weights[wp.min(i, sites.shape[0] - 1)]
-        if wp.static(weighted):
-            collective = coop(*p, *w, active)
-        else:
-            collective = coop(*p, active)
+        # One tile per site and per weight, with the padding lanes masked out.
+        mask = wp.tile(active)
+        p0 = p[0]
+        p1 = p[1]
+        p2 = p[2]
+        w0 = w[0]
+        w1 = w[1]
+        w2 = w[2]
+        if wp.static(count == 3):
+            signs_tile = tiled(wp.tile(p0), wp.tile(p1), wp.tile(p2), mask)
+        if wp.static(count >= 4):
+            p3 = p[3]
+            w3 = w[3]
+        if wp.static(count == 4 and not weighted):
+            signs_tile = tiled(wp.tile(p0), wp.tile(p1), wp.tile(p2), wp.tile(p3), mask)
+        if wp.static(count == 4 and weighted):
+            signs_tile = tiled(
+                wp.tile(p0),
+                wp.tile(p1),
+                wp.tile(p2),
+                wp.tile(p3),
+                wp.tile(w0),
+                wp.tile(w1),
+                wp.tile(w2),
+                wp.tile(w3),
+                mask,
+            )
+        if wp.static(count == 5):
+            p4 = p[4]
+            w4 = w[4]
+        if wp.static(count == 5 and not weighted):
+            signs_tile = tiled(wp.tile(p0), wp.tile(p1), wp.tile(p2), wp.tile(p3), wp.tile(p4), mask)
+        if wp.static(count == 5 and weighted):
+            signs_tile = tiled(
+                wp.tile(p0),
+                wp.tile(p1),
+                wp.tile(p2),
+                wp.tile(p3),
+                wp.tile(p4),
+                wp.tile(w0),
+                wp.tile(w1),
+                wp.tile(w2),
+                wp.tile(w3),
+                wp.tile(w4),
+                mask,
+            )
+        collective = wp.untile(signs_tile)
         if active:
             if wp.static(weighted):
                 filtered = fast_filter(*p, *w)
@@ -319,21 +362,48 @@ class TestGeometryPredicates(unittest.TestCase):
     pass
 
 
-def _check_slow_cooperative(test, device, predicate, dim, lifted, weighted, dtype):
+def _check_tile_slow_expansion(test, device, predicate, dim, lifted, weighted, dtype):
     """Check that each block reuses its workspace and broadcasts each exact sign to every lane."""
     count = dim + 1 + lifted
     Points = wp.types.matrix((count, dim), dtype)
     Weights = wp.types.vector(count, dtype)
-    expand = getattr(geo, predicate + "_slow_expansion_cooperative")
+    expand = getattr(geo, "tile_" + predicate + "_slow_expansion")
 
     @wp.kernel(module="unique", enable_backward=False)
     def resolve(sites: wp.array[Points], weights: wp.array[Weights], signs: wp.array2d[int]):
         block, lane = wp.tid()
         for i in range(block, sites.shape[0], 2):
-            if wp.static(weighted):
-                signs[i, lane] = expand(*sites[i], *weights[i])
-            else:
-                signs[i, lane] = expand(*sites[i])
+            p = sites[i]
+            w = weights[i]
+            # Every lane passes the same query. Site tiles keep the vector type here.
+            p0 = p[0]
+            p1 = p[1]
+            p2 = p[2]
+            t0 = wp.tile(p0, preserve_type=True)
+            t1 = wp.tile(p1, preserve_type=True)
+            t2 = wp.tile(p2, preserve_type=True)
+            w0 = w[0]
+            w1 = w[1]
+            w2 = w[2]
+            if wp.static(count == 3):
+                found = expand(t0, t1, t2)
+            if wp.static(count >= 4):
+                p3 = p[3]
+                t3 = wp.tile(p3, preserve_type=True)
+                w3 = w[3]
+            if wp.static(count == 4 and not weighted):
+                found = expand(t0, t1, t2, t3)
+            if wp.static(count == 4 and weighted):
+                found = expand(t0, t1, t2, t3, wp.tile(w0), wp.tile(w1), wp.tile(w2), wp.tile(w3))
+            if wp.static(count == 5):
+                p4 = p[4]
+                t4 = wp.tile(p4, preserve_type=True)
+                w4 = w[4]
+            if wp.static(count == 5 and not weighted):
+                found = expand(t0, t1, t2, t3, t4)
+            if wp.static(count == 5 and weighted):
+                found = expand(t0, t1, t2, t3, t4, wp.tile(w0), wp.tile(w1), wp.tile(w2), wp.tile(w3), wp.tile(w4))
+            signs[i, lane] = wp.untile(found)
 
     points, powers = _cases(dim, lifted, weighted, np.float32 if dtype == wp.float32 else np.float64)
     determinants = [rational_determinant(p, w, lifted) for p, w in zip(points, powers, strict=True)]
@@ -385,8 +455,8 @@ for _name, _dim, _lifted, _weighted in (
         _suffix = "_fp64" if _dtype == wp.float64 else ""
         add_function_test(
             TestGeometryPredicates,
-            f"test_{_name}{_suffix}_slow_expansion_cooperative",
-            _check_slow_cooperative,
+            f"test_tile_{_name}{_suffix}_slow_expansion",
+            _check_tile_slow_expansion,
             devices=get_test_devices(),
             enable_cpu_blocks=True,
             dtype=_dtype,

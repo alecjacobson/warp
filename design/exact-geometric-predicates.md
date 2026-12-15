@@ -39,20 +39,20 @@ The `warp.geometry` API is listed below. The base call of each family returns `(
 ```text
 orient2d                              incircle                              incircle_weighted
 orient2d_approx                       incircle_approx                       incircle_weighted_approx
-orient2d_cooperative                  incircle_cooperative                  incircle_weighted_cooperative
 orient2d_fast_filter                  incircle_fast_filter                  incircle_weighted_fast_filter
 orient2d_slow_expansion               incircle_slow_expansion               incircle_weighted_slow_expansion
-orient2d_slow_expansion_cooperative   incircle_slow_expansion_cooperative   incircle_weighted_slow_expansion_cooperative
+tile_orient2d                         tile_incircle                         tile_incircle_weighted
+tile_orient2d_slow_expansion          tile_incircle_slow_expansion          tile_incircle_weighted_slow_expansion
 
 orient3d                              insphere                              insphere_weighted
 orient3d_approx                       insphere_approx                       insphere_weighted_approx
-orient3d_cooperative                  insphere_cooperative                  insphere_weighted_cooperative
 orient3d_fast_filter                  insphere_fast_filter                  insphere_weighted_fast_filter
 orient3d_slow_expansion               insphere_slow_expansion               insphere_weighted_slow_expansion
-orient3d_slow_expansion_cooperative   insphere_slow_expansion_cooperative   insphere_weighted_slow_expansion_cooperative
+tile_orient3d                         tile_insphere                         tile_insphere_weighted
+tile_orient3d_slow_expansion          tile_insphere_slow_expansion          tile_insphere_weighted_slow_expansion
 ```
 
-Every listed function has two same-name overloads. Pass finite `wp.vec2` or `wp.vec3` sites with `wp.float32` weights, or finite `wp.vec2d` or `wp.vec3d` sites with `wp.float64` weights. Keep every site and weight in a call in the same precision. The six scalar calls below return a nondifferentiable `wp.int32` sign (−1, 0 or +1) as the first of three values, take a trailing `estimate` flag, and can run in divergent control flow. Zero means the determinant of the stored inputs is exactly zero. Each variant takes the same sites and weights in the same order. The filtered cooperative calls take a trailing `active` flag. With each `*_slow_expansion_cooperative` call, the entire block supplies one common query and every lane gets its sign.
+Every listed function without the `tile_` prefix has two same-name overloads. Pass finite `wp.vec2` or `wp.vec3` sites with `wp.float32` weights, or finite `wp.vec2d` or `wp.vec3d` sites with `wp.float64` weights. Keep every site and weight in a call in the same precision. The six scalar calls below return a nondifferentiable `wp.int32` sign (−1, 0 or +1) as the first of three values, take a trailing `estimate` flag, and can run in divergent control flow. Zero means the determinant of the stored inputs is exactly zero. Each variant takes the same sites and weights in the same order. The `tile_` calls take them as tiles of either precision, one tile per site and per weight, and return a tile of signs. The filtered ones take a trailing `active` tile. With each `tile_*_slow_expansion` call, the entire block supplies one common query and every lane gets its sign.
 
 | Scalar call | Meaning of a positive result |
 | --- | --- |
@@ -113,7 +113,7 @@ For all six predicates, `*_approx` returns the rounded determinant in the input 
 | `orient3d_approx(a, b, c, d)` | Rounded signed determinant in the input precision | Rank candidates when the existing floating-point score is sufficient. ffHull's FP64 maximum and matching passes must evaluate the same expression in the same precision. |
 | `orient3d(a, b, c, d, estimate=True)` | The same three values, with the estimate set to an approximate determinant in the precision of the sites | Obtain a physical volume and its orientation from one evaluation where the caller's own determinant cannot be trusted. `orient2d(a, b, c, estimate=True)` supplies twice the signed area. |
 
-**Why one call returns three values.** A `wp.func` argument cannot change the function's return type, so one call that serves sign-only and magnitude callers returns the same values to both: the exact `wp.int32` sign, an estimate and a validity flag. Without the flag the estimate is a NaN constant. When the flag is passed as a constant, the compiler drops the unused branch, and a sign-only kernel runs as fast as one that calls a sign-only function. A variable flag keeps both branches. Earlier revisions had separate `*_with_estimate` functions that returned a struct with the exact sign and an FP64 estimate. A sign-only caller could not reuse them, because discarding the estimate left its cost in the compiled kernel. An intermediate revision returned a single float that held either the sign or the estimate. Converting an FP64 sign back to an integer then cost up to 4%, and the estimate needed a clamp to keep its sign exact. A tuple adds no public result type. A kernel has to unpack it into three variables before use, and `_` cannot stand in for two of them, because Warp gives each variable one type. The cooperative calls return a `wp.int32` sign and take no flag. A cooperative estimate remains open. [Measurements](#one-call-for-the-sign-and-the-estimate)
+**Why one call returns three values.** A `wp.func` argument cannot change the function's return type, so one call that serves sign-only and magnitude callers returns the same values to both: the exact `wp.int32` sign, an estimate and a validity flag. Without the flag the estimate is a NaN constant. When the flag is passed as a constant, the compiler drops the unused branch, and a sign-only kernel runs as fast as one that calls a sign-only function. A variable flag keeps both branches. Earlier revisions had separate `*_with_estimate` functions that returned a struct with the exact sign and an FP64 estimate. A sign-only caller could not reuse them, because discarding the estimate left its cost in the compiled kernel. An intermediate revision returned a single float that held either the sign or the estimate. Converting an FP64 sign back to an integer then cost up to 4%, and the estimate needed a clamp to keep its sign exact. A tuple adds no public result type. A kernel has to unpack it into three variables before use, and `_` cannot stand in for two of them, because Warp gives each variable one type. The tile calls return `wp.int32` signs and take no flag. A tile estimate remains open. [Measurements](#one-call-for-the-sign-and-the-estimate)
 
 With `estimate=True`, each stage returns the determinant it certified: the input-precision first stage where a family has one, then the FP64 filter. On an uncertain result, the estimate comes from the expansion that resolved the sign. This matters for the near-coplanar example above, where the raw determinant rounded to zero. The estimate has the precision of the sites. For FP64 sites the expansion's result is rounded to nearest with ties to even, including at the normal/subnormal boundary, and it can overflow to signed infinity or round to signed zero on a nonzero determinant. For FP32 sites a nonzero determinant is always a normal FP64 number, and the estimate is that number narrowed to FP32, so it can also round to zero or overflow. Read the sign from the first return value. A caller that needs the FP64 magnitude of FP32 sites can widen them and call the FP64 overload, which evaluates the same determinant. After a certified floating-point stage the magnitude is approximate. Correct rounding, an exact ordering of nearly equal scores and an exact comparison with a nonzero threshold would each require stronger guarantees.
 
@@ -179,7 +179,7 @@ For a large batch, compare the per-item atomic above with reserving a single con
 
 ### Cooperative expansion of a queued predicate
 
-All six families can resolve a compacted queue with one query per block at a time. For example, `insphere_slow_expansion_cooperative(a, b, c, d, q) -> wp.int32` skips filtering. All lanes call it together with identical finite FP32 or FP64 sites, and all receive the same exact sign. The caller can also force expansion on any finite sphere query. The helper takes no queue, worker ID, active mask or caller-owned scratch.
+All six families can resolve a compacted queue with one query per block at a time. For example, `tile_insphere_slow_expansion(a, b, c, d, q)` skips filtering. All lanes call it together with tiles that hold identical finite FP32 or FP64 sites, and the returned tile holds the same exact sign in every lane. The caller can also force expansion on any finite sphere query. The helper takes no queue, worker ID, active mask or caller-owned scratch.
 
 ```python
 @wp.kernel
@@ -189,7 +189,14 @@ def resolve_spheres(
     block, lane = wp.tid()
     for slot in range(block, count[0], workers):
         i = pending[slot]
-        sign = geo.insphere_slow_expansion_cooperative(sites[i, 0], sites[i, 1], sites[i, 2], sites[i, 3], sites[i, 4])
+        # wp.tile() takes a local value, so load each site first.
+        a = sites[i, 0]
+        b = sites[i, 1]
+        c = sites[i, 2]
+        d = sites[i, 3]
+        q = sites[i, 4]
+        found = geo.tile_insphere_slow_expansion(wp.tile(a), wp.tile(b), wp.tile(c), wp.tile(d), wp.tile(q))
+        sign = wp.untile(found)
         if lane == 0:
             signs[i] = sign
 
@@ -205,11 +212,11 @@ wp.launch_tiled(
 )
 ```
 
-The loop bounds are uniform across each block, including when its queue is empty. Worker count and block width are launch choices. The embedded `insphere_cooperative` still takes one query per lane, elects a pending owner, and broadcasts its sites. Both paths call the same underlying expansion on one common query. For a weighted query, every lane supplies the same original sites and the same weights. [Retry benchmark](#cooperative-retries-on-the-split-queue)
+The loop bounds are uniform across each block, including when its queue is empty. Worker count and block width are launch choices. The embedded `tile_insphere` still takes one query per lane, elects a pending owner, and broadcasts its sites. Both paths call the same underlying expansion on one common query. For a weighted query, every lane supplies the same original sites and the same weights. [Retry benchmark](#cooperative-retries-on-the-split-queue)
 
 ### Cooperative call inside a tiled kernel
 
-Each active lane calls `orient3d_cooperative(a, b, c, d, active)` with **its own** four points and gets the exact sign for **its own** tetrahedron. The block cooperates only on queries whose filter needs more precision. A padded lane has no query, but it can still help finish another lane's query. The caller therefore places the collective outside the `if active` branches.
+Each lane passes **its own** four points to `tile_orient3d(a, b, c, d, active)` as tiles and reads the exact sign for **its own** tetrahedron from the returned tile. The block cooperates only on queries whose filter needs more precision. A padded lane has no query, but it can still help finish another lane's query. The caller therefore places the collective outside the `if active` branches.
 
 ```python
 @wp.kernel
@@ -223,7 +230,8 @@ def mark_visible(tets: wp.array2d[wp.vec3], visible: wp.array[bool]):
         b = tets[i, 1]
         c = tets[i, 2]
         d = tets[i, 3]
-    side = geo.orient3d_cooperative(a, b, c, d, active)
+    sides = geo.tile_orient3d(wp.tile(a), wp.tile(b), wp.tile(c), wp.tile(d), wp.tile(active))
+    side = wp.untile(sides)
     if active:
         visible[i] = side > 0
 
@@ -236,7 +244,7 @@ blocks = (n + width - 1) // width
 wp.launch_tiled(mark_visible, dim=blocks, block_dim=width, inputs=[tets, visible], device=tets.device)
 ```
 
-One way to implement the public `orient3d_cooperative` is to elect an owner each round. The name `_extra_cooperative` below denotes a private pseudocode helper inside that implementation. The public function selects the owner, shares its operands and returns each lane's result. In this sketch, `lane` is the block-local lane index, and `a, b, c, d` are the per-lane inputs from the call above. A batch-oriented caller could use a global row ID to reload a selected tetrahedron. Here the points may have been computed in registers, so the helper reads them from tiles by owner lane.
+One way to implement the public `tile_orient3d` is to elect an owner each round. The name `_extra_cooperative` below denotes a private pseudocode helper inside that implementation. The public function selects the owner, shares its operands and returns each lane's result. In this sketch, `lane` is the block-local lane index, and `a, b, c, d` and `active` are the lane's own values, untiled from the arguments of the call above. A batch-oriented caller could use a global row ID to reload a selected tetrahedron. Here the points may have been computed in registers, so the helper reads them from tiles by owner lane.
 
 ```python
 # Inside the collective, assuming finite inputs
@@ -274,7 +282,7 @@ Keep the slow helper's contract narrower than the public collective's. The helpe
 
 ## Implemented arithmetic
 
-All six families provide the six call forms in the [API list](#proposed-api), including direct block-cooperative expansion. The base call returns `(sign, estimate, valid)` and takes the `estimate` flag. Filtered cooperative calls return each active lane's sign, with zero for padding. All six forms accept either precision. A cooperative estimate remains open. The exact path works under either caller setting for `fast_math` and `fuse_fp` using pure Warp operations. Function-local compiler options remain a separate [upstream proposal][func-fp-issue]. [Device arithmetic](../warp/_src/geometry/_predicate_math.py) · [Public wrappers](../warp/_src/geometry/predicates.py)
+All six families provide the six call forms in the [API list](#proposed-api), including direct block-cooperative expansion. The base call returns `(sign, estimate, valid)` and takes the `estimate` flag. The filtered tile calls return each active lane's sign in a tile, with zero for padding. All six forms accept either precision. A tile estimate remains open. The exact path works under either caller setting for `fast_math` and `fuse_fp` using pure Warp operations. Function-local compiler options remain a separate [upstream proposal][func-fp-issue]. [Device arithmetic](../warp/_src/geometry/_predicate_math.py) · [Public wrappers](../warp/_src/geometry/predicates.py)
 
 **Filter.** Test input exponent bits for nonfinite coordinates and weights. Widen binary32 operands before subtraction, reconstructing their subnormals from their bits. For binary64, use the input values directly within the range described below. Evaluate the translated determinant in binary64. Let `M` be the largest absolute coordinate difference. For orientation in dimension `d` use `S = M^d`. For power tests multiply this by `d M² + max |w_i-w_q|`. When the first filter is uncertain on a lifted determinant, choose an original coordinate `h_k` on each axis and replace the squared lift by `sum((p_k-q_k)(p_k-h_k)) - (w_p-w_q)`. This adds a linear combination of coordinate columns to the lift, preserving both determinant sign and magnitude. For this evaluation the lift factor in `S` is the maximum sum of absolute products and absolute weight difference in any row. This can certify every corner of an axis-aligned box with common weights.
 
@@ -482,6 +490,21 @@ Where the base call certifies its sign in the input precision, the estimate is t
 On one core of the AMD EPYC 9B45, with two alternating processes per design, the sign-only ratio was between 0.94 and 1.03, inside the 0.87 to 1.06 spread of a control kernel whose code did not change.
 
 Two intermediate revisions returned a single float in place of the tuple. With a `wp.float32` for every overload, the estimate needed a clamp to keep its sign exact, which made the easy FP64 estimate of the circle and sphere predicates 4 to 10% slower, and FP64 determinants saturated at the binary32 limits. With a float in the precision of the sites, converting an FP64 sign back to an integer cost up to 4% on easy batches.
+
+#### Tile arguments for the block-cooperative calls
+
+The `tile_` calls take one tile per site and weight and return a tile of signs, like Warp's own tile operations. An earlier revision took each lane's values, built the tiles inside the call and returned the lane's sign. Both ran on the RTX PRO 6000 Blackwell MIG 1g.24gb with NVRTC 13.2 at a block width of 32, on batches of 8,192 calls: an easy batch, a batch in which 1% of the calls need the expansion, and a batch in which every call does. Three processes per revision alternated under the exclusive GPU lock, and each timed 21 replays of a captured graph per kernel. A scalar kernel whose code did not change served as the control and took between 0.98 and 1.08 of its earlier time.
+
+| Call | Tile form / earlier form, over the six families, both precisions and three batches |
+| --- | ---: |
+| `tile_<family>(..., active)`, one query per lane | 0.97 to 1.02 |
+| `tile_<family>_slow_expansion(...)`, one query per block from a caller's queue | 0.99 to 1.02 |
+
+Both ratios are divided by the control's. Each kernel compiled to the same register count and stack size as before and returned the same signs. Passing a tile of `True` values in place of the caller's mask took between 0.99 and 1.03 of the time with the mask, so `active` stays a required argument. On one core of the AMD EPYC 9B45, with two alternating processes per revision, the two calls took 0.66 to 1.03 and 0.90 to 1.01 of the earlier time, and the control 0.81 to 1.04.
+
+Each family keeps two tile calls. Serving a queue through the per-lane call, with only the first lane active, was up to 26% slower on batches in which every call needs the expansion.
+
+The tile calls are generic over the type of their tiles, and Warp instantiates them once for each tile shape. One process can therefore call them at several block widths, for example on the CPU and on a CUDA device.
 
 #### Caller compiler-flag timings
 
