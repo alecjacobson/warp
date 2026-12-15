@@ -690,6 +690,11 @@ class Function:
                 sig = warp._src.types.get_signature(
                     list(overload_annotations.values()), func_name=self.key, arg_names=list(overload_annotations.keys())
                 )
+                if any(warp._src.types.is_tile(t) for t in overload_annotations.values()):
+                    # The generated code declares tile parameters as template parameters, so
+                    # instantiations that differ only in a tile type need distinct names.
+                    suffix = hashlib.sha256(sig.encode("utf-8")).hexdigest()[:12]
+                    ovl.native_func = f"{f.native_func}_tile_{suffix}"
                 self.user_overloads[sig] = ovl
 
                 return ovl

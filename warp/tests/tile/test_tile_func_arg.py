@@ -4,6 +4,7 @@
 """Tests for passing tiles of various storage types to @wp.func."""
 
 import unittest
+from typing import Any
 
 import numpy as np
 
@@ -441,6 +442,57 @@ def test_native_func_inplace_modify_tile(test, device):
     test.assertAlmostEqual(result[0, 1], 5.0)  # unchanged
 
 
+@wp.func
+def scale_any_tile(t: Any, scale: float):
+    """Multiply every element of a tile of any shape."""
+    return t * scale
+
+
+@wp.func
+def untile_lane(t: Any):
+    """Return the calling lane's value of a tile with one element per lane."""
+    return wp.untile(t)
+
+
+def test_generic_func_two_tile_shapes(test, device):
+    """Call one generic function with tiles of two shapes in one kernel."""
+
+    short_size = 4
+    long_size = 8
+
+    @wp.kernel(module="unique")
+    def compute(short: wp.array[float], long: wp.array[float], out: wp.array[float]):
+        a = wp.tile_load(short, shape=short_size)
+        b = wp.tile_load(long, shape=long_size)
+        wp.tile_store(out, wp.tile_sum(scale_any_tile(a, 2.0)) + wp.tile_sum(scale_any_tile(b, 3.0)))
+
+    short = wp.array(np.arange(short_size, dtype=np.float32), requires_grad=True, device=device)
+    long = wp.array(np.arange(long_size, dtype=np.float32), requires_grad=True, device=device)
+    out = wp.zeros(1, dtype=float, requires_grad=True, device=device)
+
+    with wp.Tape() as tape:
+        wp.launch_tiled(compute, dim=[1], inputs=[short, long], outputs=[out], block_dim=BLOCK_DIM, device=device)
+    tape.backward(loss=out)
+
+    np.testing.assert_allclose(out.numpy(), [2.0 * short.numpy().sum() + 3.0 * long.numpy().sum()])
+    np.testing.assert_allclose(short.grad.numpy(), np.full(short_size, 2.0))
+    np.testing.assert_allclose(long.grad.numpy(), np.full(long_size, 3.0))
+
+
+def test_generic_func_two_block_widths(test, device):
+    """Launch a kernel that untiles inside a generic function at two block widths."""
+
+    @wp.kernel(enable_backward=False, module="unique")
+    def compute(out: wp.array2d[int]):
+        block, lane = wp.tid()
+        out[block, lane] = untile_lane(wp.tile(lane))
+
+    for width in (8, 16):
+        out = wp.zeros((1, width), dtype=int, device=device)
+        wp.launch_tiled(compute, dim=[1], outputs=[out], block_dim=width, device=device)
+        assert_np_equal(out.numpy()[0], np.arange(width))
+
+
 devices = get_test_devices()
 
 
@@ -474,6 +526,16 @@ add_function_test(
     TestTileFuncArg,
     "test_native_func_inplace_modify_tile",
     test_native_func_inplace_modify_tile,
+    devices=get_cuda_test_devices(),
+)
+add_function_test(
+    TestTileFuncArg, "test_generic_func_two_tile_shapes", test_generic_func_two_tile_shapes, devices=devices
+)
+# A CPU launch has one lane per block by default, so its block width does not vary.
+add_function_test(
+    TestTileFuncArg,
+    "test_generic_func_two_block_widths",
+    test_generic_func_two_block_widths,
     devices=get_cuda_test_devices(),
 )
 
