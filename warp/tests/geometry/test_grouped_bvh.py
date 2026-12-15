@@ -932,10 +932,10 @@ def test_grouped_lbvh_adaptive_world_id_width(test, device):
 
 
 def test_grouped_lbvh_negative_group_ids(test, device):
-    """Build and traverse negative group ids correctly with the adaptive key layout, which falls back to the fixed one.
+    """Traverse negative group ids and find their roots with either key layout.
 
-    Group-root queries are not checked: bvh_get_group_root compares ids as int while the LBVH sorts them as
-    uint32_t, which breaks the lookup for negative ids on every Warp version, with or without this flag.
+    A negative id gives the adaptive layout the full 32-bit group field, and both layouts then order the ids as
+    signed integers, which is the order the group root lookup searches in.
     """
     rng = np.random.default_rng(9)
     count = 300
@@ -962,6 +962,23 @@ def test_grouped_lbvh_negative_group_ids(test, device):
                 device=device,
             )
             assert_np_equal(bounds_intersected.numpy().astype(bool), expected)
+
+            # every group's root leads to that group's items and to no others
+            for group_id in range(-2, 3):
+                group_intersected = wp.zeros(count, dtype=int, device=device)
+                wp.launch(
+                    bvh_query_aabb_group,
+                    dim=1,
+                    inputs=[
+                        bvh.id,
+                        wp.vec3(*query_lower),
+                        wp.vec3(*query_upper),
+                        wp.array([group_id], dtype=int, device=device),
+                    ],
+                    outputs=[group_intersected],
+                    device=device,
+                )
+                assert_np_equal(group_intersected.numpy().astype(bool), expected & (groups_np == group_id))
 
 
 devices = get_test_devices()
