@@ -479,6 +479,44 @@ def test_generic_func_two_tile_shapes(test, device):
     np.testing.assert_allclose(long.grad.numpy(), np.full(long_size, 3.0))
 
 
+def test_generic_func_tile_shapes_with_equal_digits(test, device):
+    """Call one generic function with tile shapes (1, 11) and (11, 1) in one kernel."""
+
+    @wp.func
+    def scale_local_tile(t: Any, scale: float):
+        return t * scale
+
+    @wp.kernel(enable_backward=False, module="unique")
+    def compute(out: wp.array[float]):
+        row = wp.tile_ones(dtype=float, shape=(1, 11))
+        column = wp.tile_ones(dtype=float, shape=(11, 1))
+        wp.tile_store(out, wp.tile_sum(scale_local_tile(row, 2.0)) + wp.tile_sum(scale_local_tile(column, 3.0)))
+
+    out = wp.zeros(1, dtype=float, device=device)
+    wp.launch_tiled(compute, dim=[1], outputs=[out], block_dim=BLOCK_DIM, device=device)
+
+    np.testing.assert_allclose(out.numpy(), [55.0])
+
+
+def test_generic_func_keyword_tile_shape(test, device):
+    """Pass a tile of a second shape to a generic function by keyword."""
+
+    @wp.func
+    def scale_local_tile(t: Any, scale: float):
+        return t * scale
+
+    @wp.kernel(enable_backward=False, module="unique")
+    def compute(out: wp.array[float]):
+        short = wp.tile_ones(dtype=float, shape=4)
+        long = wp.tile_ones(dtype=float, shape=8)
+        wp.tile_store(out, wp.tile_sum(scale_local_tile(short, 2.0)) + wp.tile_sum(scale_local_tile(scale=3.0, t=long)))
+
+    out = wp.zeros(1, dtype=float, device=device)
+    wp.launch_tiled(compute, dim=[1], outputs=[out], block_dim=BLOCK_DIM, device=device)
+
+    np.testing.assert_allclose(out.numpy(), [32.0])
+
+
 def test_generic_func_two_block_widths(test, device):
     """Launch a kernel that untiles inside a generic function at two block widths."""
 
@@ -530,6 +568,15 @@ add_function_test(
 )
 add_function_test(
     TestTileFuncArg, "test_generic_func_two_tile_shapes", test_generic_func_two_tile_shapes, devices=devices
+)
+add_function_test(
+    TestTileFuncArg,
+    "test_generic_func_tile_shapes_with_equal_digits",
+    test_generic_func_tile_shapes_with_equal_digits,
+    devices=devices,
+)
+add_function_test(
+    TestTileFuncArg, "test_generic_func_keyword_tile_shape", test_generic_func_keyword_tile_shape, devices=devices
 )
 # A CPU launch has one lane per block by default, so its block width does not vary.
 add_function_test(
