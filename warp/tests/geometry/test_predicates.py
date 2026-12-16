@@ -8,6 +8,8 @@ import numpy as np
 
 import warp as wp
 import warp.geometry as geo
+from warp._src.geometry import predicates as _predicates
+from warp._src.geometry._predicate_math import PredicateStatus
 from warp.tests.geometry._predicate_reference import rational_determinant
 from warp.tests.unittest_utils import add_function_test, get_test_devices
 
@@ -176,8 +178,9 @@ def _check_family(test, device, predicate, dim, lifted, weighted, fast_math, fus
     Weights = wp.types.vector(count, dtype)
     sign = getattr(geo, name)
     approx = getattr(geo, name + "_approx")
-    fast_filter = getattr(geo, name + "_fast_filter")
-    slow = getattr(geo, name + "_slow_expansion")
+    # The two-pass forms are not exported from warp.geometry.
+    fast_filter = getattr(_predicates, "_" + name + "_fast_filter")
+    slow = getattr(_predicates, "_" + name + "_slow_expansion")
     tiled = getattr(geo, "tile_" + name)
 
     @wp.kernel(module="unique", enable_backward=False, module_options={"fast_math": fast_math, "fuse_fp": fuse_fp})
@@ -309,8 +312,8 @@ def _check_family(test, device, predicate, dim, lifted, weighted, fast_math, fus
     data = data[: len(sites)]
     np.testing.assert_array_equal(data[:, :4], np.tile(signs[:, None], (1, 4)))
     np.testing.assert_array_equal(data[:, 6], 1)
-    test.assertTrue(np.all(data[:, 4] != geo.PredicateStatus.INVALID))
-    certified = data[:, 4] == geo.PredicateStatus.CERTIFIED
+    test.assertTrue(np.all(data[:, 4] != PredicateStatus.INVALID))
+    certified = data[:, 4] == PredicateStatus.CERTIFIED
     if dtype == wp.float64 and not lifted:
         test.assertTrue(certified[29])
         test.assertFalse(certified[30])
@@ -354,7 +357,7 @@ def _check_family(test, device, predicate, dim, lifted, weighted, fast_math, fus
         device=device,
     )
     # A nonfinite input gives an invalid result with a zero sign and a NaN estimate.
-    np.testing.assert_array_equal(status.numpy(), np.tile([geo.PredicateStatus.INVALID, 0, 0], (n, 1)))
+    np.testing.assert_array_equal(status.numpy(), np.tile([PredicateStatus.INVALID, 0, 0], (n, 1)))
     test.assertTrue(np.isnan(invalid_estimates.numpy()).all())
 
 
@@ -367,7 +370,7 @@ def _check_tile_slow_expansion(test, device, predicate, dim, lifted, weighted, d
     count = dim + 1 + lifted
     Points = wp.types.matrix((count, dim), dtype)
     Weights = wp.types.vector(count, dtype)
-    expand = getattr(geo, "tile_" + predicate + "_slow_expansion")
+    expand = getattr(_predicates, "_tile_" + predicate + "_slow_expansion")
 
     @wp.kernel(module="unique", enable_backward=False)
     def resolve(sites: wp.array[Points], weights: wp.array[Weights], signs: wp.array2d[int]):

@@ -37,22 +37,18 @@ ffHull's implemented `o3d_sign` applies a Shewchuk-style permanent bound, then g
 The `warp.geometry` API is listed below. The base call of each family returns `(sign, estimate, valid)` and takes an `estimate` flag that requests the determinant estimate. [Why one call returns three values](#callers-that-need-the-determinant-magnitude)
 
 ```text
-orient2d                              incircle                              incircle_weighted
-orient2d_approx                       incircle_approx                       incircle_weighted_approx
-orient2d_fast_filter                  incircle_fast_filter                  incircle_weighted_fast_filter
-orient2d_slow_expansion               incircle_slow_expansion               incircle_weighted_slow_expansion
-tile_orient2d                         tile_incircle                         tile_incircle_weighted
-tile_orient2d_slow_expansion          tile_incircle_slow_expansion          tile_incircle_weighted_slow_expansion
+orient2d             incircle             incircle_weighted
+orient2d_approx      incircle_approx      incircle_weighted_approx
+tile_orient2d        tile_incircle        tile_incircle_weighted
 
-orient3d                              insphere                              insphere_weighted
-orient3d_approx                       insphere_approx                       insphere_weighted_approx
-orient3d_fast_filter                  insphere_fast_filter                  insphere_weighted_fast_filter
-orient3d_slow_expansion               insphere_slow_expansion               insphere_weighted_slow_expansion
-tile_orient3d                         tile_insphere                         tile_insphere_weighted
-tile_orient3d_slow_expansion          tile_insphere_slow_expansion          tile_insphere_weighted_slow_expansion
+orient3d             insphere             insphere_weighted
+orient3d_approx      insphere_approx      insphere_weighted_approx
+tile_orient3d        tile_insphere        tile_insphere_weighted
 ```
 
-Every listed function without the `tile_` prefix has two same-name overloads. Pass finite `wp.vec2` or `wp.vec3` sites with `wp.float32` weights, or finite `wp.vec2d` or `wp.vec3d` sites with `wp.float64` weights. Keep every site and weight in a call in the same precision. The six scalar calls below return a nondifferentiable `wp.int32` sign (−1, 0 or +1) as the first of three values, take a trailing `estimate` flag, and can run in divergent control flow. Zero means the determinant of the stored inputs is exactly zero. Each variant takes the same sites and weights in the same order. The `tile_` calls take them as tiles of either precision, one tile per site and per weight, and return a tile of signs. The filtered ones take a trailing `active` tile. With each `tile_*_slow_expansion` call, the entire block supplies one common query and every lane gets its sign.
+Each family has three more forms, which implement the two-pass schedule described under [Unfused batch with a caller-owned retry queue](#unfused-batch-with-a-caller-owned-retry-queue) and [Cooperative expansion of a queued predicate](#cooperative-expansion-of-a-queued-predicate): `_<family>_fast_filter`, `_<family>_slow_expansion` and `_tile_<family>_slow_expansion`. They are private functions of `warp._src.geometry.predicates`, tested but not exported, because no caller needs that schedule yet and it only pays off for the sphere tests ([CUDA timings](exact-predicate-timings.md#warp-scalar-embedded-cooperative-and-two-pass-batches)). [GH-2600](https://github.com/NVIDIA/warp/issues/2600) tracks making them public.
+
+Every listed function without the `tile_` prefix has two same-name overloads. Pass finite `wp.vec2` or `wp.vec3` sites with `wp.float32` weights, or finite `wp.vec2d` or `wp.vec3d` sites with `wp.float64` weights. Keep every site and weight in a call in the same precision. The six scalar calls below return a nondifferentiable `wp.int32` sign (−1, 0 or +1) as the first of three values, take a trailing `estimate` flag, and can run in divergent control flow. Zero means the determinant of the stored inputs is exactly zero. Each variant takes the same sites and weights in the same order. The `tile_` calls take them as tiles of either precision, one tile per site and per weight, followed by an `active` tile, and return a tile of signs.
 
 | Scalar call | Meaning of a positive result |
 | --- | --- |
@@ -132,21 +128,27 @@ Warp's Delaunay flipper illustrates the threshold case. Its existing `signed_are
 
 ### Unfused batch with a caller-owned retry queue
 
-For each predicate, `*_fast_filter` would return a small Warp struct with two `wp.int32` fields, `status` and `sign`. The proposed `PredicateStatus` enum has three values. `CERTIFIED` makes `sign` meaningful, including a proved zero. `UNCERTAIN` requests exact evaluation on the original finite operands. `INVALID` identifies a nonfinite input. The scalar `*_slow_expansion` takes the original finite operands, skips the fast filter and returns the exact sign using expansion arithmetic.
+The functions of this section and the next are private. Their examples reach them through `warp._src.geometry`, and [GH-2600](https://github.com/NVIDIA/warp/issues/2600) tracks exporting them from `warp.geometry`.
+
+For each predicate, `_<family>_fast_filter` returns a small Warp struct with two `wp.int32` fields, `status` and `sign`. The `PredicateStatus` enum has three values. `CERTIFIED` makes `sign` meaningful, including a proved zero. `UNCERTAIN` requests exact evaluation on the original finite operands. `INVALID` identifies a nonfinite input. The scalar `_<family>_slow_expansion` takes the original finite operands, skips the fast filter and returns the exact sign using expansion arithmetic.
 
 Here `tets` is an `(N, 4)` array of points. Each row owns one output. The filter appends only uncertain row IDs, so the retry can scatter answers back in any queue order.
 
 ```python
+from warp._src.geometry import predicates
+from warp._src.geometry._predicate_math import PredicateStatus
+
+
 @wp.kernel
 def filter_tets(
     tets: wp.array2d[wp.vec3], signs: wp.array[int], status: wp.array[int], pending: wp.array[int], count: wp.array[int]
 ):
     i = wp.tid()
-    result = geo.orient3d_fast_filter(tets[i, 0], tets[i, 1], tets[i, 2], tets[i, 3])
+    result = predicates._orient3d_fast_filter(tets[i, 0], tets[i, 1], tets[i, 2], tets[i, 3])
     status[i] = result.status
-    if result.status == geo.PredicateStatus.CERTIFIED:
+    if result.status == PredicateStatus.CERTIFIED:
         signs[i] = result.sign
-    elif result.status == geo.PredicateStatus.UNCERTAIN:
+    elif result.status == PredicateStatus.UNCERTAIN:
         slot = wp.atomic_add(count, 0, 1)
         pending[slot] = i
 
@@ -158,8 +160,8 @@ def resolve_tets(
     slot = wp.tid()
     if slot < count[0]:
         i = pending[slot]
-        signs[i] = geo.orient3d_slow_expansion(tets[i, 0], tets[i, 1], tets[i, 2], tets[i, 3])
-        status[i] = geo.PredicateStatus.CERTIFIED
+        signs[i] = predicates._orient3d_slow_expansion(tets[i, 0], tets[i, 1], tets[i, 2], tets[i, 3])
+        status[i] = PredicateStatus.CERTIFIED
 
 
 # Allocate once on tets.device, then submit both passes on the same stream.
@@ -179,7 +181,7 @@ For a large batch, compare the per-item atomic above with reserving a single con
 
 ### Cooperative expansion of a queued predicate
 
-All six families can resolve a compacted queue with one query per block at a time. For example, `tile_insphere_slow_expansion(a, b, c, d, q)` skips filtering. All lanes call it together with tiles that hold identical finite FP32 or FP64 sites, and the returned tile holds the same exact sign in every lane. The caller can also force expansion on any finite sphere query. The helper takes no queue, worker ID, active mask or caller-owned scratch.
+All six families can resolve a compacted queue with one query per block at a time. For example, `_tile_insphere_slow_expansion(a, b, c, d, q)` skips filtering. All lanes call it together with tiles that hold identical finite FP32 or FP64 sites, and the returned tile holds the same exact sign in every lane. The caller can also force expansion on any finite sphere query. The helper takes no queue, worker ID, active mask or caller-owned scratch.
 
 ```python
 @wp.kernel
@@ -195,7 +197,7 @@ def resolve_spheres(
         c = sites[i, 2]
         d = sites[i, 3]
         q = sites[i, 4]
-        found = geo.tile_insphere_slow_expansion(wp.tile(a), wp.tile(b), wp.tile(c), wp.tile(d), wp.tile(q))
+        found = predicates._tile_insphere_slow_expansion(wp.tile(a), wp.tile(b), wp.tile(c), wp.tile(d), wp.tile(q))
         sign = wp.untile(found)
         if lane == 0:
             signs[i] = sign
@@ -251,8 +253,8 @@ One way to implement the public `tile_orient3d` is to elect an owner each round.
 res = int(0)
 task = int(-1)
 if active:
-    filtered = geo.orient3d_fast_filter(a, b, c, d)
-    if filtered.status == geo.PredicateStatus.UNCERTAIN:
+    filtered = predicates._orient3d_fast_filter(a, b, c, d)
+    if filtered.status == PredicateStatus.UNCERTAIN:
         task = lane
     else:
         res = filtered.sign
@@ -369,7 +371,7 @@ Test all four combinations of the two caller flags with identical input bits. In
 
 ### Caller interfaces and scheduling
 
-The public `*_slow_expansion` functions give callers direct access to the expansion path. The base predicates can choose between expansions and exact integer arithmetic. A private benchmark hook could force either path for comparison. The public result representation, supported input domains and backend implementation of function-local floating-point options remain open.
+The private `_<family>_slow_expansion` functions give tests and benchmarks direct access to the expansion path. The base predicates can choose between expansions and exact integer arithmetic. A private benchmark hook could force either path for comparison. The public result representation, supported input domains and backend implementation of function-local floating-point options remain open.
 
 | Execution | What the caller does | Where to compare it |
 | --- | --- | --- |
@@ -498,11 +500,11 @@ The `tile_` calls take one tile per site and weight and return a tile of signs, 
 | Call | Tile form / earlier form, over the six families, both precisions and three batches |
 | --- | ---: |
 | `tile_<family>(..., active)`, one query per lane | 0.97 to 1.02 |
-| `tile_<family>_slow_expansion(...)`, one query per block from a caller's queue | 0.99 to 1.02 |
+| `_tile_<family>_slow_expansion(...)`, one query per block from a caller's queue | 0.99 to 1.02 |
 
 Both ratios are divided by the control's. Each kernel compiled to the same register count and stack size as before and returned the same signs. Passing a tile of `True` values in place of the caller's mask took between 0.99 and 1.03 of the time with the mask, so `active` stays a required argument. On one core of the AMD EPYC 9B45, with two alternating processes per revision, the two calls took 0.66 to 1.03 and 0.90 to 1.01 of the earlier time, and the control 0.81 to 1.04.
 
-Each family keeps two tile calls. Serving a queue through the per-lane call, with only the first lane active, was up to 26% slower on batches in which every call needs the expansion.
+Each family keeps two tile functions, the public per-lane call and the private one for a queue. Serving a queue through the per-lane call, with only the first lane active, was up to 26% slower on batches in which every call needs the expansion.
 
 The tile calls are generic over the type of their tiles, and Warp instantiates them once for each tile shape. One process can therefore call them at several block widths, for example on the CPU and on a CUDA device.
 
@@ -573,7 +575,7 @@ For weighted sphere the driver reports 122 registers per thread for both the 256
 
 With **NVRTC 13.2 for Warp and NVCC 13.2.78 for Nick**, Nick’s split driver was **4.56× faster than Warp’s two-pass driver with scalar retries** and **1.38× faster than 64-lane cooperative Warp** on 8,192 unweighted `insphere` calls with 82 scattered nonzero residuals. All five implementations matched an independent rational determinant on every input. The [cooperative retry measurements](#cooperative-retries-on-the-split-queue) use the same queue with a block working on each sphere.
 
-Each of 31 paired rounds timed the five warmed implementations in randomized order, including stream completion. Both split paths start with the same resident FP32 sites, reuse their buffers, clear their device counters and scatter exact int32 signs. Warp filters all 8,192 queries and enqueues the uncertain indices. Its second kernel launches over the queue capacity and runs one scalar `insphere_slow_expansion` per queued index. Nick’s timing includes packing FP64 columns, filtering, a fixed grid of 32 blocks with four lanes cooperating per queued sphere, and converting the output to signs. Both queued exactly 82 indices. Neither reads the queue length back to the host between kernels.
+Each of 31 paired rounds timed the five warmed implementations in randomized order, including stream completion. Both split paths start with the same resident FP32 sites, reuse their buffers, clear their device counters and scatter exact int32 signs. Warp filters all 8,192 queries and enqueues the uncertain indices. Its second kernel launches over the queue capacity and runs one scalar `_insphere_slow_expansion` per queued index. Nick’s timing includes packing FP64 columns, filtering, a fixed grid of 32 blocks with four lanes cooperating per queued sphere, and converting the output to signs. Both queued exactly 82 indices. Neither reads the queue length back to the host between kernels.
 
 | Implementation | Median µs per 8,192 calls | Nick’s speedup (95% paired interval) |
 | --- | ---: | ---: |
@@ -601,7 +603,7 @@ Both compilers targeted `sm_120`. Warp used its default caller options and a CUD
 
 ##### Cooperative retries on the split queue
 
-The harness can now run cooperative retries for all four unweighted predicates supported by the native comparison. The measurements below are for `insphere`. The first split comparison above used a scalar expansion for every queued Warp query. The next run uses the same Warp filter kernel and queue with either a scalar retry or `insphere_slow_expansion_cooperative`. The latter launches 256 worker blocks, each taking one queue entry at a time in a grid-stride loop. Nick’s split `insphere` uses 256 four-lane subgroups across 32 blocks. A four-lane Warp worker here occupies its own block. Both designs keep the queue length on device. The Warp timers include queue reset, filter, retry launch and scatter. Nick’s timing also includes layout conversion.
+The harness can now run cooperative retries for all four unweighted predicates supported by the native comparison. The measurements below are for `insphere`. The first split comparison above used a scalar expansion for every queued Warp query. The next run uses the same Warp filter kernel and queue with either a scalar retry or the block-cooperative retry, now `_tile_insphere_slow_expansion`. The latter launches 256 worker blocks, each taking one queue entry at a time in a grid-stride loop. Nick’s split `insphere` uses 256 four-lane subgroups across 32 blocks. A four-lane Warp worker here occupies its own block. Both designs keep the queue length on device. The Warp timers include queue reset, filter, retry launch and scatter. Nick’s timing also includes layout conversion.
 
 Median µs per 8,192 queries on the Blackwell MIG slice, using NVRTC 13.2 and NVCC 13.2.78. All eight schedules, including scalar and embedded cooperative calls, ran in 31 randomized paired rounds per workload. Every sign matched the rational oracle. The cgroup recorded zero CPU throttling in these runs with a four-core quota.
 
