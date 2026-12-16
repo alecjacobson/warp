@@ -31,11 +31,17 @@ def _public_predicate(predicate):
 
 
 def _nondifferentiable(predicate):
-    # Both typed overloads of a private helper return a sign.
-    for overload in predicate.user_overloads.values():
+    # A private function returns a sign or a filter result, from its typed overloads or,
+    # for a tile function, from the instances of its one generic signature.
+    for overload in (*predicate.user_overloads.values(), *predicate.user_templates.values()):
         overload.is_differentiable = False
     return predicate
 
+
+# The private ``_<family>_fast_filter``, ``_<family>_slow_expansion`` and
+# ``_tile_<family>_slow_expansion`` functions are the parts of a two-pass
+# schedule: one launch filters every query and a second resolves the uncertain
+# ones. They are tested but not exported from ``warp.geometry``.
 
 _orient2d = _make_operations("orient2d", 2, lifted=False, weighted=False)
 _orient2d_f64 = _make_operations("orient2d_f64", 2, lifted=False, weighted=False, dtype=wp.float64)
@@ -133,53 +139,32 @@ def orient2d_approx(a: wp.vec2d, b: wp.vec2d, c: wp.vec2d) -> wp.float64:
 
 
 @wp.func
-def orient2d_fast_filter(a: wp.vec2, b: wp.vec2, c: wp.vec2) -> PredicateFilterResult:
+def _orient2d_fast_filter(a: wp.vec2, b: wp.vec2, c: wp.vec2) -> PredicateFilterResult:
     """Return a certified sign, an uncertain status requesting expansion, or an invalid-input status.
 
     Both binary32 and binary64 operands are supported. Nonfinite sites produce ``PredicateStatus.INVALID``.
-
-    .. testcode::
-
-        import warp.geometry as geo
-
-        a = wp.array([[0.0, 0.0]], dtype=wp.vec2)
-        b = wp.vec2(1.0, 0.0)
-        c = wp.vec2(0.0, 1.0)
-        result = wp.map(geo.orient2d_fast_filter, a, b, c).numpy()
-        assert result["status"][0] == geo.PredicateStatus.CERTIFIED
-        assert result["sign"][0] == 1
     """
     return _orient2d.fast_filter(_pack_orient2d(a, b, c))
 
 
-@_public_predicate
+@_nondifferentiable
 @wp.func
-def orient2d_fast_filter(a: wp.vec2d, b: wp.vec2d, c: wp.vec2d) -> PredicateFilterResult:
+def _orient2d_fast_filter(a: wp.vec2d, b: wp.vec2d, c: wp.vec2d) -> PredicateFilterResult:
     return _orient2d_f64.fast_filter(_pack_orient2d(a, b, c))
 
 
 @wp.func
-def orient2d_slow_expansion(a: wp.vec2, b: wp.vec2, c: wp.vec2) -> wp.int32:
+def _orient2d_slow_expansion(a: wp.vec2, b: wp.vec2, c: wp.vec2) -> wp.int32:
     """Evaluate the radix expansion directly and return its exact sign, including zero.
 
     All sites must be finite and have the same precision (binary32 or binary64).
-
-    .. testcode::
-
-        import warp.geometry as geo
-
-        a = wp.array([[0.0, 0.0]], dtype=wp.vec2)
-        b = wp.vec2(1.0, 0.0)
-        c = wp.vec2(0.0, 1.0)
-        result = wp.map(geo.orient2d_slow_expansion, a, b, c).numpy()
-        assert result[0] == 1
     """
     return _orient2d.slow(_pack_orient2d(a, b, c))
 
 
-@_public_predicate
+@_nondifferentiable
 @wp.func
-def orient2d_slow_expansion(a: wp.vec2d, b: wp.vec2d, c: wp.vec2d) -> wp.int32:
+def _orient2d_slow_expansion(a: wp.vec2d, b: wp.vec2d, c: wp.vec2d) -> wp.int32:
     return _orient2d_f64.slow(_pack_orient2d(a, b, c))
 
 
@@ -194,9 +179,9 @@ def _orient2d_slow_cooperative(a: wp.vec2d, b: wp.vec2d, c: wp.vec2d) -> wp.int3
     return _orient2d_f64.slow_cooperative(_pack_orient2d(a, b, c))
 
 
-@_public_predicate
+@_nondifferentiable
 @wp.func
-def tile_orient2d_slow_expansion(a: Any, b: Any, c: Any):
+def _tile_orient2d_slow_expansion(a: Any, b: Any, c: Any):
     """Expand one determinant per tiled block and return a tile with its exact sign in every lane.
 
     Every lane of the block must reach the call with the same finite
@@ -212,28 +197,6 @@ def tile_orient2d_slow_expansion(a: Any, b: Any, c: Any):
 
     Returns:
         A tile of ``int32`` values that holds the sign in every lane.
-
-    .. testcode::
-
-        import warp.geometry as geo
-
-        @wp.kernel(module="unique")
-        def resolve(sites: wp.array2d[wp.vec2], pending: wp.array[int], signs: wp.array[int]):
-            block, lane = wp.tid()
-            i = pending[block]
-            a = sites[i, 0]
-            b = sites[i, 1]
-            c = sites[i, 2]
-            found = geo.tile_orient2d_slow_expansion(wp.tile(a), wp.tile(b), wp.tile(c))
-            sign = wp.untile(found)
-            if lane == 0:
-                signs[i] = sign
-
-        sites = wp.array([[[0, 0], [1, 0], [0, 1]]], dtype=wp.vec2)
-        pending = wp.array([0], dtype=int)
-        signs = wp.full(1, 2, dtype=int)
-        wp.launch_tiled(resolve, dim=1, inputs=[sites, pending, signs], block_dim=32)
-        assert signs.numpy()[0] == 1
     """
     return wp.tile(_orient2d_slow_cooperative(wp.untile(a), wp.untile(b), wp.untile(c)))
 
@@ -415,55 +378,32 @@ def orient3d_approx(a: wp.vec3d, b: wp.vec3d, c: wp.vec3d, d: wp.vec3d) -> wp.fl
 
 
 @wp.func
-def orient3d_fast_filter(a: wp.vec3, b: wp.vec3, c: wp.vec3, d: wp.vec3) -> PredicateFilterResult:
+def _orient3d_fast_filter(a: wp.vec3, b: wp.vec3, c: wp.vec3, d: wp.vec3) -> PredicateFilterResult:
     """Return a certified sign, an uncertain status requesting expansion, or an invalid-input status.
 
     Both binary32 and binary64 operands are supported. Nonfinite sites produce ``PredicateStatus.INVALID``.
-
-    .. testcode::
-
-        import warp.geometry as geo
-
-        a = wp.array([[0.0, 0.0, 0.0]], dtype=wp.vec3)
-        b = wp.vec3(1.0, 0.0, 0.0)
-        c = wp.vec3(0.0, 1.0, 0.0)
-        d = wp.vec3(0.0, 0.0, 1.0)
-        result = wp.map(geo.orient3d_fast_filter, a, b, c, d).numpy()
-        assert result["status"][0] == geo.PredicateStatus.CERTIFIED
-        assert result["sign"][0] == -1
     """
     return _orient3d.fast_filter(_pack_orient3d(a, b, c, d))
 
 
-@_public_predicate
+@_nondifferentiable
 @wp.func
-def orient3d_fast_filter(a: wp.vec3d, b: wp.vec3d, c: wp.vec3d, d: wp.vec3d) -> PredicateFilterResult:
+def _orient3d_fast_filter(a: wp.vec3d, b: wp.vec3d, c: wp.vec3d, d: wp.vec3d) -> PredicateFilterResult:
     return _orient3d_f64.fast_filter(_pack_orient3d(a, b, c, d))
 
 
 @wp.func
-def orient3d_slow_expansion(a: wp.vec3, b: wp.vec3, c: wp.vec3, d: wp.vec3) -> wp.int32:
+def _orient3d_slow_expansion(a: wp.vec3, b: wp.vec3, c: wp.vec3, d: wp.vec3) -> wp.int32:
     """Evaluate the radix expansion directly and return its exact sign, including zero.
 
     All sites must be finite and have the same precision (binary32 or binary64).
-
-    .. testcode::
-
-        import warp.geometry as geo
-
-        a = wp.array([[0.0, 0.0, 0.0]], dtype=wp.vec3)
-        b = wp.vec3(1.0, 0.0, 0.0)
-        c = wp.vec3(0.0, 1.0, 0.0)
-        d = wp.vec3(0.0, 0.0, 1.0)
-        result = wp.map(geo.orient3d_slow_expansion, a, b, c, d).numpy()
-        assert result[0] == -1
     """
     return _orient3d.slow(_pack_orient3d(a, b, c, d))
 
 
-@_public_predicate
+@_nondifferentiable
 @wp.func
-def orient3d_slow_expansion(a: wp.vec3d, b: wp.vec3d, c: wp.vec3d, d: wp.vec3d) -> wp.int32:
+def _orient3d_slow_expansion(a: wp.vec3d, b: wp.vec3d, c: wp.vec3d, d: wp.vec3d) -> wp.int32:
     return _orient3d_f64.slow(_pack_orient3d(a, b, c, d))
 
 
@@ -478,9 +418,9 @@ def _orient3d_slow_cooperative(a: wp.vec3d, b: wp.vec3d, c: wp.vec3d, d: wp.vec3
     return _orient3d_f64.slow_cooperative(_pack_orient3d(a, b, c, d))
 
 
-@_public_predicate
+@_nondifferentiable
 @wp.func
-def tile_orient3d_slow_expansion(a: Any, b: Any, c: Any, d: Any):
+def _tile_orient3d_slow_expansion(a: Any, b: Any, c: Any, d: Any):
     """Expand one determinant per tiled block and return a tile with its exact sign in every lane.
 
     Every lane of the block must reach the call with the same finite
@@ -498,29 +438,6 @@ def tile_orient3d_slow_expansion(a: Any, b: Any, c: Any, d: Any):
 
     Returns:
         A tile of ``int32`` values that holds the sign in every lane.
-
-    .. testcode::
-
-        import warp.geometry as geo
-
-        @wp.kernel(module="unique")
-        def resolve(sites: wp.array2d[wp.vec3], pending: wp.array[int], signs: wp.array[int]):
-            block, lane = wp.tid()
-            i = pending[block]
-            a = sites[i, 0]
-            b = sites[i, 1]
-            c = sites[i, 2]
-            d = sites[i, 3]
-            found = geo.tile_orient3d_slow_expansion(wp.tile(a), wp.tile(b), wp.tile(c), wp.tile(d))
-            sign = wp.untile(found)
-            if lane == 0:
-                signs[i] = sign
-
-        sites = wp.array([[[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1]]], dtype=wp.vec3)
-        pending = wp.array([0], dtype=int)
-        signs = wp.full(1, 2, dtype=int)
-        wp.launch_tiled(resolve, dim=1, inputs=[sites, pending, signs], block_dim=32)
-        assert signs.numpy()[0] == -1
     """
     return wp.tile(_orient3d_slow_cooperative(wp.untile(a), wp.untile(b), wp.untile(c), wp.untile(d)))
 
@@ -688,55 +605,32 @@ def incircle_approx(a: wp.vec2d, b: wp.vec2d, c: wp.vec2d, q: wp.vec2d) -> wp.fl
 
 
 @wp.func
-def incircle_fast_filter(a: wp.vec2, b: wp.vec2, c: wp.vec2, q: wp.vec2) -> PredicateFilterResult:
+def _incircle_fast_filter(a: wp.vec2, b: wp.vec2, c: wp.vec2, q: wp.vec2) -> PredicateFilterResult:
     """Return a certified sign, an uncertain status requesting expansion, or an invalid-input status.
 
     Both binary32 and binary64 operands are supported. Nonfinite sites produce ``PredicateStatus.INVALID``.
-
-    .. testcode::
-
-        import warp.geometry as geo
-
-        a = wp.array([[0.0, 0.0]], dtype=wp.vec2)
-        b = wp.vec2(1.0, 0.0)
-        c = wp.vec2(0.0, 1.0)
-        q = wp.vec2(0.25)
-        result = wp.map(geo.incircle_fast_filter, a, b, c, q).numpy()
-        assert result["status"][0] == geo.PredicateStatus.CERTIFIED
-        assert result["sign"][0] == 1
     """
     return _incircle.fast_filter(_pack_incircle(a, b, c, q))
 
 
-@_public_predicate
+@_nondifferentiable
 @wp.func
-def incircle_fast_filter(a: wp.vec2d, b: wp.vec2d, c: wp.vec2d, q: wp.vec2d) -> PredicateFilterResult:
+def _incircle_fast_filter(a: wp.vec2d, b: wp.vec2d, c: wp.vec2d, q: wp.vec2d) -> PredicateFilterResult:
     return _incircle_f64.fast_filter(_pack_incircle(a, b, c, q))
 
 
 @wp.func
-def incircle_slow_expansion(a: wp.vec2, b: wp.vec2, c: wp.vec2, q: wp.vec2) -> wp.int32:
+def _incircle_slow_expansion(a: wp.vec2, b: wp.vec2, c: wp.vec2, q: wp.vec2) -> wp.int32:
     """Evaluate the radix expansion directly and return its exact sign, including zero.
 
     All sites must be finite and have the same precision (binary32 or binary64).
-
-    .. testcode::
-
-        import warp.geometry as geo
-
-        a = wp.array([[0.0, 0.0]], dtype=wp.vec2)
-        b = wp.vec2(1.0, 0.0)
-        c = wp.vec2(0.0, 1.0)
-        q = wp.vec2(0.25)
-        result = wp.map(geo.incircle_slow_expansion, a, b, c, q).numpy()
-        assert result[0] == 1
     """
     return _incircle.slow(_pack_incircle(a, b, c, q))
 
 
-@_public_predicate
+@_nondifferentiable
 @wp.func
-def incircle_slow_expansion(a: wp.vec2d, b: wp.vec2d, c: wp.vec2d, q: wp.vec2d) -> wp.int32:
+def _incircle_slow_expansion(a: wp.vec2d, b: wp.vec2d, c: wp.vec2d, q: wp.vec2d) -> wp.int32:
     return _incircle_f64.slow(_pack_incircle(a, b, c, q))
 
 
@@ -751,9 +645,9 @@ def _incircle_slow_cooperative(a: wp.vec2d, b: wp.vec2d, c: wp.vec2d, q: wp.vec2
     return _incircle_f64.slow_cooperative(_pack_incircle(a, b, c, q))
 
 
-@_public_predicate
+@_nondifferentiable
 @wp.func
-def tile_incircle_slow_expansion(a: Any, b: Any, c: Any, q: Any):
+def _tile_incircle_slow_expansion(a: Any, b: Any, c: Any, q: Any):
     """Expand one determinant per tiled block and return a tile with its exact sign in every lane.
 
     Every lane of the block must reach the call with the same finite
@@ -770,29 +664,6 @@ def tile_incircle_slow_expansion(a: Any, b: Any, c: Any, q: Any):
 
     Returns:
         A tile of ``int32`` values that holds the sign in every lane.
-
-    .. testcode::
-
-        import warp.geometry as geo
-
-        @wp.kernel(module="unique")
-        def resolve(sites: wp.array2d[wp.vec2], pending: wp.array[int], signs: wp.array[int]):
-            block, lane = wp.tid()
-            i = pending[block]
-            a = sites[i, 0]
-            b = sites[i, 1]
-            c = sites[i, 2]
-            q = sites[i, 3]
-            found = geo.tile_incircle_slow_expansion(wp.tile(a), wp.tile(b), wp.tile(c), wp.tile(q))
-            sign = wp.untile(found)
-            if lane == 0:
-                signs[i] = sign
-
-        sites = wp.array([[[0, 0], [1, 0], [0, 1], [1, 1]]], dtype=wp.vec2)
-        pending = wp.array([0], dtype=int)
-        signs = wp.full(1, 2, dtype=int)
-        wp.launch_tiled(resolve, dim=1, inputs=[sites, pending, signs], block_dim=32)
-        assert signs.numpy()[0] == 0
     """
     return wp.tile(_incircle_slow_cooperative(wp.untile(a), wp.untile(b), wp.untile(c), wp.untile(q)))
 
@@ -993,61 +864,38 @@ def incircle_weighted_approx(
 
 
 @wp.func
-def incircle_weighted_fast_filter(
+def _incircle_weighted_fast_filter(
     a: wp.vec2, b: wp.vec2, c: wp.vec2, q: wp.vec2, wa: wp.float32, wb: wp.float32, wc: wp.float32, wq: wp.float32
 ) -> PredicateFilterResult:
     """Return a certified sign, an uncertain status requesting expansion, or an invalid-input status.
 
     Both binary32 and binary64 operands are supported. Nonfinite sites or weights produce ``PredicateStatus.INVALID``.
-
-    .. testcode::
-
-        import warp.geometry as geo
-
-        a = wp.array([[0.0, 0.0]], dtype=wp.vec2)
-        b = wp.vec2(1.0, 0.0)
-        c = wp.vec2(0.0, 1.0)
-        q = wp.vec2(0.25)
-        result = wp.map(geo.incircle_weighted_fast_filter, a, b, c, q, 0.0, 0.0, 0.0, 0.0).numpy()
-        assert result["status"][0] == geo.PredicateStatus.CERTIFIED
-        assert result["sign"][0] == 1
     """
     return _incircle_weighted.fast_filter(_pack_incircle_weighted(a, b, c, q, wa, wb, wc, wq))
 
 
-@_public_predicate
+@_nondifferentiable
 @wp.func
-def incircle_weighted_fast_filter(
+def _incircle_weighted_fast_filter(
     a: wp.vec2d, b: wp.vec2d, c: wp.vec2d, q: wp.vec2d, wa: wp.float64, wb: wp.float64, wc: wp.float64, wq: wp.float64
 ) -> PredicateFilterResult:
     return _incircle_weighted_f64.fast_filter(_pack_incircle_weighted(a, b, c, q, wa, wb, wc, wq))
 
 
 @wp.func
-def incircle_weighted_slow_expansion(
+def _incircle_weighted_slow_expansion(
     a: wp.vec2, b: wp.vec2, c: wp.vec2, q: wp.vec2, wa: wp.float32, wb: wp.float32, wc: wp.float32, wq: wp.float32
 ) -> wp.int32:
     """Evaluate the radix expansion directly and return its exact sign, including zero.
 
     All sites and squared-distance weights must be finite and have the same precision (binary32 or binary64).
-
-    .. testcode::
-
-        import warp.geometry as geo
-
-        a = wp.array([[0.0, 0.0]], dtype=wp.vec2)
-        b = wp.vec2(1.0, 0.0)
-        c = wp.vec2(0.0, 1.0)
-        q = wp.vec2(0.25)
-        result = wp.map(geo.incircle_weighted_slow_expansion, a, b, c, q, 0.0, 0.0, 0.0, 0.0).numpy()
-        assert result[0] == 1
     """
     return _incircle_weighted.slow(_pack_incircle_weighted(a, b, c, q, wa, wb, wc, wq))
 
 
-@_public_predicate
+@_nondifferentiable
 @wp.func
-def incircle_weighted_slow_expansion(
+def _incircle_weighted_slow_expansion(
     a: wp.vec2d, b: wp.vec2d, c: wp.vec2d, q: wp.vec2d, wa: wp.float64, wb: wp.float64, wc: wp.float64, wq: wp.float64
 ) -> wp.int32:
     return _incircle_weighted_f64.slow(_pack_incircle_weighted(a, b, c, q, wa, wb, wc, wq))
@@ -1068,9 +916,9 @@ def _incircle_weighted_slow_cooperative(
     return _incircle_weighted_f64.slow_cooperative(_pack_incircle_weighted(a, b, c, q, wa, wb, wc, wq))
 
 
-@_public_predicate
+@_nondifferentiable
 @wp.func
-def tile_incircle_weighted_slow_expansion(a: Any, b: Any, c: Any, q: Any, wa: Any, wb: Any, wc: Any, wq: Any):
+def _tile_incircle_weighted_slow_expansion(a: Any, b: Any, c: Any, q: Any, wa: Any, wb: Any, wc: Any, wq: Any):
     """Expand one determinant per tiled block and return a tile with its exact sign in every lane.
 
     Every lane of the block must reach the call with the same finite
@@ -1098,33 +946,6 @@ def tile_incircle_weighted_slow_expansion(a: Any, b: Any, c: Any, q: Any, wa: An
 
     Returns:
         A tile of ``int32`` values that holds the sign in every lane.
-
-    .. testcode::
-
-        import warp.geometry as geo
-
-        @wp.kernel(module="unique")
-        def resolve(sites: wp.array2d[wp.vec2], pending: wp.array[int], signs: wp.array[int]):
-            block, lane = wp.tid()
-            i = pending[block]
-            a = sites[i, 0]
-            b = sites[i, 1]
-            c = sites[i, 2]
-            q = sites[i, 3]
-            zero = wp.tile(0.0)
-            one = wp.tile(1.0)
-            found = geo.tile_incircle_weighted_slow_expansion(
-                wp.tile(a), wp.tile(b), wp.tile(c), wp.tile(q), zero, zero, zero, one
-            )
-            sign = wp.untile(found)
-            if lane == 0:
-                signs[i] = sign
-
-        sites = wp.array([[[0, 0], [1, 0], [0, 1], [1, 1]]], dtype=wp.vec2)
-        pending = wp.array([0], dtype=int)
-        signs = wp.full(1, 2, dtype=int)
-        wp.launch_tiled(resolve, dim=1, inputs=[sites, pending, signs], block_dim=32)
-        assert signs.numpy()[0] == 1
     """
     return wp.tile(
         _incircle_weighted_slow_cooperative(
@@ -1346,60 +1167,35 @@ def insphere_approx(a: wp.vec3d, b: wp.vec3d, c: wp.vec3d, d: wp.vec3d, q: wp.ve
 
 
 @wp.func
-def insphere_fast_filter(a: wp.vec3, b: wp.vec3, c: wp.vec3, d: wp.vec3, q: wp.vec3) -> PredicateFilterResult:
+def _insphere_fast_filter(a: wp.vec3, b: wp.vec3, c: wp.vec3, d: wp.vec3, q: wp.vec3) -> PredicateFilterResult:
     """Return a certified sign, an uncertain status requesting expansion, or an invalid-input status.
 
     Both binary32 and binary64 operands are supported. Nonfinite sites produce ``PredicateStatus.INVALID``.
-
-    .. testcode::
-
-        import warp.geometry as geo
-
-        a = wp.array([[0.0, 0.0, 0.0]], dtype=wp.vec3)
-        b = wp.vec3(1.0, 0.0, 0.0)
-        c = wp.vec3(0.0, 1.0, 0.0)
-        d = wp.vec3(0.0, 0.0, 1.0)
-        q = wp.vec3(0.25)
-        result = wp.map(geo.insphere_fast_filter, a, b, c, d, q).numpy()
-        assert result["status"][0] == geo.PredicateStatus.CERTIFIED
-        assert result["sign"][0] == -1
     """
     return _insphere.fast_filter(_pack_insphere(a, b, c, d, q))
 
 
-@_public_predicate
+@_nondifferentiable
 @wp.func
-def insphere_fast_filter(a: wp.vec3d, b: wp.vec3d, c: wp.vec3d, d: wp.vec3d, q: wp.vec3d) -> PredicateFilterResult:
+def _insphere_fast_filter(a: wp.vec3d, b: wp.vec3d, c: wp.vec3d, d: wp.vec3d, q: wp.vec3d) -> PredicateFilterResult:
     return _insphere_f64.fast_filter(_pack_insphere(a, b, c, d, q))
 
 
 @wp.func
-def insphere_slow_expansion(a: wp.vec3, b: wp.vec3, c: wp.vec3, d: wp.vec3, q: wp.vec3) -> wp.int32:
+def _insphere_slow_expansion(a: wp.vec3, b: wp.vec3, c: wp.vec3, d: wp.vec3, q: wp.vec3) -> wp.int32:
     """Evaluate the radix expansion directly and return its exact sign, including zero.
 
     All sites must be finite and have the same precision (binary32 or binary64).
 
     On CUDA, binary64 operands require ``block_dim <= 256`` and reserve extra
     stack memory. See :ref:`geometric_predicates_gpu_resources`.
-
-    .. testcode::
-
-        import warp.geometry as geo
-
-        a = wp.array([[0.0, 0.0, 0.0]], dtype=wp.vec3)
-        b = wp.vec3(1.0, 0.0, 0.0)
-        c = wp.vec3(0.0, 1.0, 0.0)
-        d = wp.vec3(0.0, 0.0, 1.0)
-        q = wp.vec3(0.25)
-        result = wp.map(geo.insphere_slow_expansion, a, b, c, d, q).numpy()
-        assert result[0] == -1
     """
     return _insphere.slow(_pack_insphere(a, b, c, d, q))
 
 
-@_public_predicate
+@_nondifferentiable
 @wp.func
-def insphere_slow_expansion(a: wp.vec3d, b: wp.vec3d, c: wp.vec3d, d: wp.vec3d, q: wp.vec3d) -> wp.int32:
+def _insphere_slow_expansion(a: wp.vec3d, b: wp.vec3d, c: wp.vec3d, d: wp.vec3d, q: wp.vec3d) -> wp.int32:
     return _insphere_f64.slow(_pack_insphere(a, b, c, d, q))
 
 
@@ -1414,9 +1210,9 @@ def _insphere_slow_cooperative(a: wp.vec3d, b: wp.vec3d, c: wp.vec3d, d: wp.vec3
     return _insphere_f64.slow_cooperative(_pack_insphere(a, b, c, d, q))
 
 
-@_public_predicate
+@_nondifferentiable
 @wp.func
-def tile_insphere_slow_expansion(a: Any, b: Any, c: Any, d: Any, q: Any):
+def _tile_insphere_slow_expansion(a: Any, b: Any, c: Any, d: Any, q: Any):
     """Expand one determinant per tiled block and return a tile with its exact sign in every lane.
 
     Every lane of the block must reach the call with the same finite
@@ -1434,32 +1230,6 @@ def tile_insphere_slow_expansion(a: Any, b: Any, c: Any, d: Any, q: Any):
 
     Returns:
         A tile of ``int32`` values that holds the sign in every lane.
-
-    .. testcode::
-
-        import warp.geometry as geo
-
-        @wp.kernel
-        def resolve(sites: wp.array2d[wp.vec3], pending: wp.array[int], signs: wp.array[int]):
-            block, lane = wp.tid()
-            i = pending[block]
-            a = sites[i, 0]
-            b = sites[i, 1]
-            c = sites[i, 2]
-            d = sites[i, 3]
-            q = sites[i, 4]
-            found = geo.tile_insphere_slow_expansion(
-                wp.tile(a), wp.tile(b), wp.tile(c), wp.tile(d), wp.tile(q)
-            )
-            sign = wp.untile(found)
-            if lane == 0:
-                signs[i] = sign
-
-        sites = wp.array([[[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1], [1, 1, 1]]], dtype=wp.vec3)
-        pending = wp.array([0], dtype=int)
-        signs = wp.full(1, 2, dtype=int)
-        wp.launch_tiled(resolve, dim=1, inputs=[sites, pending, signs], block_dim=32)
-        assert signs.numpy()[0] == 0
     """
     return wp.tile(_insphere_slow_cooperative(wp.untile(a), wp.untile(b), wp.untile(c), wp.untile(d), wp.untile(q)))
 
@@ -1714,7 +1484,7 @@ def insphere_weighted_approx(
 
 
 @wp.func
-def insphere_weighted_fast_filter(
+def _insphere_weighted_fast_filter(
     a: wp.vec3,
     b: wp.vec3,
     c: wp.vec3,
@@ -1729,26 +1499,13 @@ def insphere_weighted_fast_filter(
     """Return a certified sign, an uncertain status requesting expansion, or an invalid-input status.
 
     Both binary32 and binary64 operands are supported. Nonfinite sites or weights produce ``PredicateStatus.INVALID``.
-
-    .. testcode::
-
-        import warp.geometry as geo
-
-        a = wp.array([[0.0, 0.0, 0.0]], dtype=wp.vec3)
-        b = wp.vec3(1.0, 0.0, 0.0)
-        c = wp.vec3(0.0, 1.0, 0.0)
-        d = wp.vec3(0.0, 0.0, 1.0)
-        q = wp.vec3(0.25)
-        result = wp.map(geo.insphere_weighted_fast_filter, a, b, c, d, q, 0.0, 0.0, 0.0, 0.0, 0.0).numpy()
-        assert result["status"][0] == geo.PredicateStatus.CERTIFIED
-        assert result["sign"][0] == -1
     """
     return _insphere_weighted.fast_filter(_pack_insphere_weighted(a, b, c, d, q, wa, wb, wc, wd, wq))
 
 
-@_public_predicate
+@_nondifferentiable
 @wp.func
-def insphere_weighted_fast_filter(
+def _insphere_weighted_fast_filter(
     a: wp.vec3d,
     b: wp.vec3d,
     c: wp.vec3d,
@@ -1764,7 +1521,7 @@ def insphere_weighted_fast_filter(
 
 
 @wp.func
-def insphere_weighted_slow_expansion(
+def _insphere_weighted_slow_expansion(
     a: wp.vec3,
     b: wp.vec3,
     c: wp.vec3,
@@ -1782,25 +1539,13 @@ def insphere_weighted_slow_expansion(
 
     On CUDA, binary64 operands require ``block_dim <= 256`` and reserve extra
     stack memory. See :ref:`geometric_predicates_gpu_resources`.
-
-    .. testcode::
-
-        import warp.geometry as geo
-
-        a = wp.array([[0.0, 0.0, 0.0]], dtype=wp.vec3)
-        b = wp.vec3(1.0, 0.0, 0.0)
-        c = wp.vec3(0.0, 1.0, 0.0)
-        d = wp.vec3(0.0, 0.0, 1.0)
-        q = wp.vec3(0.25)
-        result = wp.map(geo.insphere_weighted_slow_expansion, a, b, c, d, q, 0.0, 0.0, 0.0, 0.0, 0.0).numpy()
-        assert result[0] == -1
     """
     return _insphere_weighted.slow(_pack_insphere_weighted(a, b, c, d, q, wa, wb, wc, wd, wq))
 
 
-@_public_predicate
+@_nondifferentiable
 @wp.func
-def insphere_weighted_slow_expansion(
+def _insphere_weighted_slow_expansion(
     a: wp.vec3d,
     b: wp.vec3d,
     c: wp.vec3d,
@@ -1848,9 +1593,9 @@ def _insphere_weighted_slow_cooperative(
     return _insphere_weighted_f64.slow_cooperative(_pack_insphere_weighted(a, b, c, d, q, wa, wb, wc, wd, wq))
 
 
-@_public_predicate
+@_nondifferentiable
 @wp.func
-def tile_insphere_weighted_slow_expansion(
+def _tile_insphere_weighted_slow_expansion(
     a: Any, b: Any, c: Any, d: Any, q: Any, wa: Any, wb: Any, wc: Any, wd: Any, wq: Any
 ):
     """Expand one determinant per tiled block and return a tile with its exact sign in every lane.
@@ -1884,34 +1629,6 @@ def tile_insphere_weighted_slow_expansion(
 
     Returns:
         A tile of ``int32`` values that holds the sign in every lane.
-
-    .. testcode::
-
-        import warp.geometry as geo
-
-        @wp.kernel(module="unique")
-        def resolve(sites: wp.array2d[wp.vec3], pending: wp.array[int], signs: wp.array[int]):
-            block, lane = wp.tid()
-            i = pending[block]
-            a = sites[i, 0]
-            b = sites[i, 1]
-            c = sites[i, 2]
-            d = sites[i, 3]
-            q = sites[i, 4]
-            zero = wp.tile(0.0)
-            one = wp.tile(1.0)
-            found = geo.tile_insphere_weighted_slow_expansion(
-                wp.tile(a), wp.tile(b), wp.tile(c), wp.tile(d), wp.tile(q), zero, zero, zero, zero, one
-            )
-            sign = wp.untile(found)
-            if lane == 0:
-                signs[i] = sign
-
-        sites = wp.array([[[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1], [1, 1, 1]]], dtype=wp.vec3)
-        pending = wp.array([0], dtype=int)
-        signs = wp.full(1, 2, dtype=int)
-        wp.launch_tiled(resolve, dim=1, inputs=[sites, pending, signs], block_dim=32)
-        assert signs.numpy()[0] == -1
     """
     return wp.tile(
         _insphere_weighted_slow_cooperative(

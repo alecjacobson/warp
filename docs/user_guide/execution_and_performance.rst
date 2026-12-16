@@ -16,7 +16,7 @@ Guides in this section
 * :doc:`Profiling <execution_and_performance/profiling>`: Measuring host and
   device work with Warp timers, NVTX, and NVIDIA profiling tools.
 * :doc:`execution_and_performance/geometric_predicates` covers scalar calls,
-  block cooperation, and batching uncertain queries for a second pass.
+  block cooperation, and their CUDA resource limits.
 * :doc:`Deterministic Execution <execution_and_performance/deterministic_execution>`:
   Reproducibility guarantees, limitations, and performance tradeoffs.
 * :doc:`Reducing Compilation and Startup Time <execution_and_performance/reducing_compilation_and_startup_time>`:

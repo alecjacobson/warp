@@ -37,22 +37,18 @@ unpacks into three variables. ``sign`` is the exact sign as an ``int32``.
 approximate determinant in the precision of the sites. Pass the flag as a
 constant: with a variable, the kernel compiles both paths. ``valid`` is ``False``
 when a site or weight is not finite. Use ``_approx`` for a differentiable
-determinant in the input precision, whose sign can be wrong near a tie. Only a
-certified ``_fast_filter`` result carries a usable sign. Retry uncertain cases
-with ``_slow_expansion`` on the original operands.
-The base call reports nonfinite sites and weights through ``valid``, and
-``_fast_filter`` reports them as ``PredicateStatus.INVALID``. Every other call
-returns an unspecified result for them.
+determinant in the input precision, whose sign can be wrong near a tie.
+The base call reports nonfinite sites and weights through ``valid``. Every
+other call returns an unspecified result for them.
 The ``tile_`` calls, such as :func:`tile_orient3d`, let the lanes of a tiled
 block share the work of the exact expansion. They take one tile per site and
 weight, made with :func:`warp.tile`, and return a tile of signs. Every lane
 supplies its own query, and a tile of ``bool`` values marks the padding lanes
-as inactive. With ``tile_*_slow_expansion``, all lanes supply the same query and
-receive the same exact sign. Exact calls accept either caller setting for
-``fast_math`` and ``fuse_fp``.
+as inactive. Exact calls accept either caller setting for ``fast_math`` and
+``fuse_fp``.
 
-Start with scalar calls. For guidance on when to try the tile calls or a
-separate retry pass, see :doc:`/user_guide/execution_and_performance/geometric_predicates`.
+Start with scalar calls. For guidance on when to try the tile calls, see
+:doc:`/user_guide/execution_and_performance/geometric_predicates`.
 That guide also covers the CUDA block size and stack memory limits of binary64 scalar calls.
 
 Usage:
@@ -106,45 +102,23 @@ from warp._src.geometry.intersect import intersect_tri_tri_self as intersect_tri
 from warp._src.geometry import super_fibonacci as super_fibonacci
 from warp._src.geometry import swept_volume_sdf as swept_volume_sdf
 
-from warp._src.geometry._predicate_math import (
-    PredicateFilterResult as PredicateFilterResult,
-    PredicateStatus as PredicateStatus,
-)
 from warp._src.geometry.predicates import (
     incircle as incircle,
     incircle_approx as incircle_approx,
-    incircle_fast_filter as incircle_fast_filter,
-    incircle_slow_expansion as incircle_slow_expansion,
     incircle_weighted as incircle_weighted,
     incircle_weighted_approx as incircle_weighted_approx,
-    incircle_weighted_fast_filter as incircle_weighted_fast_filter,
-    incircle_weighted_slow_expansion as incircle_weighted_slow_expansion,
     insphere as insphere,
     insphere_approx as insphere_approx,
-    insphere_fast_filter as insphere_fast_filter,
-    insphere_slow_expansion as insphere_slow_expansion,
     insphere_weighted as insphere_weighted,
     insphere_weighted_approx as insphere_weighted_approx,
-    insphere_weighted_fast_filter as insphere_weighted_fast_filter,
-    insphere_weighted_slow_expansion as insphere_weighted_slow_expansion,
     orient2d as orient2d,
     orient2d_approx as orient2d_approx,
-    orient2d_fast_filter as orient2d_fast_filter,
-    orient2d_slow_expansion as orient2d_slow_expansion,
     orient3d as orient3d,
     orient3d_approx as orient3d_approx,
-    orient3d_fast_filter as orient3d_fast_filter,
-    orient3d_slow_expansion as orient3d_slow_expansion,
     tile_incircle as tile_incircle,
-    tile_incircle_slow_expansion as tile_incircle_slow_expansion,
     tile_incircle_weighted as tile_incircle_weighted,
-    tile_incircle_weighted_slow_expansion as tile_incircle_weighted_slow_expansion,
     tile_insphere as tile_insphere,
-    tile_insphere_slow_expansion as tile_insphere_slow_expansion,
     tile_insphere_weighted as tile_insphere_weighted,
-    tile_insphere_weighted_slow_expansion as tile_insphere_weighted_slow_expansion,
     tile_orient2d as tile_orient2d,
-    tile_orient2d_slow_expansion as tile_orient2d_slow_expansion,
     tile_orient3d as tile_orient3d,
-    tile_orient3d_slow_expansion as tile_orient3d_slow_expansion,
 )

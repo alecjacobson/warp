@@ -23,7 +23,7 @@ class PredicateStatus(enum.IntEnum):
 class PredicateFilterResult:
     """Result of a geometric predicate filter.
 
-    ``status`` is an integer value from :class:`warp.geometry.PredicateStatus`.
+    ``status`` is an integer value from ``PredicateStatus``.
     When certified, ``sign`` is the exact sign, including zero for a tie.
     """
 
