@@ -124,6 +124,8 @@ winding = -sign
 signed_volume = -wp.float64(determinant) / wp.float64(6.0)
 ```
 
+The volume is usable only while the determinant fits the precision of the sites. An estimate that overflowed is infinite, and one that underflowed is zero while `sign` is not. A caller whose FP32 sites can produce such determinants widens them and calls the FP64 overload.
+
 Warp's Delaunay flipper illustrates the threshold case. Its existing `signed_area > area_epsilon` check uses area units. Preserve that calculation when migrating the strict incircle decision. If the area cutoff itself must be exact, compare the determinant with `2 * area_epsilon` using a filter and an exact comparison on uncertainty. Knowing the exact sign at zero cannot decide that comparison. [Flip criteria][flips]
 
 ### Unfused batch with a caller-owned retry queue

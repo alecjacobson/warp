@@ -118,6 +118,8 @@ def orient2d_approx(a: wp.vec2, b: wp.vec2, c: wp.vec2) -> wp.float32:
     """Return an approximate signed determinant in input precision. Its sign can be wrong near a tie.
 
     All sites must be finite and have the same precision (binary32 or binary64).
+    An intermediate product can overflow or underflow, so the result can be infinite or zero for finite
+    inputs whose determinant is representable. The estimate of the base call is not affected.
 
     .. testcode::
 
@@ -222,6 +224,9 @@ def tile_orient2d(a: Any, b: Any, c: Any, active: Any):
     exact expansion. All sites must be finite and have the same precision
     (binary32 or binary64). A zero sign marks a tie. The signs are
     nondifferentiable.
+
+    The call does not compile for a CUDA device while ``wp.config.llvm_cuda``
+    is enabled.
 
     Args:
         a: Tile holding each lane's first site of the triangle. Make the
@@ -356,6 +361,8 @@ def orient3d_approx(a: wp.vec3, b: wp.vec3, c: wp.vec3, d: wp.vec3) -> wp.float3
     """Return an approximate signed determinant in input precision. Its sign can be wrong near a tie.
 
     All sites must be finite and have the same precision (binary32 or binary64).
+    An intermediate product can overflow or underflow, so the result can be infinite or zero for finite
+    inputs whose determinant is representable. The estimate of the base call is not affected.
 
     .. testcode::
 
@@ -463,6 +470,9 @@ def tile_orient3d(a: Any, b: Any, c: Any, d: Any, active: Any):
     exact expansion. All sites must be finite and have the same precision
     (binary32 or binary64). A zero sign marks a tie. The signs are
     nondifferentiable.
+
+    The call does not compile for a CUDA device while ``wp.config.llvm_cuda``
+    is enabled.
 
     Args:
         a: Tile holding each lane's first site of the base triangle. Make
@@ -583,6 +593,8 @@ def incircle_approx(a: wp.vec2, b: wp.vec2, c: wp.vec2, q: wp.vec2) -> wp.float3
     """Return an approximate signed determinant in input precision. Its sign can be wrong near a tie.
 
     All sites must be finite and have the same precision (binary32 or binary64).
+    An intermediate product can overflow or underflow, so the result can be infinite or zero for finite
+    inputs whose determinant is representable. The estimate of the base call is not affected.
 
     .. testcode::
 
@@ -689,6 +701,9 @@ def tile_incircle(a: Any, b: Any, c: Any, q: Any, active: Any):
     exact expansion. All sites must be finite and have the same precision
     (binary32 or binary64). A zero sign marks a tie. The signs are
     nondifferentiable.
+
+    The call does not compile for a CUDA device while ``wp.config.llvm_cuda``
+    is enabled.
 
     Args:
         a: Tile holding each lane's first site on the circle. Make the tiles
@@ -840,6 +855,8 @@ def incircle_weighted_approx(
     """Return an approximate signed determinant in input precision. Its sign can be wrong near a tie.
 
     All sites and squared-distance weights must be finite and have the same precision (binary32 or binary64).
+    An intermediate product can overflow or underflow, so the result can be infinite or zero for finite
+    inputs whose determinant is representable. The estimate of the base call is not affected.
 
     .. testcode::
 
@@ -1003,6 +1020,9 @@ def tile_incircle_weighted(a: Any, b: Any, c: Any, q: Any, wa: Any, wb: Any, wc:
     and have the same precision (binary32 or binary64). A zero sign marks a
     tie. The signs are nondifferentiable.
 
+    The call does not compile for a CUDA device while ``wp.config.llvm_cuda``
+    is enabled.
+
     Args:
         a: Tile holding each lane's first site defining the power circle.
             Make the tiles with :func:`warp.tile`, with or without
@@ -1144,6 +1164,8 @@ def insphere_approx(a: wp.vec3, b: wp.vec3, c: wp.vec3, d: wp.vec3, q: wp.vec3) 
     """Return an approximate signed determinant in input precision. Its sign can be wrong near a tie.
 
     All sites must be finite and have the same precision (binary32 or binary64).
+    An intermediate product can overflow or underflow, so the result can be infinite or zero for finite
+    inputs whose determinant is representable. The estimate of the base call is not affected.
 
     .. testcode::
 
@@ -1255,6 +1277,9 @@ def tile_insphere(a: Any, b: Any, c: Any, d: Any, q: Any, active: Any):
     exact expansion. All sites must be finite and have the same precision
     (binary32 or binary64). A zero sign marks a tie. The signs are
     nondifferentiable.
+
+    The call does not compile for a CUDA device while ``wp.config.llvm_cuda``
+    is enabled.
 
     Args:
         a: Tile holding each lane's first site on the sphere. Make the tiles
@@ -1450,6 +1475,8 @@ def insphere_weighted_approx(
     """Return an approximate signed determinant in input precision. Its sign can be wrong near a tie.
 
     All sites and squared-distance weights must be finite and have the same precision (binary32 or binary64).
+    An intermediate product can overflow or underflow, so the result can be infinite or zero for finite
+    inputs whose determinant is representable. The estimate of the base call is not affected.
 
     .. testcode::
 
@@ -1693,6 +1720,9 @@ def tile_insphere_weighted(
     exact expansion. All sites and squared-distance weights must be finite
     and have the same precision (binary32 or binary64). A zero sign marks a
     tie. The signs are nondifferentiable.
+
+    The call does not compile for a CUDA device while ``wp.config.llvm_cuda``
+    is enabled.
 
     Args:
         a: Tile holding each lane's first site defining the power sphere.

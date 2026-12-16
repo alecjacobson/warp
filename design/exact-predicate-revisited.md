@@ -3,9 +3,19 @@
 
 # Replaying Shewchuk Revisited in Warp
 
-Shewchuk Revisited supplies binary64 inputs for `orient2d`, `orient3d`, `incircle` and `insphere`. Its exact integer determinant gives a per-call oracle, including exact zero. A Warp experiment reads the original operands and replays each predicate's calls in order, preserving duplicates. The normal Warp test suite also includes two self-contained cancellation cases per overload, in opposite point orders. [Pinned upstream tree][upstream] · [Warp replay](https://github.com/alecjacobson/warp/blob/9a90af93c8c4f032dcaa93a880f384a4f1f5dfc3/tools/experiments/revisited/replay.py) · [Unit tests](../warp/tests/geometry/test_predicates.py)
+**Status**: Implemented. This record supplements [Exact geometric predicates in Warp](exact-geometric-predicates.md).
 
-## Which inputs are worth borrowing?
+**Issue**: [GH-2524](https://github.com/NVIDIA/warp/issues/2524)
+
+## Motivation
+
+The exact predicates need inputs that reach every stage of the sign computation, an oracle for each call, and an independent implementation to time against. Shewchuk Revisited supplies binary64 inputs for `orient2d`, `orient3d`, `incircle` and `insphere`. Its exact integer determinant gives a per-call oracle, including exact zero. A Warp experiment reads the original operands and replays each predicate's calls in order, preserving duplicates. The normal Warp test suite also includes two self-contained cancellation cases per overload, in opposite point orders. [Pinned upstream tree][upstream] · [Warp replay](https://github.com/alecjacobson/warp/blob/9a90af93c8c4f032dcaa93a880f384a4f1f5dfc3/tools/experiments/revisited/replay.py) · [Unit tests](../warp/tests/geometry/test_predicates.py)
+
+## Design
+
+The replay stays outside the Warp test suite, which borrows only a few self-contained cases from it. The sections below say which upstream inputs were taken, how each Warp call form was checked against the upstream oracle, and how the original call streams were timed.
+
+### Which inputs are worth borrowing?
 
 | Upstream source | What it adds to Warp |
 | --- | --- |
@@ -17,7 +27,7 @@ Shewchuk Revisited supplies binary64 inputs for `orient2d`, `orient3d`, `incircl
 
 The experiment reads or builds against a checkout at `aad6d927f96e3ce6d57184bf7f771096170da927`. That revision has a public-domain notice in the 1996 reference and lacks a repository-wide license file. The generators and fixtures stay in the upstream checkout. Only Warp's adapter, self-contained test constructions and measurements are stored here. [Reference notice][notice] · [Upstream tree][upstream]
 
-## Correctness
+### Correctness
 
 For binary64, the replay reads Revisited's big-integer oracle sign on exported rows. For saved fuzz seeds it evaluates Warp's independent Python rational determinant. For binary32, it rounds the operands first, then computes a fresh rational sign. A row with any nonfinite coordinate goes through the public filter's `INVALID` contract. The replay checks the sign of every certified case and exercises scalar, embedded cooperative, split with scalar retries, and split with cooperative retries on every finite row. [Revisited oracle][oracle] · [Warp rational oracle](../warp/tests/geometry/_predicate_reference.py)
 
@@ -34,7 +44,7 @@ The full quick tier contains 273,444 exact zeros. As a negative control, the pub
 
 The optional weighted replay sets each power weight to the site's stored x coordinate. Subtracting the x column from the lift leaves the determinant unchanged, so both lifted predicates have a known weighted answer even at exact ties. This extends the upstream cases to nonuniform weights. In the seeds, fixed cases and 128-case generator sample, all 5,992 finite binary64 and 4,777 finite binary32 weighted signs passed on both devices. Independent power weights and one-ulp weight perturbations remain covered by Warp's [weighted tests and application timings](exact-predicate-timings.md#weighted-power-circle-result).
 
-## Timing the original call streams
+### Timing the original call streams
 
 Warp ran 60,069 binary64 rows per device from five synthetic workloads and ten Delaunay triangulations, including a separate 1,024-call prefix per predicate from the sphere triangulation. Of those rows, 55,973 also had finite FP32 projections. The other 4,096 came from the shifted wide-sliver workload. The [measurement CSV](https://github.com/alecjacobson/warp/blob/9a90af93c8c4f032dcaa93a880f384a4f1f5dfc3/design/exact-predicate-revisited.csv) gives all four schedules for both precisions on CPU and CUDA, source-operand hashes and paired scalar/split-cooperative ratios. Empty timings indicate zero finite calls.
 
@@ -55,7 +65,7 @@ The integer-grid filter certified all 256 cospherical ties. All 8,656 rounded-sp
 
 Each device used the same contiguous stored operands and default Warp caller flags. Timings are medians of 11 paired rounds on warmed kernels and resident data, with host synchronization after every schedule. They include queue reset, filtering, retries and scatter. Generation, oracle evaluation, transfers and mesh construction precede timing. CUDA used graph replay with 32 lanes on the RTX PRO 6000 Blackwell Server Edition MIG 1g.24gb and NVRTC 13.2. CPU used one pinned AMD EPYC 9B45 core and a tile width of one. The four-core cgroup recorded zero throttled time during the timed runs. The exporter was built with GCC 11.4. These timings measure Warp schedules on Revisited's inputs. [Timing harness](https://github.com/alecjacobson/warp/blob/9a90af93c8c4f032dcaa93a880f384a4f1f5dfc3/tools/experiments/benchmark_predicates.py)
 
-## Reproduction
+### Reproduction
 
 The benchmark harnesses and measurement CSVs are not part of the Warp repository. They are kept on the development branch at [alecjacobson/warp@9a90af93c](https://github.com/alecjacobson/warp/tree/9a90af93c8c4f032dcaa93a880f384a4f1f5dfc3/tools/experiments), and the `tools.experiments` commands below run from a checkout of that commit. Set `run_dir` to an empty directory. The exporter uses the upstream generator, stage classifier and triangulator directly. Building it requires CMake and a C++20 compiler. The upstream `differential` executable already exports its correctness corpus.
 

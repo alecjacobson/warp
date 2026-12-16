@@ -37,15 +37,19 @@ unpacks into three variables. ``sign`` is the exact sign as an ``int32``.
 approximate determinant in the precision of the sites. Pass the flag as a
 constant: with a variable, the kernel compiles both paths. ``valid`` is ``False``
 when a site or weight is not finite. Use ``_approx`` for a differentiable
-determinant in the input precision, whose sign can be wrong near a tie.
+determinant in the input precision, whose sign can be wrong near a tie. An
+intermediate product of ``_approx`` can also overflow or underflow, so its
+result can be infinite or zero for finite inputs whose determinant is
+representable.
 The base call reports nonfinite sites and weights through ``valid``. Every
 other call returns an unspecified result for them.
 The ``tile_`` calls, such as :func:`tile_orient3d`, let the lanes of a tiled
 block share the work of the exact expansion. They take one tile per site and
 weight, made with :func:`warp.tile`, and return a tile of signs. Every lane
 supplies its own query, and a tile of ``bool`` values marks the padding lanes
-as inactive. Exact calls accept either caller setting for ``fast_math`` and
-``fuse_fp``.
+as inactive. The ``tile_`` calls do not compile for a CUDA device while
+``wp.config.llvm_cuda`` is enabled. Exact calls accept either caller setting
+for ``fast_math`` and ``fuse_fp``.
 
 Start with scalar calls. For guidance on when to try the tile calls, see
 :doc:`/user_guide/execution_and_performance/geometric_predicates`.
