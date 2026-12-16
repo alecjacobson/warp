@@ -9792,7 +9792,8 @@ def get_type_code(arg_type) -> str:
     elif isinstance(arg_type, warp._src.codegen.Struct):
         return arg_type.native_name
     elif isinstance(arg_type, tile):
-        shape_string = "?" if arg_type.shape is Any else "".join(str(num) for num in arg_type.shape)
+        # Separate the dimensions so that shapes such as (1, 11) and (11, 1) get different codes.
+        shape_string = "?" if arg_type.shape is Any else "x".join(str(num) for num in arg_type.shape)
         storage = "s" if arg_type.storage == "shared" else "r"
         dtype_code = "?" if arg_type.dtype is Any else get_type_code(arg_type.dtype)
         return f"t{storage}{shape_string}{dtype_code}"

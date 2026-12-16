@@ -28,6 +28,21 @@ def test_generic_adder():
 
 
 @wp.func
+def generic_affine(x: Any, scale: float = 2.0, offset: Any = 0.0):
+    return x * scale + offset
+
+
+@wp.kernel
+def test_generic_func_keyword_arguments():
+    """Instantiate a generic function from calls that pass arguments by keyword."""
+    wp.expect_eq(generic_affine(x=3.0), 6.0)
+    # A keyword argument after a parameter that keeps its default
+    wp.expect_eq(generic_affine(3.0, offset=1.0), 7.0)
+    v = wp.vec3(1.0, 2.0, 3.0)
+    wp.expect_eq(generic_affine(offset=wp.vec3(1.0), scale=3.0, x=v), wp.vec3(4.0, 7.0, 10.0))
+
+
+@wp.func
 def eager_generic_norm(x: Any):
     return wp.length(x)
 
@@ -692,6 +707,13 @@ devices = get_test_devices()
 
 add_kernel_test(TestGenerics, name="test_generic_adder", kernel=test_generic_adder, dim=1, devices=devices)
 add_kernel_test(TestGenerics, name="test_specialized_func", kernel=test_specialized_func, dim=1, devices=devices)
+add_kernel_test(
+    TestGenerics,
+    name="test_generic_func_keyword_arguments",
+    kernel=test_generic_func_keyword_arguments,
+    dim=1,
+    devices=devices,
+)
 
 add_function_test(
     TestGenerics,
