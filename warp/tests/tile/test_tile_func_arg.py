@@ -454,6 +454,28 @@ def untile_lane(t: Any):
     return wp.untile(t)
 
 
+@wp.func
+def tile_orientation_code(t: wp.tile[float, 1, 11]):
+    """Return 1 for a row tile."""
+    return 1
+
+
+@wp.func
+def tile_orientation_code(t: wp.tile[float, 11, 1]):
+    return 2
+
+
+@wp.func
+def double_any_shape(t: wp.tile[float]):
+    """Multiply every element of a float tile of any shape by 2."""
+    return t * 2.0
+
+
+@wp.func_replay(double_any_shape)
+def replay_double_any_shape(t: wp.tile[float, TILE_M]):
+    return t * 2.0
+
+
 def test_generic_func_two_tile_shapes(test, device):
     """Call one generic function with tiles of two shapes in one kernel."""
 
@@ -517,6 +539,63 @@ def test_generic_func_keyword_tile_shape(test, device):
     np.testing.assert_allclose(out.numpy(), [32.0])
 
 
+def test_generic_func_list_and_tuple_tile_shape(test, device):
+    """Call a generic function with one tile shape written as a list and as a tuple."""
+
+    @wp.func
+    def scale_local_tile(t: Any, scale: float):
+        return t * scale
+
+    # The factory annotation is what carries a shape written as a list.
+    @wp.func
+    def sum_both(t: wp.tile(dtype=float, shape=[TILE_M])):
+        ones = wp.tile_ones(dtype=float, shape=TILE_M)
+        return wp.tile_sum(scale_local_tile(t, 2.0)) + wp.tile_sum(scale_local_tile(ones, 3.0))
+
+    @wp.kernel(enable_backward=False, module="unique")
+    def compute(out: wp.array[float]):
+        t = wp.tile_ones(dtype=float, shape=TILE_M)
+        wp.tile_store(out, sum_both(t))
+
+    out = wp.zeros(1, dtype=float, device=device)
+    wp.launch_tiled(compute, dim=[1], outputs=[out], block_dim=BLOCK_DIM, device=device)
+
+    np.testing.assert_allclose(out.numpy(), [5.0 * TILE_M])
+
+
+def test_declared_tile_overloads_by_shape(test, device):
+    """Resolve declared overloads that differ only in the order of their tile dimensions."""
+
+    @wp.kernel(enable_backward=False, module="unique")
+    def compute(out: wp.array[int]):
+        out[0] = tile_orientation_code(wp.tile_ones(dtype=float, shape=(1, 11)))
+        out[1] = tile_orientation_code(wp.tile_ones(dtype=float, shape=(11, 1)))
+
+    out = wp.zeros(2, dtype=int, device=device)
+    wp.launch_tiled(compute, dim=[1], outputs=[out], block_dim=BLOCK_DIM, device=device)
+
+    assert_np_equal(out.numpy(), np.array([1, 2]))
+
+
+def test_func_replay_concrete_tile_shape(test, device):
+    """Differentiate through a function whose replay is registered for one tile shape."""
+
+    @wp.kernel(module="unique")
+    def compute(x: wp.array[float], out: wp.array[float]):
+        doubled = double_any_shape(wp.tile_load(x, shape=TILE_M))
+        wp.tile_store(out, wp.tile_sum(doubled * doubled))
+
+    x = wp.array(np.ones(TILE_M, dtype=np.float32), requires_grad=True, device=device)
+    out = wp.zeros(1, dtype=float, requires_grad=True, device=device)
+
+    with wp.Tape() as tape:
+        wp.launch_tiled(compute, dim=[1], inputs=[x], outputs=[out], block_dim=BLOCK_DIM, device=device)
+    tape.backward(loss=out)
+
+    np.testing.assert_allclose(out.numpy(), [4.0 * TILE_M])
+    np.testing.assert_allclose(x.grad.numpy(), np.full(TILE_M, 8.0))
+
+
 def test_generic_func_two_block_widths(test, device):
     """Launch a kernel that untiles inside a generic function at two block widths."""
 
@@ -577,6 +656,18 @@ add_function_test(
 )
 add_function_test(
     TestTileFuncArg, "test_generic_func_keyword_tile_shape", test_generic_func_keyword_tile_shape, devices=devices
+)
+add_function_test(
+    TestTileFuncArg,
+    "test_generic_func_list_and_tuple_tile_shape",
+    test_generic_func_list_and_tuple_tile_shape,
+    devices=devices,
+)
+add_function_test(
+    TestTileFuncArg, "test_declared_tile_overloads_by_shape", test_declared_tile_overloads_by_shape, devices=devices
+)
+add_function_test(
+    TestTileFuncArg, "test_func_replay_concrete_tile_shape", test_func_replay_concrete_tile_shape, devices=devices
 )
 # A CPU launch has one lane per block by default, so its block width does not vary.
 add_function_test(
