@@ -629,10 +629,15 @@ class Function:
                         return f
             return None
 
-        for allow_erasure in (False, True):
-            for f in self.user_overloads.values():
-                if warp._src.codegen.func_match_args(f, arg_types, kwarg_types, allow_erasure=allow_erasure):
-                    return f
+        # Prefer an overload whose tile parameters have the shapes of the arguments.
+        # A declared overload also accepts a tile of another shape, in the second round.
+        for exact_tile_shapes in (True, False):
+            for allow_erasure in (False, True):
+                for f in self.user_overloads.values():
+                    if warp._src.codegen.func_match_args(
+                        f, arg_types, kwarg_types, allow_erasure=allow_erasure, exact_tile_shapes=exact_tile_shapes
+                    ):
+                        return f
 
         for f in self.user_templates.values():
             if not warp._src.codegen.func_match_args(f, arg_types, kwarg_types):
@@ -1869,6 +1874,8 @@ def func_replay(forward_fn):
         f.custom_replay_func = Function(
             replay_fn,
             key=f"replay_{f.key}",
+            # calls are emitted as the forward function's native name with this prefix
+            native_func=f"replay_{f.native_func}",
             namespace=f.namespace,
             input_types=f.input_types,
             value_func=f.value_func,
