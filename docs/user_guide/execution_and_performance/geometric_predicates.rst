@@ -38,6 +38,11 @@ retry count the cheaper :func:`orient2d` took 10 and 11 µs respectively.
 See the :github:`per-predicate timings <design/exact-predicate-timings.md#warp-scalar-embedded-cooperative-and-two-pass-batches>`
 and :github:`Delaunay replay timings <design/exact-predicate-revisited.md#timing-the-original-call-streams>`.
 
+The tile calls need Warp's default CUDA compiler. While
+``wp.config.llvm_cuda`` is enabled, a kernel that calls ``tile_*`` fails to
+compile for a CUDA device with ``use of undeclared identifier
+'__shfl_up_sync'``. Use the scalar calls with that compiler.
+
 When predicate time matters, compare the scalar call with the tile call in
 your own kernel. Keep the device, stored precision, query order and typical
 batch size the same. Count uncertain queries per block and time the complete

@@ -3,6 +3,18 @@
 
 # Exact predicate timing refresh, December 4, 2026
 
+**Status**: Implemented. This record supplements [Exact geometric predicates in Warp](exact-geometric-predicates.md).
+
+**Issue**: [GH-2524](https://github.com/NVIDIA/warp/issues/2524)
+
+## Motivation
+
+The design document accumulated timings from several implementation stages, toolkits and input sets. This refresh measures one implementation with one method, so that the schedules, precisions, devices and alternatives can be compared with each other.
+
+## Design
+
+Every table reports one complete operation, including its fallback, and [Method and reproduction](#method-and-reproduction) gives the hardware, the caller options and how the outputs were checked.
+
 This run uses the [weighted-circle implementation at `d3c9e59c2`](https://github.com/alecjacobson/warp/commit/d3c9e59c2a9204327cd5662449047937986f4f02). Times cover the completed operation, including its fallback. The [measurement CSV](https://github.com/alecjacobson/warp/blob/9a90af93c8c4f032dcaa93a880f384a4f1f5dfc3/design/exact-predicate-timings.csv) gives absolute times, paired ratios and bootstrap intervals for individual runs. Its ratios always divide the variant time by the named reference time. The [design](exact-geometric-predicates.md#which-other-scalar-signs-benefit-from-an-exponent-test) gives the error bounds and the public API.
 
 ## Weighted power-circle result
