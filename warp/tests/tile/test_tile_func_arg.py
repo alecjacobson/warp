@@ -563,6 +563,25 @@ def test_generic_func_list_and_tuple_tile_shape(test, device):
     np.testing.assert_allclose(out.numpy(), [5.0 * TILE_M])
 
 
+def test_generic_func_tuple_of_tiles_two_shapes(test, device):
+    """Call one generic function with tuples that hold tiles of two shapes."""
+
+    @wp.func
+    def double_first(pair: Any):
+        return pair[0] + pair[0]
+
+    @wp.kernel(enable_backward=False, module="unique")
+    def compute(out: wp.array[float]):
+        short = wp.tile_ones(dtype=float, shape=4)
+        long = wp.tile_ones(dtype=float, shape=8)
+        wp.tile_store(out, wp.tile_sum(double_first((short, 1.0))) + wp.tile_sum(double_first((long, 1.0))))
+
+    out = wp.zeros(1, dtype=float, device=device)
+    wp.launch_tiled(compute, dim=[1], outputs=[out], block_dim=BLOCK_DIM, device=device)
+
+    np.testing.assert_allclose(out.numpy(), [24.0])
+
+
 def test_declared_tile_overloads_by_shape(test, device):
     """Resolve declared overloads that differ only in the order of their tile dimensions."""
 
@@ -661,6 +680,12 @@ add_function_test(
     TestTileFuncArg,
     "test_generic_func_list_and_tuple_tile_shape",
     test_generic_func_list_and_tuple_tile_shape,
+    devices=devices,
+)
+add_function_test(
+    TestTileFuncArg,
+    "test_generic_func_tuple_of_tiles_two_shapes",
+    test_generic_func_tuple_of_tiles_two_shapes,
     devices=devices,
 )
 add_function_test(
