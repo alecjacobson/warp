@@ -1384,6 +1384,29 @@ def func_match_args(func, arg_types, kwarg_types, allow_erasure=False, exact_til
     return _match_bound_arg_types(func, tuple(bound_arg_types.arguments.values()), allow_erasure, exact_tile_shapes)
 
 
+def _tuple_member_types(t):
+    if is_tuple(t):
+        return t.types
+    if get_origin(t) is tuple:
+        return get_args(t)
+    return ()
+
+
+def _tile_shapes_equal(param_type, arg_type):
+    """Return whether the tiles of an argument type have the shapes of the tiles of a parameter type.
+
+    Tiles are compared directly and as members of tuples. Types without tiles compare as equal.
+    """
+    if is_tile(param_type) and is_tile(arg_type):
+        # a shape may be written as a list or as a tuple
+        return tuple(param_type.shape) == tuple(arg_type.shape)
+
+    return all(
+        _tile_shapes_equal(p, a)
+        for p, a in zip(_tuple_member_types(param_type), _tuple_member_types(arg_type), strict=False)
+    )
+
+
 def _match_bound_arg_types(func, bound_arg_types, allow_erasure, exact_tile_shapes=False):
     # An instantiation of a generic function is built for the shape of each tile
     # argument, which the comparison of tile types does not include. A declared
@@ -1424,13 +1447,7 @@ def _match_bound_arg_types(func, bound_arg_types, allow_erasure, exact_tile_shap
             ) and types_equal_generic(param_type.dtype, bound_arg_type_stripped.dtype, match_generic=True):
                 continue
 
-        if (
-            match_tile_shapes
-            and is_tile(param_type)
-            and is_tile(bound_arg_type_stripped)
-            # a shape may be written as a list or as a tuple
-            and tuple(param_type.shape) != tuple(bound_arg_type_stripped.shape)
-        ):
+        if match_tile_shapes and not _tile_shapes_equal(param_type, bound_arg_type_stripped):
             return False
 
         # check arg type matches input variable type
