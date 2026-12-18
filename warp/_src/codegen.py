@@ -1326,7 +1326,7 @@ def _plain_parameter_count(signature: inspect.Signature) -> int | None:
     return None
 
 
-def func_match_args(func, arg_types, kwarg_types, allow_erasure=False, exact_tile_shapes=False):
+def func_match_args(func, arg_types, kwarg_types, allow_erasure=False, tile_shape_mismatches=None):
     signature = func.signature
     if type(arg_types) is tuple and kwarg_types == {} and func.defaults == {}:
         # binding positional arguments to such parameters succeeds exactly when the counts are equal,
@@ -1336,7 +1336,7 @@ def func_match_args(func, arg_types, kwarg_types, allow_erasure=False, exact_til
             count = func._plain_parameter_count = (signature, _plain_parameter_count(signature))
         if count[1] is not None:
             return len(arg_types) == count[1] and _match_bound_arg_types(
-                func, arg_types, allow_erasure, exact_tile_shapes
+                func, arg_types, allow_erasure, tile_shape_mismatches
             )
 
     try:
@@ -1355,39 +1355,13 @@ def func_match_args(func, arg_types, kwarg_types, allow_erasure=False, exact_til
         if k not in bound_arg_types.arguments
     }
     apply_defaults(bound_arg_types, default_arg_types)
-    return _match_bound_arg_types(func, tuple(bound_arg_types.arguments.values()), allow_erasure, exact_tile_shapes)
+    return _match_bound_arg_types(func, tuple(bound_arg_types.arguments.values()), allow_erasure, tile_shape_mismatches)
 
 
-def _tuple_member_types(t):
-    if is_tuple(t):
-        return t.types
-    if get_origin(t) is tuple:
-        return get_args(t)
-    return ()
-
-
-def _tile_shapes_equal(param_type, arg_type):
-    """Return whether the tiles of an argument type have the shapes of the tiles of a parameter type.
-
-    Tiles are compared directly and as members of tuples. Types without tiles compare as equal.
-    """
-    if is_tile(param_type) and is_tile(arg_type):
-        # a shape may be written as a list or as a tuple
-        return tuple(param_type.shape) == tuple(arg_type.shape)
-
-    return all(
-        _tile_shapes_equal(p, a)
-        for p, a in zip(_tuple_member_types(param_type), _tuple_member_types(arg_type), strict=False)
-    )
-
-
-def _match_bound_arg_types(func, bound_arg_types, allow_erasure, exact_tile_shapes=False):
-    # An instantiation of a generic function is built for the shape of each tile
-    # argument, which the comparison of tile types does not include. A declared
-    # overload accepts a tile of any shape unless the caller asks for exact shapes.
-    match_tile_shapes = exact_tile_shapes or func.generic_parent is not None
-
+def _match_bound_arg_types(func, bound_arg_types, allow_erasure, tile_shape_mismatches=None):
     # Check the given argument types against the ones defined on the function.
+    # Tiles match whatever their shapes. A caller that tells shapes apart passes
+    # a list, which receives an entry for each tile argument of another shape.
     for bound_arg_type, func_arg_type in zip(bound_arg_types, func.input_types.values(), strict=True):
         # Let the `value_func` callback infer the type.
         if bound_arg_type is None:
@@ -1422,11 +1396,8 @@ def _match_bound_arg_types(func, bound_arg_types, allow_erasure, exact_tile_shap
         ):
             continue
 
-        if match_tile_shapes and not _tile_shapes_equal(param_type, bound_arg_type_stripped):
-            return False
-
         # check arg type matches input variable type
-        if not types_equal_generic(param_type, bound_arg_type_stripped):
+        if not types_equal_generic(param_type, bound_arg_type_stripped, tile_shape_mismatches=tile_shape_mismatches):
             # A concrete query-kind argument may bind to a parameter annotated with
             # its erased parent, but only on the second resolution pass
             # (allow_erasure) so exact overloads always win over parent-typed ones.

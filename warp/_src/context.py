@@ -629,15 +629,27 @@ class Function:
                         return f
             return None
 
-        # Prefer an overload whose tile parameters have the shapes of the arguments.
-        # A declared overload also accepts a tile of another shape, in the second round.
-        for exact_tile_shapes in (True, False):
-            for allow_erasure in (False, True):
-                for f in self.user_overloads.values():
-                    if warp._src.codegen.func_match_args(
-                        f, arg_types, kwarg_types, allow_erasure=allow_erasure, exact_tile_shapes=exact_tile_shapes
-                    ):
-                        return f
+        # Within each of the two passes, an overload whose tile parameters have the shapes
+        # of the arguments wins. A declared overload also accepts tiles of other shapes, so
+        # the first such overload is the fallback of its pass. An instantiation of a generic
+        # function is built for the shapes it was made with and accepts no others.
+        shape_mismatches = []
+        for allow_erasure in (False, True):
+            fallback = None
+            for f in self.user_overloads.values():
+                if not warp._src.codegen.func_match_args(
+                    f, arg_types, kwarg_types, allow_erasure=allow_erasure, tile_shape_mismatches=shape_mismatches
+                ):
+                    # an argument of another type can come after a tile of another shape
+                    shape_mismatches.clear()
+                    continue
+                if not shape_mismatches:
+                    return f
+                shape_mismatches.clear()
+                if fallback is None and f.generic_parent is None:
+                    fallback = f
+            if fallback is not None:
+                return fallback
 
         for f in self.user_templates.values():
             if not warp._src.codegen.func_match_args(f, arg_types, kwarg_types):
