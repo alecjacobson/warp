@@ -33,7 +33,9 @@ reads its own result from a tile with :func:`warp.untile`. Padded lanes particip
 finite dummy operands and ``False`` in the ``active`` tile. All lanes help
 resolve one uncertain query at a time. This favors expensive retries scattered
 across blocks. When retries cluster, each affected block must finish several
-queries before any lane can continue the caller's work.
+queries before any lane can continue the caller's work. With ``estimate=True``
+the block also waits while the lane that owns a retry converts its result, so
+clustered retries cost more than they do for the signs alone.
 
 For example, on a Blackwell GPU, 8,192 FP32 :func:`insphere` calls with 82
 scattered retries took 312 µs scalar and 139 µs with a tile call. At the same
@@ -73,5 +75,6 @@ For binary64 operands this limits a launch in two ways:
   binary64 scalar calls need 1.4 to 8 KB, and binary32 calls about 1 KB or less.
 
 If either limit matters, use ``tile_*``, which keeps the digits in
-block-shared memory and stays below 1 KB of stack per thread. Use
+block-shared memory and stays below 1 KB of stack per thread, with or
+without ``estimate=True``. Use
 :func:`warp.get_cuda_kernel_properties` to read both values for your own kernel.
