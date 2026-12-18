@@ -720,7 +720,11 @@ def _make_operations(name, dim, lifted, weighted=False, dtype=wp.float32):
             offset, product = term(points, wp.min(index, wp.static(num_terms - 1)))
             for j in range(wp.static(product_digits)):
                 wp.tile_scatter_add(acc, offset + j, product[j], index < wp.static(num_terms))
-        return expansion_sign(acc)
+        completed = expansion_sign(acc)
+        # An empty update that only synchronizes the block: every lane has read the shared
+        # digits before any lane returns and the block's shared memory is reused.
+        wp.tile_scatter_add(acc, 0, wp.int64(0), False)
+        return completed
 
     @wp.func(name=f"_{name}_expand_cooperative_estimate")
     def expand_cooperative_estimate(points: Points, lane: int, wanted: bool):
@@ -735,6 +739,8 @@ def _make_operations(name, dim, lifted, weighted=False, dtype=wp.float32):
         value = dtype(0.0)
         if wanted:
             answer, value = shared_estimate(acc)
+        # As in expand_cooperative(), wait for the lane that reads the shared digits.
+        wp.tile_scatter_add(acc, 0, wp.int64(0), False)
         return answer, value
 
     @wp.func(name=f"_{name}_slow_cooperative")

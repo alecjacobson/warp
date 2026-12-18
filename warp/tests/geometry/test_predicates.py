@@ -11,7 +11,7 @@ import warp.geometry as geo
 from warp._src.geometry import predicates as _predicates
 from warp._src.geometry._predicate_math import PredicateStatus
 from warp.tests.geometry._predicate_reference import rational_determinant
-from warp.tests.unittest_utils import add_function_test, get_test_devices
+from warp.tests.unittest_utils import add_function_test, get_cpu_test_devices, get_test_devices
 
 
 def _cases(dim, lifted, weighted, dtype=np.float32):
@@ -444,6 +444,109 @@ def _check_tile_slow_expansion(test, device, predicate, dim, lifted, weighted, d
     np.testing.assert_array_equal(signs.numpy(), np.repeat(np.asarray(expected)[:, None], width, axis=1))
 
 
+def _check_tile_blocks(test, device, predicate, dim, lifted, weighted, dtype):
+    """Check that the tile calls serve many retries in each 32-lane block."""
+    count = dim + 1 + lifted
+    Points = wp.types.matrix((count, dim), dtype)
+    Weights = wp.types.vector(count, dtype)
+    scalar = getattr(geo, predicate)
+    tiled = getattr(geo, "tile_" + predicate)
+
+    # Without contraction the tile estimate is the scalar estimate, bit for bit.
+    @wp.kernel(module="unique", enable_backward=False, module_options={"fast_math": False, "fuse_fp": False})
+    def evaluate(
+        sites: wp.array[Points], weights: wp.array[Weights], results: wp.array2d[int], values: wp.array2d[dtype]
+    ):
+        block, lane = wp.tid()
+        i = block * wp.block_dim() + lane
+        p = sites[i]
+        w = weights[i]
+        mask = wp.tile(True)
+        p0 = p[0]
+        p1 = p[1]
+        p2 = p[2]
+        w0 = w[0]
+        w1 = w[1]
+        w2 = w[2]
+        t0 = wp.tile(p0)
+        t1 = wp.tile(p1)
+        t2 = wp.tile(p2)
+        u0 = wp.tile(w0)
+        u1 = wp.tile(w1)
+        u2 = wp.tile(w2)
+        if wp.static(count == 3):
+            sign, estimate, valid = scalar(p0, p1, p2, True)
+            signs_tile, unrequested_tile, valid_tile = tiled(t0, t1, t2, mask)
+            estimated_tile, estimates_tile, estimate_valid_tile = tiled(t0, t1, t2, mask, True)
+        if wp.static(count >= 4):
+            p3 = p[3]
+            w3 = w[3]
+            t3 = wp.tile(p3)
+            u3 = wp.tile(w3)
+        if wp.static(count == 4 and not weighted):
+            sign, estimate, valid = scalar(p0, p1, p2, p3, True)
+            signs_tile, unrequested_tile, valid_tile = tiled(t0, t1, t2, t3, mask)
+            estimated_tile, estimates_tile, estimate_valid_tile = tiled(t0, t1, t2, t3, mask, True)
+        if wp.static(count == 4 and weighted):
+            sign, estimate, valid = scalar(p0, p1, p2, p3, w0, w1, w2, w3, True)
+            signs_tile, unrequested_tile, valid_tile = tiled(t0, t1, t2, t3, u0, u1, u2, u3, mask)
+            estimated_tile, estimates_tile, estimate_valid_tile = tiled(t0, t1, t2, t3, u0, u1, u2, u3, mask, True)
+        if wp.static(count == 5):
+            p4 = p[4]
+            w4 = w[4]
+            t4 = wp.tile(p4)
+            u4 = wp.tile(w4)
+        if wp.static(count == 5 and not weighted):
+            sign, estimate, valid = scalar(p0, p1, p2, p3, p4, True)
+            signs_tile, unrequested_tile, valid_tile = tiled(t0, t1, t2, t3, t4, mask)
+            estimated_tile, estimates_tile, estimate_valid_tile = tiled(t0, t1, t2, t3, t4, mask, True)
+        if wp.static(count == 5 and weighted):
+            sign, estimate, valid = scalar(p0, p1, p2, p3, p4, w0, w1, w2, w3, w4, True)
+            signs_tile, unrequested_tile, valid_tile = tiled(t0, t1, t2, t3, t4, u0, u1, u2, u3, u4, mask)
+            estimated_tile, estimates_tile, estimate_valid_tile = tiled(
+                t0, t1, t2, t3, t4, u0, u1, u2, u3, u4, mask, True
+            )
+        results[i, 0] = sign
+        results[i, 1] = wp.untile(signs_tile)
+        results[i, 2] = wp.untile(estimated_tile)
+        results[i, 3] = wp.where(valid and wp.untile(valid_tile) and wp.untile(estimate_valid_tile), 1, 0)
+        values[i, 0] = estimate
+        values[i, 1] = wp.untile(estimates_tile)
+        values[i, 2] = wp.untile(unrequested_tile)
+
+    np_dtype = np.float32 if dtype == wp.float32 else np.float64
+    sites, weights = _cases(dim, lifted, weighted, np_dtype)
+    # Fill four blocks with near ties over a range of scales: the query site is one
+    # ulp away from the first site, so nearly every lane of a block needs the expansion.
+    rng = np.random.default_rng(32)
+    width = 32
+    extra = 4 * width - len(sites)
+    scales = rng.integers(-3, 4, size=(extra, 1, 1)) * (10 if dtype == wp.float32 else 80)
+    near = np.ldexp(rng.normal(size=(extra, count, dim)), scales).astype(np_dtype)
+    near[:, -1] = near[:, 0]
+    near[:, -1, 0] = np.nextafter(near[:, -1, 0], np_dtype(np.inf))
+    sites = np.concatenate((sites, near))
+    weights = np.concatenate((weights, np.zeros((extra, count), np_dtype)))
+    determinants = [rational_determinant(p, w, lifted) for p, w in zip(sites, weights, strict=True)]
+    expected = np.array([(d > 0) - (d < 0) for d in determinants])
+    results = wp.full((len(sites), 4), -99, dtype=int, device=device)
+    values = wp.zeros((len(sites), 3), dtype=dtype, device=device)
+    wp.launch_tiled(
+        evaluate,
+        dim=len(sites) // width,
+        block_dim=width,
+        inputs=[wp.array(sites, dtype=Points, device=device), wp.array(weights, dtype=Weights, device=device)],
+        outputs=[results, values],
+        device=device,
+    )
+    data = results.numpy()
+    np.testing.assert_array_equal(data[:, :3], np.tile(expected[:, None], (1, 3)))
+    np.testing.assert_array_equal(data[:, 3], 1)
+    measured = values.numpy()
+    np.testing.assert_array_equal(measured[:, 1], measured[:, 0])
+    test.assertTrue(np.isnan(measured[:, 2]).all())
+
+
 def test_predicate_gradients(test, device, dtype):
     """Check that ``orient2d_approx`` propagates gradients and the exact estimate adds none."""
     Vec = wp.vec2d if dtype == wp.float64 else wp.vec2
@@ -487,6 +590,19 @@ for _name, _dim, _lifted, _weighted in (
             f"test_tile_{_name}{_suffix}_slow_expansion",
             _check_tile_slow_expansion,
             devices=get_test_devices(),
+            enable_cpu_blocks=True,
+            dtype=_dtype,
+            predicate=_name,
+            dim=_dim,
+            lifted=_lifted,
+            weighted=_weighted,
+        )
+        # On CUDA the family tests below already run 32-lane blocks.
+        add_function_test(
+            TestGeometryPredicates,
+            f"test_tile_{_name}{_suffix}_blocks",
+            _check_tile_blocks,
+            devices=get_cpu_test_devices(),
             enable_cpu_blocks=True,
             dtype=_dtype,
             predicate=_name,
