@@ -203,43 +203,39 @@ def _check_family(test, device, predicate, dim, lifted, weighted, fast_math, fus
         w0 = w[0]
         w1 = w[1]
         w2 = w[2]
+        t0 = wp.tile(p0)
+        t1 = wp.tile(p1)
+        t2 = wp.tile(p2)
+        u0 = wp.tile(w0)
+        u1 = wp.tile(w1)
+        u2 = wp.tile(w2)
+        # Each family is called twice: for the signs alone, and with the estimate.
         if wp.static(count == 3):
-            signs_tile = tiled(wp.tile(p0), wp.tile(p1), wp.tile(p2), mask)
+            signs_tile, unrequested_tile, valid_tile = tiled(t0, t1, t2, mask)
+            estimated_tile, estimates_tile, estimate_valid_tile = tiled(t0, t1, t2, mask, True)
         if wp.static(count >= 4):
             p3 = p[3]
             w3 = w[3]
+            t3 = wp.tile(p3)
+            u3 = wp.tile(w3)
         if wp.static(count == 4 and not weighted):
-            signs_tile = tiled(wp.tile(p0), wp.tile(p1), wp.tile(p2), wp.tile(p3), mask)
+            signs_tile, unrequested_tile, valid_tile = tiled(t0, t1, t2, t3, mask)
+            estimated_tile, estimates_tile, estimate_valid_tile = tiled(t0, t1, t2, t3, mask, True)
         if wp.static(count == 4 and weighted):
-            signs_tile = tiled(
-                wp.tile(p0),
-                wp.tile(p1),
-                wp.tile(p2),
-                wp.tile(p3),
-                wp.tile(w0),
-                wp.tile(w1),
-                wp.tile(w2),
-                wp.tile(w3),
-                mask,
-            )
+            signs_tile, unrequested_tile, valid_tile = tiled(t0, t1, t2, t3, u0, u1, u2, u3, mask)
+            estimated_tile, estimates_tile, estimate_valid_tile = tiled(t0, t1, t2, t3, u0, u1, u2, u3, mask, True)
         if wp.static(count == 5):
             p4 = p[4]
             w4 = w[4]
+            t4 = wp.tile(p4)
+            u4 = wp.tile(w4)
         if wp.static(count == 5 and not weighted):
-            signs_tile = tiled(wp.tile(p0), wp.tile(p1), wp.tile(p2), wp.tile(p3), wp.tile(p4), mask)
+            signs_tile, unrequested_tile, valid_tile = tiled(t0, t1, t2, t3, t4, mask)
+            estimated_tile, estimates_tile, estimate_valid_tile = tiled(t0, t1, t2, t3, t4, mask, True)
         if wp.static(count == 5 and weighted):
-            signs_tile = tiled(
-                wp.tile(p0),
-                wp.tile(p1),
-                wp.tile(p2),
-                wp.tile(p3),
-                wp.tile(p4),
-                wp.tile(w0),
-                wp.tile(w1),
-                wp.tile(w2),
-                wp.tile(w3),
-                wp.tile(w4),
-                mask,
+            signs_tile, unrequested_tile, valid_tile = tiled(t0, t1, t2, t3, t4, u0, u1, u2, u3, u4, mask)
+            estimated_tile, estimates_tile, estimate_valid_tile = tiled(
+                t0, t1, t2, t3, t4, u0, u1, u2, u3, u4, mask, True
             )
         collective = wp.untile(signs_tile)
         if active:
@@ -264,7 +260,13 @@ def _check_family(test, device, predicate, dim, lifted, weighted, fast_math, fus
             values[i, 0] = wp.float64(measured)
             values[i, 1] = wp.float64(rounded)
             values[i, 2] = wp.float64(unrequested)
+        # The tile results are stored for every lane, including the padding.
         results[i, 2] = collective
+        results[i, 7] = wp.untile(estimated_tile)
+        results[i, 8] = wp.where(wp.untile(valid_tile), 1, 0)
+        results[i, 9] = wp.where(wp.untile(estimate_valid_tile), 1, 0)
+        values[i, 3] = wp.float64(wp.untile(estimates_tile))
+        values[i, 4] = wp.float64(wp.untile(unrequested_tile))
 
     sites, weights = _cases(dim, lifted, weighted, np.float32 if dtype == wp.float32 else np.float64)
 
@@ -287,8 +289,9 @@ def _check_family(test, device, predicate, dim, lifted, weighted, fast_math, fus
 
     args = [wp.array(sites, dtype=Points, device=device), wp.array(weights, dtype=Weights, device=device)]
     width = 1 if device.is_cpu else 32
-    results = wp.full((math.ceil(len(sites) / width) * width, 7), -99, dtype=int, device=device)
-    values = wp.zeros((len(sites), 3), dtype=wp.float64, device=device)
+    padded = math.ceil(len(sites) / width) * width
+    results = wp.full((padded, 10), -99, dtype=int, device=device)
+    values = wp.zeros((padded, 5), dtype=wp.float64, device=device)
     wp.launch_tiled(
         evaluate,
         dim=math.ceil(len(sites) / width),
@@ -308,10 +311,17 @@ def _check_family(test, device, predicate, dim, lifted, weighted, fast_math, fus
 
     exact = np.array([rounded(d) for d in determinants])
     data = results.numpy()
-    np.testing.assert_array_equal(data[len(sites) :, 2], np.zeros(len(data) - len(sites), dtype=np.int32))
+    measured = values.numpy()
+    # A padding lane gets a zero sign, a NaN estimate and a true validity from both tile calls.
+    np.testing.assert_array_equal(data[len(sites) :, [2, 7]], 0)
+    np.testing.assert_array_equal(data[len(sites) :, 8:10], 1)
+    test.assertTrue(np.isnan(measured[len(sites) :, 3:5]).all())
     data = data[: len(sites)]
+    measured = measured[: len(sites)]
     np.testing.assert_array_equal(data[:, :4], np.tile(signs[:, None], (1, 4)))
+    np.testing.assert_array_equal(data[:, 7], signs)
     np.testing.assert_array_equal(data[:, 6], 1)
+    np.testing.assert_array_equal(data[:, 8:10], 1)
     test.assertTrue(np.all(data[:, 4] != PredicateStatus.INVALID))
     certified = data[:, 4] == PredicateStatus.CERTIFIED
     if dtype == wp.float64 and not lifted:
@@ -320,28 +330,31 @@ def _check_family(test, device, predicate, dim, lifted, weighted, fast_math, fus
     test.assertTrue(certified.any())
     test.assertTrue((~certified).any())
     np.testing.assert_array_equal(data[certified, 5], signs[certified])
-    measured = values.numpy()
-    # Without the flag the second return value is NaN.
-    test.assertTrue(np.isnan(measured[:, 2]).all())
+    # Without the flag the second return value is NaN, from the scalar and from the tile call.
+    test.assertTrue(np.isnan(measured[:, [2, 4]]).all())
     # The estimate promises determinant units but only an approximate
     # magnitude after a certified floating-point stage with cancellation.
-    estimates = measured[:, 0]
-    np.testing.assert_array_equal(np.signbit(estimates), np.signbit(exact))
-    if dtype == wp.float64:
-        np.testing.assert_array_equal(np.sign(estimates[certified]), signs[certified])
-        np.testing.assert_array_equal(estimates[~certified], exact[~certified])
-    else:
-        # A binary32 estimate is the determinant narrowed from binary64. Below
-        # the normal range it may vanish, because a fast-math caller flushes subnormals.
-        smallest = float(np.finfo(np.float32).tiny)
-        vanished = (estimates == 0) & (signs != 0)
-        test.assertTrue(np.all(np.abs(exact[vanished]) < smallest))
-        np.testing.assert_array_equal(np.sign(estimates[~vanished]), signs[~vanished])
-        with np.errstate(over="ignore"):
-            narrowed = exact.astype(np.float32).astype(np.float64)
-        np.testing.assert_allclose(estimates[~certified], narrowed[~certified], rtol=1e-6, atol=smallest)
-    np.testing.assert_allclose(estimates[9:12], exact[9:12], rtol=1e-12 if dtype == wp.float64 else 1e-4, atol=0)
+    for estimates in (measured[:, 0], measured[:, 3]):
+        np.testing.assert_array_equal(np.signbit(estimates), np.signbit(exact))
+        if dtype == wp.float64:
+            np.testing.assert_array_equal(np.sign(estimates[certified]), signs[certified])
+            np.testing.assert_array_equal(estimates[~certified], exact[~certified])
+        else:
+            # A binary32 estimate is the determinant narrowed from binary64. Below
+            # the normal range it may vanish, because a fast-math caller flushes subnormals.
+            smallest = float(np.finfo(np.float32).tiny)
+            vanished = (estimates == 0) & (signs != 0)
+            test.assertTrue(np.all(np.abs(exact[vanished]) < smallest))
+            np.testing.assert_array_equal(np.sign(estimates[~vanished]), signs[~vanished])
+            with np.errstate(over="ignore"):
+                narrowed = exact.astype(np.float32).astype(np.float64)
+            np.testing.assert_allclose(estimates[~certified], narrowed[~certified], rtol=1e-6, atol=smallest)
+        np.testing.assert_allclose(estimates[9:12], exact[9:12], rtol=1e-12 if dtype == wp.float64 else 1e-4, atol=0)
     np.testing.assert_allclose(measured[9:12, 1], exact[9:12], rtol=1e-12 if dtype == wp.float64 else 1e-4, atol=0)
+    if not fast_math and not fuse_fp:
+        # The tile call goes through the stages of the scalar call. With no freedom
+        # to reorder or contract the arithmetic, each lane gets the scalar estimate.
+        np.testing.assert_array_equal(measured[:, 3], measured[:, 0])
     for i, v in enumerate((np.nan, np.inf, -np.inf)):
         sites[i, 0, 1] = v
     if weighted:
@@ -359,6 +372,19 @@ def _check_family(test, device, predicate, dim, lifted, weighted, fast_math, fus
     # A nonfinite input gives an invalid result with a zero sign and a NaN estimate.
     np.testing.assert_array_equal(status.numpy(), np.tile([PredicateStatus.INVALID, 0, 0], (n, 1)))
     test.assertTrue(np.isnan(invalid_estimates.numpy()).all())
+    # The tile calls report it per lane in the same way.
+    results.fill_(-99)
+    values.zero_()
+    wp.launch_tiled(
+        evaluate,
+        dim=math.ceil(n / width),
+        block_dim=width,
+        inputs=[wp.array(sites[:n], dtype=Points, device=device), wp.array(weights[:n], dtype=Weights, device=device)],
+        outputs=[results, values],
+        device=device,
+    )
+    np.testing.assert_array_equal(results.numpy()[:n, [2, 7, 8, 9]], 0)
+    test.assertTrue(np.isnan(values.numpy()[:n, 3:5]).all())
 
 
 class TestGeometryPredicates(unittest.TestCase):

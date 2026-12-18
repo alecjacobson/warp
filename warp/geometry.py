@@ -41,13 +41,15 @@ determinant in the input precision, whose sign can be wrong near a tie. An
 intermediate product of ``_approx`` can also overflow or underflow, so its
 result can be infinite or zero for finite inputs whose determinant is
 representable.
-The base call reports nonfinite sites and weights through ``valid``. Every
-other call returns an unspecified result for them.
 The ``tile_`` calls, such as :func:`tile_orient3d`, let the lanes of a tiled
 block share the work of the exact expansion. They take one tile per site and
-weight, made with :func:`warp.tile`, and return a tile of signs. Every lane
-supplies its own query, and a tile of ``bool`` values marks the padding lanes
-as inactive. The ``tile_`` calls do not compile for a CUDA device while
+weight, made with :func:`warp.tile`, and the same ``estimate`` flag. They
+return the three values of the base call as tiles, in which each lane finds
+the result for its own sites. Every lane supplies its own query, and a tile of
+``bool`` values marks the padding lanes as inactive.
+The base and ``tile_`` calls report nonfinite sites and weights through
+``valid``. An ``_approx`` call returns an unspecified result for them.
+The ``tile_`` calls do not compile for a CUDA device while
 ``wp.config.llvm_cuda`` is enabled. Exact calls accept either caller setting
 for ``fast_math`` and ``fuse_fp``.
 

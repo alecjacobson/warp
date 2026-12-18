@@ -25,8 +25,11 @@ same as the sign. A query that needs the exact expansion pays for converting
 the result, which is most visible for binary64 sites.
 
 Try ``tile_*`` when all lanes in a tiled block can reach the call. Each lane
-puts its sites and weights into tiles with :func:`warp.tile` and reads its sign
-from the returned tile with :func:`warp.untile`. Padded lanes participate with
+puts its sites and weights into tiles with :func:`warp.tile`. The call returns
+the three values of the scalar call as tiles and takes the same ``estimate``
+flag. A kernel unpacks them as
+``signs, estimates, valid = tile_orient3d(a, b, c, d, active)``, and each lane
+reads its own result from a tile with :func:`warp.untile`. Padded lanes participate with
 finite dummy operands and ``False`` in the ``active`` tile. All lanes help
 resolve one uncertain query at a time. This favors expensive retries scattered
 across blocks. When retries cluster, each affected block must finish several

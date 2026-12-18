@@ -12,6 +12,7 @@ from warp._src.geometry._predicate_math import (
     PredicateFilterResult,
     _make_exponent_stage,
     _make_operations,
+    _make_tile_stage,
     _orient3d_exponent_certificate,
 )
 
@@ -45,8 +46,15 @@ def _nondifferentiable(predicate):
 
 _orient2d = _make_operations("orient2d", 2, lifted=False, weighted=False)
 _orient2d_f64 = _make_operations("orient2d_f64", 2, lifted=False, weighted=False, dtype=wp.float64)
-_orient2d_sign, _orient2d_estimate = _make_exponent_stage("orient2d", 2, wp.float32, _orient2d)
-_orient2d_sign_f64, _orient2d_estimate_f64 = _make_exponent_stage("orient2d", 2, wp.float64, _orient2d_f64)
+_orient2d_sign, _orient2d_estimate, _orient2d_certify = _make_exponent_stage("orient2d", 2, wp.float32, _orient2d)
+_orient2d_sign_f64, _orient2d_estimate_f64, _orient2d_certify_f64 = _make_exponent_stage(
+    "orient2d", 2, wp.float64, _orient2d_f64
+)
+
+_orient2d_tile, _orient2d_tile_estimate = _make_tile_stage("orient2d", 2, wp.float32, _orient2d, _orient2d_certify)
+_orient2d_tile_f64, _orient2d_tile_estimate_f64 = _make_tile_stage(
+    "orient2d", 2, wp.float64, _orient2d_f64, _orient2d_certify_f64
+)
 
 
 @wp.func
@@ -204,26 +212,36 @@ def _tile_orient2d_slow_expansion(a: Any, b: Any, c: Any):
 
 
 @wp.func
-def _orient2d_cooperative(a: wp.vec2, b: wp.vec2, c: wp.vec2, active: bool) -> wp.int32:
-    return _orient2d.cooperative(_pack_orient2d(a, b, c), active)
+def _orient2d_cooperative(a: wp.vec2, b: wp.vec2, c: wp.vec2, active: bool):
+    return _orient2d_tile(_pack_orient2d(a, b, c), active)
 
 
 @_nondifferentiable
 @wp.func
-def _orient2d_cooperative(a: wp.vec2d, b: wp.vec2d, c: wp.vec2d, active: bool) -> wp.int32:
-    return _orient2d_f64.cooperative(_pack_orient2d(a, b, c), active)
+def _orient2d_cooperative(a: wp.vec2d, b: wp.vec2d, c: wp.vec2d, active: bool):
+    return _orient2d_tile_f64(_pack_orient2d(a, b, c), active)
+
+
+@wp.func
+def _orient2d_cooperative_estimate(a: wp.vec2, b: wp.vec2, c: wp.vec2, active: bool):
+    return _orient2d_tile_estimate(_pack_orient2d(a, b, c), active)
+
+
+@_nondifferentiable
+@wp.func
+def _orient2d_cooperative_estimate(a: wp.vec2d, b: wp.vec2d, c: wp.vec2d, active: bool):
+    return _orient2d_tile_estimate_f64(_pack_orient2d(a, b, c), active)
 
 
 @_public_predicate
 @wp.func
-def tile_orient2d(a: Any, b: Any, c: Any, active: Any):
-    """Return a tile of exact signs, one per lane, that follow :func:`orient2d`.
+def tile_orient2d(a: Any, b: Any, c: Any, active: Any, estimate: bool = False):
+    """Return tiles of the sign, estimate and validity that :func:`orient2d` gives each lane.
 
     Every lane of a tiled block must reach the call, including inactive
     padding lanes. The lanes share the work of each query that needs the
-    exact expansion. All sites must be finite and have the same precision
-    (binary32 or binary64). A zero sign marks a tie. The signs are
-    nondifferentiable.
+    exact expansion. All sites must have the same precision
+    (binary32 or binary64). The return values are nondifferentiable.
 
     The call does not compile for a CUDA device while ``wp.config.llvm_cuda``
     is enabled.
@@ -234,12 +252,18 @@ def tile_orient2d(a: Any, b: Any, c: Any, active: Any):
             ``preserve_type=True``.
         b: Tile holding each lane's second site of the triangle.
         c: Tile holding each lane's third site of the triangle.
-        active: Tile of ``bool`` values. A lane that passes ``False`` gets a
-            zero sign and adds no work.
+        active: Tile of ``bool`` values. A lane that passes ``False`` adds no
+            work and gets a zero sign, a NaN estimate and ``True``.
+        estimate: If ``True``, also compute the estimates. Otherwise they are
+            NaN. Pass a constant, so that a kernel that only reads the signs
+            compiles without the estimate code.
 
     Returns:
-        A tile of ``int32`` signs with one entry per lane.
-        :func:`warp.untile` gives each lane its own sign.
+        A tuple of three tiles ``(signs, estimates, valid)`` with one entry per
+        lane. They hold what :func:`orient2d` returns for the lane's sites:
+        the exact sign as an ``int32``, the estimate in their precision, and
+        ``False`` where one of them is not finite. :func:`warp.untile` gives
+        each lane its own values.
 
     .. testcode::
 
@@ -251,7 +275,7 @@ def tile_orient2d(a: Any, b: Any, c: Any, active: Any):
             a = wp.vec2(0.0)
             b = wp.vec2(1.0, 0.0)
             c = wp.vec2(0.0, 1.0)
-            signs = geo.tile_orient2d(wp.tile(a), wp.tile(b), wp.tile(c), wp.tile(lane == 0))
+            signs, estimates, valid = geo.tile_orient2d(wp.tile(a), wp.tile(b), wp.tile(c), wp.tile(lane == 0))
             sign = wp.untile(signs)
             if lane == 0:
                 out[block] = sign
@@ -260,12 +284,29 @@ def tile_orient2d(a: Any, b: Any, c: Any, active: Any):
         wp.launch_tiled(classify, dim=1, inputs=[out], block_dim=32)
         assert out.numpy()[0] == 1
     """
-    return wp.tile(_orient2d_cooperative(wp.untile(a), wp.untile(b), wp.untile(c), wp.untile(active)))
+    if estimate:
+        sign, value, valid = _orient2d_cooperative_estimate(wp.untile(a), wp.untile(b), wp.untile(c), wp.untile(active))
+    else:
+        sign, value, valid = _orient2d_cooperative(wp.untile(a), wp.untile(b), wp.untile(c), wp.untile(active))
+    return wp.tile(sign), wp.tile(value), wp.tile(valid)
 
 
 _orient3d = _make_operations("orient3d", 3, lifted=False, weighted=False)
 _orient3d_f64 = _make_operations("orient3d_f64", 3, lifted=False, weighted=False, dtype=wp.float64)
-_orient3d_sign, _orient3d_estimate = _make_exponent_stage("orient3d", 3, wp.float32, _orient3d)
+_orient3d_sign, _orient3d_estimate, _orient3d_certify = _make_exponent_stage("orient3d", 3, wp.float32, _orient3d)
+
+
+@wp.func
+def _orient3d_certify_f64(points: wp.types.matrix((4, 3), wp.float64)):
+    # The first stage of the binary64 scalar call: the certified sign with the determinant, or zero.
+    determinant = _orient3d_f64.approx(points)
+    return _orient3d_exponent_certificate(points[0], points[1], points[2], points[3], determinant), determinant
+
+
+_orient3d_tile, _orient3d_tile_estimate = _make_tile_stage("orient3d", 3, wp.float32, _orient3d, _orient3d_certify)
+_orient3d_tile_f64, _orient3d_tile_estimate_f64 = _make_tile_stage(
+    "orient3d", 3, wp.float64, _orient3d_f64, _orient3d_certify_f64
+)
 
 
 @wp.func
@@ -450,26 +491,36 @@ def _tile_orient3d_slow_expansion(a: Any, b: Any, c: Any, d: Any):
 
 
 @wp.func
-def _orient3d_cooperative(a: wp.vec3, b: wp.vec3, c: wp.vec3, d: wp.vec3, active: bool) -> wp.int32:
-    return _orient3d.cooperative(_pack_orient3d(a, b, c, d), active)
+def _orient3d_cooperative(a: wp.vec3, b: wp.vec3, c: wp.vec3, d: wp.vec3, active: bool):
+    return _orient3d_tile(_pack_orient3d(a, b, c, d), active)
 
 
 @_nondifferentiable
 @wp.func
-def _orient3d_cooperative(a: wp.vec3d, b: wp.vec3d, c: wp.vec3d, d: wp.vec3d, active: bool) -> wp.int32:
-    return _orient3d_f64.cooperative(_pack_orient3d(a, b, c, d), active)
+def _orient3d_cooperative(a: wp.vec3d, b: wp.vec3d, c: wp.vec3d, d: wp.vec3d, active: bool):
+    return _orient3d_tile_f64(_pack_orient3d(a, b, c, d), active)
+
+
+@wp.func
+def _orient3d_cooperative_estimate(a: wp.vec3, b: wp.vec3, c: wp.vec3, d: wp.vec3, active: bool):
+    return _orient3d_tile_estimate(_pack_orient3d(a, b, c, d), active)
+
+
+@_nondifferentiable
+@wp.func
+def _orient3d_cooperative_estimate(a: wp.vec3d, b: wp.vec3d, c: wp.vec3d, d: wp.vec3d, active: bool):
+    return _orient3d_tile_estimate_f64(_pack_orient3d(a, b, c, d), active)
 
 
 @_public_predicate
 @wp.func
-def tile_orient3d(a: Any, b: Any, c: Any, d: Any, active: Any):
-    """Return a tile of exact signs, one per lane, that follow :func:`orient3d`.
+def tile_orient3d(a: Any, b: Any, c: Any, d: Any, active: Any, estimate: bool = False):
+    """Return tiles of the sign, estimate and validity that :func:`orient3d` gives each lane.
 
     Every lane of a tiled block must reach the call, including inactive
     padding lanes. The lanes share the work of each query that needs the
-    exact expansion. All sites must be finite and have the same precision
-    (binary32 or binary64). A zero sign marks a tie. The signs are
-    nondifferentiable.
+    exact expansion. All sites must have the same precision
+    (binary32 or binary64). The return values are nondifferentiable.
 
     The call does not compile for a CUDA device while ``wp.config.llvm_cuda``
     is enabled.
@@ -482,41 +533,68 @@ def tile_orient3d(a: Any, b: Any, c: Any, d: Any, active: Any):
         c: Tile holding each lane's third site of the base triangle.
         d: Tile holding each lane's site tested against the plane of
             ``abc``.
-        active: Tile of ``bool`` values. A lane that passes ``False`` gets a
-            zero sign and adds no work.
+        active: Tile of ``bool`` values. A lane that passes ``False`` adds no
+            work and gets a zero sign, a NaN estimate and ``True``.
+        estimate: If ``True``, also compute the estimates. Otherwise they are
+            NaN. Pass a constant, so that a kernel that only reads the signs
+            compiles without the estimate code.
 
     Returns:
-        A tile of ``int32`` signs with one entry per lane.
-        :func:`warp.untile` gives each lane its own sign.
+        A tuple of three tiles ``(signs, estimates, valid)`` with one entry per
+        lane. They hold what :func:`orient3d` returns for the lane's sites:
+        the exact sign as an ``int32``, the estimate in their precision, and
+        ``False`` where one of them is not finite. :func:`warp.untile` gives
+        each lane its own values.
 
     .. testcode::
 
         import warp.geometry as geo
 
         @wp.kernel
-        def classify(out: wp.array[int]):
+        def classify(out: wp.array[int], determinants: wp.array[float]):
             block, lane = wp.tid()
             a = wp.vec3(0.0)
             b = wp.vec3(1.0, 0.0, 0.0)
             c = wp.vec3(0.0, 1.0, 0.0)
             d = wp.vec3(0.0, 0.0, 1.0)
-            signs = geo.tile_orient3d(
-                wp.tile(a), wp.tile(b), wp.tile(c), wp.tile(d), wp.tile(lane == 0)
+            signs, estimates, valid = geo.tile_orient3d(
+                wp.tile(a), wp.tile(b), wp.tile(c), wp.tile(d), wp.tile(lane == 0), estimate=True
             )
             sign = wp.untile(signs)
+            determinant = wp.untile(estimates)
             if lane == 0:
                 out[block] = sign
+                determinants[block] = determinant
 
         out = wp.empty(1, dtype=int)
-        wp.launch_tiled(classify, dim=1, inputs=[out], block_dim=32)
+        determinants = wp.empty(1, dtype=float)
+        wp.launch_tiled(classify, dim=1, inputs=[out, determinants], block_dim=32)
         assert out.numpy()[0] == -1
+        assert determinants.numpy()[0] == -1.0
     """
-    return wp.tile(_orient3d_cooperative(wp.untile(a), wp.untile(b), wp.untile(c), wp.untile(d), wp.untile(active)))
+    if estimate:
+        sign, value, valid = _orient3d_cooperative_estimate(
+            wp.untile(a), wp.untile(b), wp.untile(c), wp.untile(d), wp.untile(active)
+        )
+    else:
+        sign, value, valid = _orient3d_cooperative(
+            wp.untile(a), wp.untile(b), wp.untile(c), wp.untile(d), wp.untile(active)
+        )
+    return wp.tile(sign), wp.tile(value), wp.tile(valid)
 
 
 _incircle = _make_operations("incircle", 2, lifted=True, weighted=False)
 _incircle_f64 = _make_operations("incircle_f64", 2, lifted=True, weighted=False, dtype=wp.float64)
-_incircle_sign, _incircle_estimate = _make_exponent_stage("incircle", 2, wp.float32, _incircle, lifted=True)
+_incircle_sign, _incircle_estimate, _incircle_certify = _make_exponent_stage(
+    "incircle", 2, wp.float32, _incircle, lifted=True
+)
+
+_incircle_tile, _incircle_tile_estimate = _make_tile_stage(
+    "incircle", 2, wp.float32, _incircle, _incircle_certify, lifted=True
+)
+_incircle_tile_f64, _incircle_tile_estimate_f64 = _make_tile_stage(
+    "incircle", 2, wp.float64, _incircle_f64, lifted=True
+)
 
 
 @wp.func
@@ -681,26 +759,36 @@ def _tile_incircle_slow_expansion(a: Any, b: Any, c: Any, q: Any):
 
 
 @wp.func
-def _incircle_cooperative(a: wp.vec2, b: wp.vec2, c: wp.vec2, q: wp.vec2, active: bool) -> wp.int32:
-    return _incircle.cooperative(_pack_incircle(a, b, c, q), active)
+def _incircle_cooperative(a: wp.vec2, b: wp.vec2, c: wp.vec2, q: wp.vec2, active: bool):
+    return _incircle_tile(_pack_incircle(a, b, c, q), active)
 
 
 @_nondifferentiable
 @wp.func
-def _incircle_cooperative(a: wp.vec2d, b: wp.vec2d, c: wp.vec2d, q: wp.vec2d, active: bool) -> wp.int32:
-    return _incircle_f64.cooperative(_pack_incircle(a, b, c, q), active)
+def _incircle_cooperative(a: wp.vec2d, b: wp.vec2d, c: wp.vec2d, q: wp.vec2d, active: bool):
+    return _incircle_tile_f64(_pack_incircle(a, b, c, q), active)
+
+
+@wp.func
+def _incircle_cooperative_estimate(a: wp.vec2, b: wp.vec2, c: wp.vec2, q: wp.vec2, active: bool):
+    return _incircle_tile_estimate(_pack_incircle(a, b, c, q), active)
+
+
+@_nondifferentiable
+@wp.func
+def _incircle_cooperative_estimate(a: wp.vec2d, b: wp.vec2d, c: wp.vec2d, q: wp.vec2d, active: bool):
+    return _incircle_tile_estimate_f64(_pack_incircle(a, b, c, q), active)
 
 
 @_public_predicate
 @wp.func
-def tile_incircle(a: Any, b: Any, c: Any, q: Any, active: Any):
-    """Return a tile of exact signs, one per lane, that follow :func:`incircle`.
+def tile_incircle(a: Any, b: Any, c: Any, q: Any, active: Any, estimate: bool = False):
+    """Return tiles of the sign, estimate and validity that :func:`incircle` gives each lane.
 
     Every lane of a tiled block must reach the call, including inactive
     padding lanes. The lanes share the work of each query that needs the
-    exact expansion. All sites must be finite and have the same precision
-    (binary32 or binary64). A zero sign marks a tie. The signs are
-    nondifferentiable.
+    exact expansion. All sites must have the same precision
+    (binary32 or binary64). The return values are nondifferentiable.
 
     The call does not compile for a CUDA device while ``wp.config.llvm_cuda``
     is enabled.
@@ -711,12 +799,18 @@ def tile_incircle(a: Any, b: Any, c: Any, q: Any, active: Any):
         b: Tile holding each lane's second site on the circle.
         c: Tile holding each lane's third site on the circle.
         q: Tile holding each lane's query site.
-        active: Tile of ``bool`` values. A lane that passes ``False`` gets a
-            zero sign and adds no work.
+        active: Tile of ``bool`` values. A lane that passes ``False`` adds no
+            work and gets a zero sign, a NaN estimate and ``True``.
+        estimate: If ``True``, also compute the estimates. Otherwise they are
+            NaN. Pass a constant, so that a kernel that only reads the signs
+            compiles without the estimate code.
 
     Returns:
-        A tile of ``int32`` signs with one entry per lane.
-        :func:`warp.untile` gives each lane its own sign.
+        A tuple of three tiles ``(signs, estimates, valid)`` with one entry per
+        lane. They hold what :func:`incircle` returns for the lane's sites:
+        the exact sign as an ``int32``, the estimate in their precision, and
+        ``False`` where one of them is not finite. :func:`warp.untile` gives
+        each lane its own values.
 
     .. testcode::
 
@@ -729,7 +823,7 @@ def tile_incircle(a: Any, b: Any, c: Any, q: Any, active: Any):
             b = wp.vec2(1.0, 0.0)
             c = wp.vec2(0.0, 1.0)
             q = wp.vec2(0.25)
-            signs = geo.tile_incircle(
+            signs, estimates, valid = geo.tile_incircle(
                 wp.tile(a), wp.tile(b), wp.tile(c), wp.tile(q), wp.tile(lane == 0)
             )
             sign = wp.untile(signs)
@@ -740,13 +834,28 @@ def tile_incircle(a: Any, b: Any, c: Any, q: Any, active: Any):
         wp.launch_tiled(classify, dim=1, inputs=[out], block_dim=32)
         assert out.numpy()[0] == 1
     """
-    return wp.tile(_incircle_cooperative(wp.untile(a), wp.untile(b), wp.untile(c), wp.untile(q), wp.untile(active)))
+    if estimate:
+        sign, value, valid = _incircle_cooperative_estimate(
+            wp.untile(a), wp.untile(b), wp.untile(c), wp.untile(q), wp.untile(active)
+        )
+    else:
+        sign, value, valid = _incircle_cooperative(
+            wp.untile(a), wp.untile(b), wp.untile(c), wp.untile(q), wp.untile(active)
+        )
+    return wp.tile(sign), wp.tile(value), wp.tile(valid)
 
 
 _incircle_weighted = _make_operations("incircle_weighted", 2, lifted=True, weighted=True)
 _incircle_weighted_f64 = _make_operations("incircle_weighted_f64", 2, lifted=True, weighted=True, dtype=wp.float64)
-_incircle_weighted_sign, _incircle_weighted_estimate = _make_exponent_stage(
+_incircle_weighted_sign, _incircle_weighted_estimate, _incircle_weighted_certify = _make_exponent_stage(
     "incircle_weighted", 2, wp.float32, _incircle_weighted, lifted=True, weighted=True
+)
+
+_incircle_weighted_tile, _incircle_weighted_tile_estimate = _make_tile_stage(
+    "incircle_weighted", 2, wp.float32, _incircle_weighted, _incircle_weighted_certify, lifted=True, weighted=True
+)
+_incircle_weighted_tile_f64, _incircle_weighted_tile_estimate_f64 = _make_tile_stage(
+    "incircle_weighted", 2, wp.float64, _incircle_weighted_f64, lifted=True, weighted=True
 )
 
 
@@ -989,8 +1098,8 @@ def _incircle_weighted_cooperative(
     wc: wp.float32,
     wq: wp.float32,
     active: bool,
-) -> wp.int32:
-    return _incircle_weighted.cooperative(_pack_incircle_weighted(a, b, c, q, wa, wb, wc, wq), active)
+):
+    return _incircle_weighted_tile(_pack_incircle_weighted(a, b, c, q, wa, wb, wc, wq), active)
 
 
 @_nondifferentiable
@@ -1005,20 +1114,52 @@ def _incircle_weighted_cooperative(
     wc: wp.float64,
     wq: wp.float64,
     active: bool,
-) -> wp.int32:
-    return _incircle_weighted_f64.cooperative(_pack_incircle_weighted(a, b, c, q, wa, wb, wc, wq), active)
+):
+    return _incircle_weighted_tile_f64(_pack_incircle_weighted(a, b, c, q, wa, wb, wc, wq), active)
+
+
+@wp.func
+def _incircle_weighted_cooperative_estimate(
+    a: wp.vec2,
+    b: wp.vec2,
+    c: wp.vec2,
+    q: wp.vec2,
+    wa: wp.float32,
+    wb: wp.float32,
+    wc: wp.float32,
+    wq: wp.float32,
+    active: bool,
+):
+    return _incircle_weighted_tile_estimate(_pack_incircle_weighted(a, b, c, q, wa, wb, wc, wq), active)
+
+
+@_nondifferentiable
+@wp.func
+def _incircle_weighted_cooperative_estimate(
+    a: wp.vec2d,
+    b: wp.vec2d,
+    c: wp.vec2d,
+    q: wp.vec2d,
+    wa: wp.float64,
+    wb: wp.float64,
+    wc: wp.float64,
+    wq: wp.float64,
+    active: bool,
+):
+    return _incircle_weighted_tile_estimate_f64(_pack_incircle_weighted(a, b, c, q, wa, wb, wc, wq), active)
 
 
 @_public_predicate
 @wp.func
-def tile_incircle_weighted(a: Any, b: Any, c: Any, q: Any, wa: Any, wb: Any, wc: Any, wq: Any, active: Any):
-    """Return a tile of exact signs, one per lane, that follow :func:`incircle_weighted`.
+def tile_incircle_weighted(
+    a: Any, b: Any, c: Any, q: Any, wa: Any, wb: Any, wc: Any, wq: Any, active: Any, estimate: bool = False
+):
+    """Return tiles of the sign, estimate and validity that :func:`incircle_weighted` gives each lane.
 
     Every lane of a tiled block must reach the call, including inactive
     padding lanes. The lanes share the work of each query that needs the
-    exact expansion. All sites and squared-distance weights must be finite
-    and have the same precision (binary32 or binary64). A zero sign marks a
-    tie. The signs are nondifferentiable.
+    exact expansion. All sites and squared-distance weights must have the same precision
+    (binary32 or binary64). The return values are nondifferentiable.
 
     The call does not compile for a CUDA device while ``wp.config.llvm_cuda``
     is enabled.
@@ -1038,12 +1179,18 @@ def tile_incircle_weighted(a: Any, b: Any, c: Any, q: Any, wa: Any, wb: Any, wc:
             units.
         wq: Tile holding each lane's weight of ``q`` in squared-distance
             units.
-        active: Tile of ``bool`` values. A lane that passes ``False`` gets a
-            zero sign and adds no work.
+        active: Tile of ``bool`` values. A lane that passes ``False`` adds no
+            work and gets a zero sign, a NaN estimate and ``True``.
+        estimate: If ``True``, also compute the estimates. Otherwise they are
+            NaN. Pass a constant, so that a kernel that only reads the signs
+            compiles without the estimate code.
 
     Returns:
-        A tile of ``int32`` signs with one entry per lane.
-        :func:`warp.untile` gives each lane its own sign.
+        A tuple of three tiles ``(signs, estimates, valid)`` with one entry per
+        lane. They hold what :func:`incircle_weighted` returns for the lane's sites and squared-distance weights:
+        the exact sign as an ``int32``, the estimate in their precision, and
+        ``False`` where one of them is not finite. :func:`warp.untile` gives
+        each lane its own values.
 
     .. testcode::
 
@@ -1057,7 +1204,7 @@ def tile_incircle_weighted(a: Any, b: Any, c: Any, q: Any, wa: Any, wb: Any, wc:
             c = wp.vec2(0.0, 1.0)
             q = wp.vec2(0.25)
             zero = wp.tile(0.0)
-            signs = geo.tile_incircle_weighted(
+            signs, estimates, valid = geo.tile_incircle_weighted(
                 wp.tile(a), wp.tile(b), wp.tile(c), wp.tile(q), zero, zero, zero, zero, wp.tile(lane == 0)
             )
             sign = wp.untile(signs)
@@ -1068,8 +1215,8 @@ def tile_incircle_weighted(a: Any, b: Any, c: Any, q: Any, wa: Any, wb: Any, wc:
         wp.launch_tiled(classify, dim=1, inputs=[out], block_dim=32)
         assert out.numpy()[0] == 1
     """
-    return wp.tile(
-        _incircle_weighted_cooperative(
+    if estimate:
+        sign, value, valid = _incircle_weighted_cooperative_estimate(
             wp.untile(a),
             wp.untile(b),
             wp.untile(c),
@@ -1080,11 +1227,28 @@ def tile_incircle_weighted(a: Any, b: Any, c: Any, q: Any, wa: Any, wb: Any, wc:
             wp.untile(wq),
             wp.untile(active),
         )
-    )
+    else:
+        sign, value, valid = _incircle_weighted_cooperative(
+            wp.untile(a),
+            wp.untile(b),
+            wp.untile(c),
+            wp.untile(q),
+            wp.untile(wa),
+            wp.untile(wb),
+            wp.untile(wc),
+            wp.untile(wq),
+            wp.untile(active),
+        )
+    return wp.tile(sign), wp.tile(value), wp.tile(valid)
 
 
 _insphere = _make_operations("insphere", 3, lifted=True, weighted=False)
 _insphere_f64 = _make_operations("insphere_f64", 3, lifted=True, weighted=False, dtype=wp.float64)
+
+_insphere_tile, _insphere_tile_estimate = _make_tile_stage("insphere", 3, wp.float32, _insphere, lifted=True)
+_insphere_tile_f64, _insphere_tile_estimate_f64 = _make_tile_stage(
+    "insphere", 3, wp.float64, _insphere_f64, lifted=True
+)
 
 
 @wp.func
@@ -1257,26 +1421,36 @@ def _tile_insphere_slow_expansion(a: Any, b: Any, c: Any, d: Any, q: Any):
 
 
 @wp.func
-def _insphere_cooperative(a: wp.vec3, b: wp.vec3, c: wp.vec3, d: wp.vec3, q: wp.vec3, active: bool) -> wp.int32:
-    return _insphere.cooperative(_pack_insphere(a, b, c, d, q), active)
+def _insphere_cooperative(a: wp.vec3, b: wp.vec3, c: wp.vec3, d: wp.vec3, q: wp.vec3, active: bool):
+    return _insphere_tile(_pack_insphere(a, b, c, d, q), active)
 
 
 @_nondifferentiable
 @wp.func
-def _insphere_cooperative(a: wp.vec3d, b: wp.vec3d, c: wp.vec3d, d: wp.vec3d, q: wp.vec3d, active: bool) -> wp.int32:
-    return _insphere_f64.cooperative(_pack_insphere(a, b, c, d, q), active)
+def _insphere_cooperative(a: wp.vec3d, b: wp.vec3d, c: wp.vec3d, d: wp.vec3d, q: wp.vec3d, active: bool):
+    return _insphere_tile_f64(_pack_insphere(a, b, c, d, q), active)
+
+
+@wp.func
+def _insphere_cooperative_estimate(a: wp.vec3, b: wp.vec3, c: wp.vec3, d: wp.vec3, q: wp.vec3, active: bool):
+    return _insphere_tile_estimate(_pack_insphere(a, b, c, d, q), active)
+
+
+@_nondifferentiable
+@wp.func
+def _insphere_cooperative_estimate(a: wp.vec3d, b: wp.vec3d, c: wp.vec3d, d: wp.vec3d, q: wp.vec3d, active: bool):
+    return _insphere_tile_estimate_f64(_pack_insphere(a, b, c, d, q), active)
 
 
 @_public_predicate
 @wp.func
-def tile_insphere(a: Any, b: Any, c: Any, d: Any, q: Any, active: Any):
-    """Return a tile of exact signs, one per lane, that follow :func:`insphere`.
+def tile_insphere(a: Any, b: Any, c: Any, d: Any, q: Any, active: Any, estimate: bool = False):
+    """Return tiles of the sign, estimate and validity that :func:`insphere` gives each lane.
 
     Every lane of a tiled block must reach the call, including inactive
     padding lanes. The lanes share the work of each query that needs the
-    exact expansion. All sites must be finite and have the same precision
-    (binary32 or binary64). A zero sign marks a tie. The signs are
-    nondifferentiable.
+    exact expansion. All sites must have the same precision
+    (binary32 or binary64). The return values are nondifferentiable.
 
     The call does not compile for a CUDA device while ``wp.config.llvm_cuda``
     is enabled.
@@ -1288,12 +1462,18 @@ def tile_insphere(a: Any, b: Any, c: Any, d: Any, q: Any, active: Any):
         c: Tile holding each lane's third site on the sphere.
         d: Tile holding each lane's fourth site on the sphere.
         q: Tile holding each lane's query site.
-        active: Tile of ``bool`` values. A lane that passes ``False`` gets a
-            zero sign and adds no work.
+        active: Tile of ``bool`` values. A lane that passes ``False`` adds no
+            work and gets a zero sign, a NaN estimate and ``True``.
+        estimate: If ``True``, also compute the estimates. Otherwise they are
+            NaN. Pass a constant, so that a kernel that only reads the signs
+            compiles without the estimate code.
 
     Returns:
-        A tile of ``int32`` signs with one entry per lane.
-        :func:`warp.untile` gives each lane its own sign.
+        A tuple of three tiles ``(signs, estimates, valid)`` with one entry per
+        lane. They hold what :func:`insphere` returns for the lane's sites:
+        the exact sign as an ``int32``, the estimate in their precision, and
+        ``False`` where one of them is not finite. :func:`warp.untile` gives
+        each lane its own values.
 
     .. testcode::
 
@@ -1307,7 +1487,7 @@ def tile_insphere(a: Any, b: Any, c: Any, d: Any, q: Any, active: Any):
             c = wp.vec3(0.0, 1.0, 0.0)
             d = wp.vec3(0.0, 0.0, 1.0)
             q = wp.vec3(0.25)
-            signs = geo.tile_insphere(
+            signs, estimates, valid = geo.tile_insphere(
                 wp.tile(a), wp.tile(b), wp.tile(c), wp.tile(d), wp.tile(q), wp.tile(lane == 0)
             )
             sign = wp.untile(signs)
@@ -1318,13 +1498,26 @@ def tile_insphere(a: Any, b: Any, c: Any, d: Any, q: Any, active: Any):
         wp.launch_tiled(classify, dim=1, inputs=[out], block_dim=32)
         assert out.numpy()[0] == -1
     """
-    return wp.tile(
-        _insphere_cooperative(wp.untile(a), wp.untile(b), wp.untile(c), wp.untile(d), wp.untile(q), wp.untile(active))
-    )
+    if estimate:
+        sign, value, valid = _insphere_cooperative_estimate(
+            wp.untile(a), wp.untile(b), wp.untile(c), wp.untile(d), wp.untile(q), wp.untile(active)
+        )
+    else:
+        sign, value, valid = _insphere_cooperative(
+            wp.untile(a), wp.untile(b), wp.untile(c), wp.untile(d), wp.untile(q), wp.untile(active)
+        )
+    return wp.tile(sign), wp.tile(value), wp.tile(valid)
 
 
 _insphere_weighted = _make_operations("insphere_weighted", 3, lifted=True, weighted=True)
 _insphere_weighted_f64 = _make_operations("insphere_weighted_f64", 3, lifted=True, weighted=True, dtype=wp.float64)
+
+_insphere_weighted_tile, _insphere_weighted_tile_estimate = _make_tile_stage(
+    "insphere_weighted", 3, wp.float32, _insphere_weighted, lifted=True, weighted=True
+)
+_insphere_weighted_tile_f64, _insphere_weighted_tile_estimate_f64 = _make_tile_stage(
+    "insphere_weighted", 3, wp.float64, _insphere_weighted_f64, lifted=True, weighted=True
+)
 
 
 @wp.func
@@ -1686,8 +1879,8 @@ def _insphere_weighted_cooperative(
     wd: wp.float32,
     wq: wp.float32,
     active: bool,
-) -> wp.int32:
-    return _insphere_weighted.cooperative(_pack_insphere_weighted(a, b, c, d, q, wa, wb, wc, wd, wq), active)
+):
+    return _insphere_weighted_tile(_pack_insphere_weighted(a, b, c, d, q, wa, wb, wc, wd, wq), active)
 
 
 @_nondifferentiable
@@ -1704,22 +1897,67 @@ def _insphere_weighted_cooperative(
     wd: wp.float64,
     wq: wp.float64,
     active: bool,
-) -> wp.int32:
-    return _insphere_weighted_f64.cooperative(_pack_insphere_weighted(a, b, c, d, q, wa, wb, wc, wd, wq), active)
+):
+    return _insphere_weighted_tile_f64(_pack_insphere_weighted(a, b, c, d, q, wa, wb, wc, wd, wq), active)
+
+
+@wp.func
+def _insphere_weighted_cooperative_estimate(
+    a: wp.vec3,
+    b: wp.vec3,
+    c: wp.vec3,
+    d: wp.vec3,
+    q: wp.vec3,
+    wa: wp.float32,
+    wb: wp.float32,
+    wc: wp.float32,
+    wd: wp.float32,
+    wq: wp.float32,
+    active: bool,
+):
+    return _insphere_weighted_tile_estimate(_pack_insphere_weighted(a, b, c, d, q, wa, wb, wc, wd, wq), active)
+
+
+@_nondifferentiable
+@wp.func
+def _insphere_weighted_cooperative_estimate(
+    a: wp.vec3d,
+    b: wp.vec3d,
+    c: wp.vec3d,
+    d: wp.vec3d,
+    q: wp.vec3d,
+    wa: wp.float64,
+    wb: wp.float64,
+    wc: wp.float64,
+    wd: wp.float64,
+    wq: wp.float64,
+    active: bool,
+):
+    return _insphere_weighted_tile_estimate_f64(_pack_insphere_weighted(a, b, c, d, q, wa, wb, wc, wd, wq), active)
 
 
 @_public_predicate
 @wp.func
 def tile_insphere_weighted(
-    a: Any, b: Any, c: Any, d: Any, q: Any, wa: Any, wb: Any, wc: Any, wd: Any, wq: Any, active: Any
+    a: Any,
+    b: Any,
+    c: Any,
+    d: Any,
+    q: Any,
+    wa: Any,
+    wb: Any,
+    wc: Any,
+    wd: Any,
+    wq: Any,
+    active: Any,
+    estimate: bool = False,
 ):
-    """Return a tile of exact signs, one per lane, that follow :func:`insphere_weighted`.
+    """Return tiles of the sign, estimate and validity that :func:`insphere_weighted` gives each lane.
 
     Every lane of a tiled block must reach the call, including inactive
     padding lanes. The lanes share the work of each query that needs the
-    exact expansion. All sites and squared-distance weights must be finite
-    and have the same precision (binary32 or binary64). A zero sign marks a
-    tie. The signs are nondifferentiable.
+    exact expansion. All sites and squared-distance weights must have the same precision
+    (binary32 or binary64). The return values are nondifferentiable.
 
     The call does not compile for a CUDA device while ``wp.config.llvm_cuda``
     is enabled.
@@ -1742,12 +1980,18 @@ def tile_insphere_weighted(
             units.
         wq: Tile holding each lane's weight of ``q`` in squared-distance
             units.
-        active: Tile of ``bool`` values. A lane that passes ``False`` gets a
-            zero sign and adds no work.
+        active: Tile of ``bool`` values. A lane that passes ``False`` adds no
+            work and gets a zero sign, a NaN estimate and ``True``.
+        estimate: If ``True``, also compute the estimates. Otherwise they are
+            NaN. Pass a constant, so that a kernel that only reads the signs
+            compiles without the estimate code.
 
     Returns:
-        A tile of ``int32`` signs with one entry per lane.
-        :func:`warp.untile` gives each lane its own sign.
+        A tuple of three tiles ``(signs, estimates, valid)`` with one entry per
+        lane. They hold what :func:`insphere_weighted` returns for the lane's sites and squared-distance weights:
+        the exact sign as an ``int32``, the estimate in their precision, and
+        ``False`` where one of them is not finite. :func:`warp.untile` gives
+        each lane its own values.
 
     .. testcode::
 
@@ -1762,7 +2006,7 @@ def tile_insphere_weighted(
             d = wp.vec3(0.0, 0.0, 1.0)
             q = wp.vec3(0.25)
             zero = wp.tile(0.0)
-            signs = geo.tile_insphere_weighted(
+            signs, estimates, valid = geo.tile_insphere_weighted(
                 wp.tile(a), wp.tile(b), wp.tile(c), wp.tile(d), wp.tile(q), zero, zero, zero, zero, zero, wp.tile(lane == 0)
             )
             sign = wp.untile(signs)
@@ -1773,8 +2017,8 @@ def tile_insphere_weighted(
         wp.launch_tiled(classify, dim=1, inputs=[out], block_dim=32)
         assert out.numpy()[0] == -1
     """
-    return wp.tile(
-        _insphere_weighted_cooperative(
+    if estimate:
+        sign, value, valid = _insphere_weighted_cooperative_estimate(
             wp.untile(a),
             wp.untile(b),
             wp.untile(c),
@@ -1787,4 +2031,18 @@ def tile_insphere_weighted(
             wp.untile(wq),
             wp.untile(active),
         )
-    )
+    else:
+        sign, value, valid = _insphere_weighted_cooperative(
+            wp.untile(a),
+            wp.untile(b),
+            wp.untile(c),
+            wp.untile(d),
+            wp.untile(q),
+            wp.untile(wa),
+            wp.untile(wb),
+            wp.untile(wc),
+            wp.untile(wd),
+            wp.untile(wq),
+            wp.untile(active),
+        )
+    return wp.tile(sign), wp.tile(value), wp.tile(valid)
