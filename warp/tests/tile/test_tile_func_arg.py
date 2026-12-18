@@ -466,6 +466,17 @@ def tile_orientation_code(t: wp.tile[float, 11, 1]):
 
 
 @wp.func
+def query_kind_code(t: wp.tile[float, 4], query: wp.MeshQuery):
+    """Return 1 for a mesh query of any kind."""
+    return 1
+
+
+@wp.func
+def query_kind_code(t: wp.tile[float, 8], query: wp.MeshQueryAABB):
+    return 2
+
+
+@wp.func
 def double_any_shape(t: wp.tile[float]):
     """Multiply every element of a float tile of any shape by 2."""
     return t * 2.0
@@ -596,6 +607,25 @@ def test_declared_tile_overloads_by_shape(test, device):
     assert_np_equal(out.numpy(), np.array([1, 2]))
 
 
+def test_declared_tile_overloads_query_kind_first(test, device):
+    """Choose a declared overload by the kind of its query before the shape of its tile."""
+
+    @wp.kernel(enable_backward=False, module="unique")
+    def compute(mesh: wp.uint64, out: wp.array[int]):
+        query = wp.mesh_query_aabb(mesh, wp.vec3(-1.0, -1.0, -1.0), wp.vec3(1.0, 1.0, 1.0))
+        out[0] = query_kind_code(wp.tile_ones(dtype=float, shape=4), query)
+        out[1] = query_kind_code(wp.tile_ones(dtype=float, shape=8), query)
+
+    points = wp.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=wp.vec3, device=device)
+    indices = wp.array([0, 1, 2], dtype=int, device=device)
+    mesh = wp.Mesh(points=points, indices=indices)
+    out = wp.zeros(2, dtype=int, device=device)
+    wp.launch_tiled(compute, dim=[1], inputs=[mesh.id], outputs=[out], block_dim=BLOCK_DIM, device=device)
+
+    # The overload for AABB queries takes both calls, although the first tile has another shape.
+    assert_np_equal(out.numpy(), np.array([2, 2]))
+
+
 def test_func_replay_concrete_tile_shape(test, device):
     """Differentiate through a function whose replay is registered for one tile shape."""
 
@@ -690,6 +720,12 @@ add_function_test(
 )
 add_function_test(
     TestTileFuncArg, "test_declared_tile_overloads_by_shape", test_declared_tile_overloads_by_shape, devices=devices
+)
+add_function_test(
+    TestTileFuncArg,
+    "test_declared_tile_overloads_query_kind_first",
+    test_declared_tile_overloads_query_kind_first,
+    devices=devices,
 )
 add_function_test(
     TestTileFuncArg, "test_func_replay_concrete_tile_shape", test_func_replay_concrete_tile_shape, devices=devices

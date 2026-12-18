@@ -3883,19 +3883,22 @@ def scalars_equal_generic(a, b, match_generic=True):
     return is_native_type(a) and is_native_type(b) and a._wp_native_type_ is b._wp_native_type_
 
 
-def seq_match_ellipsis(a, b) -> bool:
+def seq_match_ellipsis(a, b, tile_shape_mismatches=None) -> bool:
     if not a or a[-1] is not Ellipsis or len(a) != 2:
         raise TypeError(f"An ellipsis sequence pattern must contain one type followed by Ellipsis, got {a!r}")
 
     # Compare the args against the type being repeated through the ellipsis.
     repeated_arg = a[0]
-    if not all(types_equal_generic(x, repeated_arg) for x in b):
+    if not all(types_equal_generic(x, repeated_arg, tile_shape_mismatches=tile_shape_mismatches) for x in b):
         return False
 
     return True
 
 
-def types_equal_generic(a, b, match_generic=True):
+def types_equal_generic(a, b, match_generic=True, tile_shape_mismatches=None):
+    # Two tile types are equal when their dtypes are, whatever their shapes. A caller that
+    # also needs to know about shapes passes a list as ``tile_shape_mismatches``: every pair
+    # of tiles that match but differ in shape adds an entry, and the comparison goes on.
     if match_generic:
         a_is_seq = True
         a_is_tuple = True
@@ -3939,12 +3942,13 @@ def types_equal_generic(a, b, match_generic=True):
                 # Delegate to comparing all the elements using the standard approach.
                 pass
             elif a_has_ellipsis:
-                return seq_match_ellipsis(a, b)
+                return seq_match_ellipsis(a, b, tile_shape_mismatches)
             elif b_has_ellipsis:
-                return seq_match_ellipsis(b, a)
+                return seq_match_ellipsis(b, a, tile_shape_mismatches)
 
             return len(a) == len(b) and all(
-                types_equal_generic(x, y, match_generic=match_generic) for x, y in zip(a, b, strict=True)
+                types_equal_generic(x, y, match_generic=match_generic, tile_shape_mismatches=tile_shape_mismatches)
+                for x, y in zip(a, b, strict=True)
             )
         elif a_is_seq or b_is_seq:
             # A sequence can only match to another sequence.
@@ -3985,7 +3989,17 @@ def types_equal_generic(a, b, match_generic=True):
         )
 
     if is_tile(a):
-        return type(a) is type(b) and types_equal_generic(a.dtype, b.dtype, match_generic=match_generic)
+        if type(a) is not type(b) or not types_equal_generic(a.dtype, b.dtype, match_generic=match_generic):
+            return False
+        if (
+            tile_shape_mismatches is not None
+            and a.shape is not Any
+            and b.shape is not Any
+            # a shape may be written as a list or as a tuple
+            and tuple(a.shape) != tuple(b.shape)
+        ):
+            tile_shape_mismatches.append((a, b))
+        return True
 
     if is_tile_stack(a):
         return (
