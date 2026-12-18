@@ -136,6 +136,7 @@ def default_suite(test_loader: unittest.TestLoader = unittest.defaultTestLoader)
     from warp.tests.fem.test_fem_quadrature import TestFemQuadrature
     from warp.tests.fem.test_fem_shape import TestFemShape
     from warp.tests.geometry.test_bvh import TestBvh
+    from warp.tests.geometry.test_bvh_query_knn import TestBvhQueryKnn
     from warp.tests.geometry.test_closest import TestClosest
     from warp.tests.geometry.test_delaunay import TestDelaunay
     from warp.tests.geometry.test_geometry_obb import TestGeometryOBB
@@ -368,6 +369,7 @@ def default_suite(test_loader: unittest.TestLoader = unittest.defaultTestLoader)
         TestBool,
         TestBuiltinsResolution,
         TestBvh,
+        TestBvhQueryKnn,
         TestCaptureMode,
         TestCaptureRelease,
         TestClangCUDA,
@@ -653,6 +655,7 @@ def debug_suite(test_loader: unittest.TestLoader = unittest.defaultTestLoader):
     from warp.tests.deterministic.test_deterministic_scatter import TestDeterministicScatter
     from warp.tests.fem.test_fem_linalg import TestFemLinalg
     from warp.tests.geometry.test_bvh import TestBvh
+    from warp.tests.geometry.test_bvh_query_knn import TestBvhQueryKnn
     from warp.tests.geometry.test_geometry_obb import TestGeometryOBB
     from warp.tests.geometry.test_grouped_bvh import TestGroupedBvh
     from warp.tests.geometry.test_hash_grid import TestHashGrid
@@ -915,6 +918,7 @@ def debug_suite(test_loader: unittest.TestLoader = unittest.defaultTestLoader):
         TestTileView,
         # Geometry
         TestBvh,
+        TestBvhQueryKnn,
         TestMesh,
         # Matrix
         TestMatLinalg,

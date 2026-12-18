@@ -3141,6 +3141,8 @@ Bounding Volume Hierarchies (BVH)
 The :class:`wp.Bvh <warp.Bvh>` class can be used to create a BVH for a group of bounding volumes. This object can then be traversed
 to determine which parts are intersected by a ray using :func:`wp.bvh_query_ray <warp._src.lang.bvh_query_ray>` and which parts overlap
 with a certain bounding volume using :func:`wp.bvh_query_aabb() <warp._src.lang.bvh_query_aabb>`.
+A BVH built over a point cloud can also be searched for the points nearest to a position using
+:func:`wp.bvh_query_nearest() <warp._src.lang.bvh_query_nearest>` and :func:`wp.bvh_query_knn() <warp._src.lang.bvh_query_knn>`.
 
 The following snippet demonstrates how to create a :class:`wp.Bvh <warp.Bvh>` object from 100 random bounding volumes:
 
@@ -3235,6 +3237,62 @@ a specified bounding box.
 
 The kernel is nearly identical to the ray-traversal example, except we obtain ``query`` using
 :func:`wp.bvh_query_aabb() <warp._src.lang.bvh_query_aabb>`.
+
+Example: BVH Nearest Neighbors
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+To search a point cloud, build the BVH from the points themselves by passing the same array as both bounds,
+and pass that array to the query as well. :func:`wp.bvh_query_nearest() <warp._src.lang.bvh_query_nearest>`
+returns the index of the nearest point. :func:`wp.bvh_query_knn() <warp._src.lang.bvh_query_knn>` finds the
+``k`` nearest points, which :func:`wp.bvh_query_next() <warp._src.lang.bvh_query_next>` then returns from
+nearest to farthest. The following kernel replaces each point by the average of itself and its nearest
+neighbors within a radius:
+
+.. code:: python
+
+    points = wp.array(rng.random(size=(1000, 3)), dtype=wp.vec3, device="cuda:0")
+    point_bvh = wp.Bvh(lowers=points, uppers=points)
+
+
+    @wp.kernel
+    def average_neighbors(
+        bvh_id: wp.handle,
+        points: wp.array[wp.vec3],
+        radius: float,
+        averages: wp.array[wp.vec3],
+    ):
+        tid = wp.tid()
+
+        # Up to eight other points closer than radius, nearest first
+        query = wp.bvh_query_knn(bvh_id, points, points[tid], radius, 8, exclude_index=tid)
+        neighbor = wp.int32(0)
+
+        total = points[tid]
+        count = float(1.0)
+        while wp.bvh_query_next(query, neighbor):
+            total += points[neighbor]
+            count += 1.0
+
+        averages[tid] = total / count
+
+
+    averages = wp.zeros_like(points)
+
+    wp.launch(
+        kernel=average_neighbors,
+        dim=len(points),
+        inputs=[point_bvh.id, points, 0.1, averages],
+        device="cuda:0",
+    )
+
+The number of neighbors ``k`` is fixed when the kernel is compiled, so it is a literal or a ``wp.static()``
+expression. The search is exact and is not differentiable: to differentiate a distance, compute it in the kernel
+from the returned indices, and the gradient treats the choice of neighbors as fixed. After moving the points,
+call :meth:`wp.Bvh.refit() <warp.Bvh.refit>` or :meth:`wp.Bvh.rebuild() <warp.Bvh.rebuild>` before the next query.
+
+To search several point clouds from one kernel, build one BVH over all of the points with a group index per
+point and pass a group's root, from :func:`wp.bvh_get_group_root() <warp._src.lang.bvh_get_group_root>`,
+as the ``root`` argument. The search then considers only the points of that group.
 
 .. _object lifetime pitfall:
 

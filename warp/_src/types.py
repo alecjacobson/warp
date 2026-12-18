@@ -3093,6 +3093,28 @@ class _BvhQuerySphere(BvhQuery):
     _wp_erase_to_ = BvhQuery
 
 
+class _BvhQueryKnn:
+    """Internal type of a k-nearest-neighbor query result; its capacity ``k`` is part of the type.
+
+    Unrelated to :class:`BvhQuery`: the search is complete when the query is created, so a
+    value only holds the selected neighbors and a cursor.
+    """
+
+
+_bvh_query_knn_types = {}
+
+
+def _bvh_query_knn_type(capacity: int) -> type:
+    """Return the :class:`_BvhQueryKnn` subclass holding up to ``capacity`` neighbors."""
+    if capacity not in _bvh_query_knn_types:
+        _bvh_query_knn_types[capacity] = type(
+            f"_BvhQueryKnn{capacity}",
+            (_BvhQueryKnn,),
+            {"_wp_native_name_": f"bvh_query_knn_t<{capacity}>", "capacity": capacity},
+        )
+    return _bvh_query_knn_types[capacity]
+
+
 class BvhQueryTiled:
     """Object used to track state during thread-block parallel BVH traversal."""
 
@@ -7024,7 +7046,12 @@ class BvhConstructor(enum.IntEnum):
 
 
 class Bvh:
-    """Bounding Volume Hierarchy (BVH) for accelerated spatial queries."""
+    """Bounding Volume Hierarchy (BVH) for accelerated spatial queries.
+
+    To search a point cloud for nearest neighbors, pass the points as both bounds,
+    ``Bvh(lowers=points, uppers=points)``, and call :func:`warp.bvh_query_nearest` or
+    :func:`warp.bvh_query_knn` in a kernel with the BVH's ``id`` and the same points.
+    """
 
     def __new__(cls, *args, **kwargs):
         instance = super().__new__(cls)
@@ -9777,7 +9804,9 @@ def get_type_code(arg_type) -> str:
             "Union type annotations are only supported at Python scope and are invalid in Warp kernels/functions"
         )
     elif isinstance(arg_type, type):
-        if is_native_type(arg_type):
+        if issubclass(arg_type, _BvhQueryKnn):
+            return f"bvhqk{arg_type.capacity}"
+        elif is_native_type(arg_type):
             return f"nt{arg_type._wp_native_type_.type_code}"
         elif hasattr(arg_type, "_wp_scalar_type_"):
             # vector/matrix type
