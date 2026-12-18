@@ -85,7 +85,16 @@ class _Operations(NamedTuple):
     sign: wp.Function
     estimate: wp.Function
     cooperative: wp.Function
+    cooperative_estimate: wp.Function
     slow_cooperative: wp.Function
+
+
+@wp.func
+def _window_digit(back: int, w0: wp.int64, w1: wp.int64, w2: wp.int64, w3: wp.int64):
+    # The digit ``back`` places below the leading one, from the four leading digits of an integer.
+    return wp.where(
+        back == 0, w0, wp.where(back == 1, w1, wp.where(back == 2, w2, wp.where(back == 3, w3, wp.int64(0))))
+    )
 
 
 @wp.func
@@ -114,9 +123,11 @@ def _magnitude_high_word(value: wp.float64):
 def _make_exponent_stage(name, dim, dtype, operations, *, lifted=False, weighted=False):
     """First-stage test in the input precision, including additive power weights.
 
-    Returns two functions that share the test. One returns the exact sign and
-    whether the operands are finite. The other also returns a determinant
-    estimate in the input precision, between those two values.
+    Returns three functions that share the test. The first returns the exact
+    sign and whether the operands are finite. The second also returns a
+    determinant estimate in the input precision, between those two values.
+    The third runs the test alone, for callers that continue with their own
+    later stages: it returns the certified sign with the determinant, or zero.
     """
     order = dim + int(lifted)
     degree = dim + 2 * int(lifted)
@@ -135,8 +146,8 @@ def _make_exponent_stage(name, dim, dtype, operations, *, lifted=False, weighted
         else:
             return _magnitude_high_word(v)
 
-    def make(estimate):
-        @wp.func(name=f"_{name}_exponent_{'estimate' if estimate else 'sign'}_{dtype.__name__}")
+    def make(mode):
+        @wp.func(name=f"_{name}_exponent_{mode}_{dtype.__name__}")
         def stage(points: Points):
             largest = int(0)
             largest_weight = int(0)
@@ -164,18 +175,56 @@ def _make_exponent_stage(name, dim, dtype, operations, *, lifted=False, weighted
                 if exponent >= threshold:
                     # A nonfinite operand makes a difference nonfinite, which puts
                     # the scale out of range, so a certified call has finite operands.
-                    if wp.static(estimate):
+                    if wp.static(mode == "estimate"):
                         return wp.where(value > dtype(0.0), 1, -1), value, True
-                    else:
+                    elif wp.static(mode == "sign"):
                         return wp.where(value > dtype(0.0), 1, -1), True
-            if wp.static(estimate):
+                    else:
+                        return wp.where(value > dtype(0.0), 1, -1), value
+            if wp.static(mode == "estimate"):
                 return operations.estimate(points)
-            else:
+            elif wp.static(mode == "sign"):
                 return operations.sign(points)
+            else:
+                return 0, dtype(0.0)
 
         return stage
 
-    return make(False), make(True)
+    return make("sign"), make("estimate"), make("certify")
+
+
+def _make_tile_stage(name, dim, dtype, operations, certify=None, *, lifted=False, weighted=False):
+    """Per-lane calls of a tiled block, with the stages of the scalar call.
+
+    A lane that ``certify`` settles takes no part in the block's filter and
+    expansion. Returns two functions of the packed operands and the lane's
+    ``active`` flag. Both return ``(sign, estimate, valid)``. The first leaves
+    the estimate NaN, the second fills it as the scalar call does.
+    """
+    Points = wp.types.matrix((dim + int(lifted) + 1, dim + int(weighted)), dtype)
+
+    @wp.func(name=f"_{name}_tile_sign_{dtype.__name__}")
+    def tile_sign(points: Points, active: bool):
+        certified = int(0)
+        if wp.static(certify is not None):
+            if active:
+                certified, _first = certify(points)
+        answer, valid = operations.cooperative(points, active and certified == 0)
+        return wp.where(certified != 0, certified, answer), dtype(wp.nan), valid
+
+    @wp.func(name=f"_{name}_tile_estimate_{dtype.__name__}")
+    def tile_estimate(points: Points, active: bool):
+        certified = int(0)
+        first = dtype(0.0)
+        if wp.static(certify is not None):
+            if active:
+                certified, first = certify(points)
+        answer, value, valid = operations.cooperative_estimate(points, active and certified == 0)
+        if certified != 0:
+            return certified, first, True
+        return answer, value, valid
+
+    return tile_sign, tile_estimate
 
 
 @wp.func
@@ -578,6 +627,90 @@ def _make_operations(name, dim, lifted, weighted=False, dtype=wp.float32):
             return sign, magnitude, True
         return filtered.sign, dtype(value), filtered.status == int(PredicateStatus.CERTIFIED)
 
+    @wp.func(name=f"_{name}_shared_estimate")
+    def shared_estimate(acc: Any):
+        # expansion_estimate() for the block's shared digits. The one lane that calls it
+        # normalizes the digits while reading them and keeps only the leading ones.
+        carry = wp.int64(0)
+        for k in range(wp.static(digits - 1)):
+            carry = (acc[k] + carry) >> _SHIFT
+        negative = acc[wp.static(digits - 1)] + carry < wp.int64(0)
+        carry = wp.int64(0)
+        complement = wp.int64(1)
+        # The leading nonzero digit, the three below it and whether a lower one is nonzero.
+        top = int(-1)
+        w0 = wp.int64(0)
+        w1 = wp.int64(0)
+        w2 = wp.int64(0)
+        w3 = wp.int64(0)
+        below = wp.int64(0)
+        h1 = wp.int64(0)
+        h2 = wp.int64(0)
+        h3 = wp.int64(0)
+        older = wp.int64(0)
+        value = wp.float64(0.0)
+        for k in range(wp.static(digits)):
+            word = acc[k] + carry
+            carry = word >> _SHIFT
+            digit = word & _MASK
+            if negative:
+                v = (_MASK - digit) + complement
+                digit = v & _MASK
+                complement = v >> _SHIFT
+            elif k == wp.static(digits - 1):
+                digit = word
+            if wp.static(double):
+                if digit != wp.int64(0):
+                    top = k
+                    w0 = digit
+                    w1 = h1
+                    w2 = h2
+                    w3 = h3
+                    below = older
+                older |= h3
+                h3 = h2
+                h2 = h1
+                h1 = digit
+            else:
+                value += wp.float64(digit) * _power_of_two(24 * k - wp.static(149 * degree))
+        if wp.static(double):
+            if top < 0:
+                return 0, wp.float64(0.0)
+            word_exponent = int(wp.cast(wp.float64(w0), wp.int64) >> wp.int64(52)) - 1023
+            high = 24 * top + word_exponent
+            exponent = high - wp.static(unit_exponent * degree)
+            cut = wp.max(high - 52, wp.static(unit_exponent * degree - 1074))
+            mantissa = wp.int64(0)
+            for j in range(53):
+                pos = cut + j
+                bit = (_window_digit(top - pos // 24, w0, w1, w2, w3) >> wp.int64(pos % 24)) & wp.int64(1)
+                mantissa |= bit << wp.int64(j)
+            back = top - (cut - 1) // 24
+            guard_word = _window_digit(back, w0, w1, w2, w3)
+            guard_mask = wp.int64(1) << wp.int64((cut - 1) % 24)
+            if (guard_word & guard_mask) != wp.int64(0):
+                sticky = (guard_word & (guard_mask - wp.int64(1))) | below
+                if back < 3:
+                    sticky |= w3
+                if back < 2:
+                    sticky |= w2
+                if back < 1:
+                    sticky |= w1
+                if sticky != wp.int64(0) or (mantissa & wp.int64(1)) != wp.int64(0):
+                    mantissa += wp.int64(1)
+            encoded = mantissa
+            if exponent > 1023:
+                encoded = wp.static(wp.int64(0x7FF0000000000000))
+            elif exponent >= -1022:
+                encoded += wp.int64(exponent + 1022) << wp.int64(52)
+            bits = wp.uint64(encoded)
+            if negative:
+                bits |= wp.static(wp.uint64(1 << 63))
+            return wp.where(negative, -1, 1), wp.cast(bits, wp.float64)
+        else:
+            sign = wp.where(value == wp.float64(0.0), 0, wp.where(negative, -1, 1))
+            return sign, wp.float32(wp.where(negative, -value, value))
+
     @wp.func(name=f"_{name}_expand_cooperative")
     def expand_cooperative(points: Points, lane: int):
         # One block expands one common set of operands.
@@ -589,6 +722,21 @@ def _make_operations(name, dim, lifted, weighted=False, dtype=wp.float32):
                 wp.tile_scatter_add(acc, offset + j, product[j], index < wp.static(num_terms))
         return expansion_sign(acc)
 
+    @wp.func(name=f"_{name}_expand_cooperative_estimate")
+    def expand_cooperative_estimate(points: Points, lane: int, wanted: bool):
+        # expand_cooperative(), with the sign and the estimate for the one lane that wants them.
+        acc = wp.tile_zeros(shape=wp.static(digits), dtype=wp.int64, storage="shared")
+        for batch in range((wp.static(num_terms) + wp.block_dim() - 1) // wp.block_dim()):
+            index = batch * wp.block_dim() + lane
+            offset, product = term(points, wp.min(index, wp.static(num_terms - 1)))
+            for j in range(wp.static(product_digits)):
+                wp.tile_scatter_add(acc, offset + j, product[j], index < wp.static(num_terms))
+        answer = int(0)
+        value = dtype(0.0)
+        if wanted:
+            answer, value = shared_estimate(acc)
+        return answer, value
+
     @wp.func(name=f"_{name}_slow_cooperative")
     def slow_cooperative(points: Points):
         return expand_cooperative(points, _block_lane())
@@ -597,10 +745,12 @@ def _make_operations(name, dim, lifted, weighted=False, dtype=wp.float32):
     def cooperative(points: Points, active: bool):
         lane = _block_lane()
         answer = int(0)
+        valid = True
         pending = int(-1)
         if active:
             filtered = fast_filter(points)
             answer = filtered.sign
+            valid = filtered.status != int(PredicateStatus.INVALID)
             if filtered.status == int(PredicateStatus.UNCERTAIN):
                 pending = lane
         # Register-resident input may come from arbitrary caller arithmetic.
@@ -616,6 +766,37 @@ def _make_operations(name, dim, lifted, weighted=False, dtype=wp.float32):
             if lane == owner:
                 answer = completed
                 pending = -1
-        return answer
+        return answer, valid
 
-    return _Operations(approx, fast_filter, expand_sign, sign, estimate, cooperative, slow_cooperative)
+    @wp.func(name=f"_{name}_cooperative_estimate")
+    def cooperative_estimate(points: Points, active: bool):
+        # The stages of estimate(), with the block sharing each expansion.
+        lane = _block_lane()
+        answer = int(0)
+        value = dtype(wp.nan)
+        valid = True
+        pending = int(-1)
+        if active:
+            filtered, wide = filter_estimate(points)
+            answer = filtered.sign
+            value = dtype(wide)
+            valid = filtered.status != int(PredicateStatus.INVALID)
+            if filtered.status == int(PredicateStatus.UNCERTAIN):
+                pending = lane
+        flat = wp.cast(points, Flat)
+        operands = wp.tile(flat, preserve_type=True)
+        while True:
+            owner = wp.tile_max(wp.tile(pending))[0]
+            if owner < 0:
+                break
+            chosen = wp.cast(wp.tile_extract(operands, owner), Points)
+            exact, magnitude = expand_cooperative_estimate(chosen, lane, lane == owner)
+            if lane == owner:
+                answer = exact
+                value = magnitude
+                pending = -1
+        return answer, value, valid
+
+    return _Operations(
+        approx, fast_filter, expand_sign, sign, estimate, cooperative, cooperative_estimate, slow_cooperative
+    )
