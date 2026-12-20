@@ -775,6 +775,23 @@ def test_empty_bvh_queries(test, device):
     test.assertEqual(hits.numpy()[0], 0)
 
 
+def test_empty_bvh_refit_rebuild(test, device):
+    """Refit and rebuild a BVH that has no items, then query it."""
+    constructors = ["sah", "median"] + (["lbvh"] if device.is_cuda else [])
+    if wp.is_cubql_available():
+        constructors.append("cubql")
+    for constructor in constructors:
+        with test.subTest(constructor=constructor):
+            bounds = wp.empty(0, dtype=wp.vec3, device=device)
+            bvh = wp.Bvh(bounds, bounds, constructor=constructor)
+            bvh.refit()
+            bvh.rebuild()
+            bvh.refit()
+            hits = wp.zeros(1, dtype=int, device=device)
+            wp.launch(bvh_query_aabb, dim=1, inputs=[bvh.id, wp.vec3(-1.0), wp.vec3(1.0), hits], device=device)
+            test.assertEqual(hits.numpy()[0], 0)
+
+
 def test_tile_bvh_query(test, device):
     """Test tile-based BVH query and compare with single-threaded version."""
     rng = np.random.default_rng(456)
@@ -1490,6 +1507,7 @@ add_function_test(
 )
 add_function_test(TestBvh, "test_bvh_refit_root_leaves", test_bvh_refit_root_leaves, devices=cuda_devices)
 add_function_test(TestBvh, "test_empty_bvh_queries", test_empty_bvh_queries, devices=devices)
+add_function_test(TestBvh, "test_empty_bvh_refit_rebuild", test_empty_bvh_refit_rebuild, devices=devices)
 add_function_test(TestBvh, "test_lbvh_equal_keys_balanced", test_lbvh_equal_keys_balanced, devices=cuda_devices)
 add_function_test(TestBvh, "test_lbvh_mixed_scale_leaves", test_lbvh_mixed_scale_leaves, devices=cuda_devices)
 add_function_test(TestBvh, "test_tile_bvh_query_aabb", test_tile_bvh_query, devices=devices)

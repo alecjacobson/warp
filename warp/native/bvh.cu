@@ -686,6 +686,17 @@ bool bvh_create_device(
     if (constructor_type == BVH_CONSTRUCTOR_SAH || constructor_type == BVH_CONSTRUCTOR_MEDIAN)
     // CPU based constructors
     {
+        if (num_items == 0) {
+            // a tree without items has no nodes to build on the CPU or to copy to the device
+            bvh_device_on_host.leaf_size = leaf_size;
+            bvh_device_on_host.item_lowers = lowers;
+            bvh_device_on_host.item_uppers = uppers;
+            bvh_device_on_host.item_groups = groups;
+            bvh_device_on_host.context = context ? context : wp_cuda_context_get_current();
+            bvh_device_on_host.constructor_type = constructor_type;
+            return true;
+        }
+
         // copy bounds back to CPU
         std::vector<vec3> lowers_host(num_items);
         std::vector<vec3> uppers_host(num_items);
