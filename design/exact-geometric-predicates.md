@@ -512,66 +512,68 @@ The tile calls are generic over the type of their tiles, and Warp instantiates t
 
 #### Scalar stages and the estimate in the tile calls
 
-The `tile_` calls take each lane through the stages of the scalar call and return its three values as tiles. In the revision before, they started at the FP64 filter and returned a tile of signs. Both revisions ran on the RTX PRO 6000 Blackwell MIG 1g.24gb with NVRTC 13.2 at a block width of 32. Three processes per revision alternated under the exclusive GPU lock, and each timed 21 replays of a captured graph per kernel. The scalar kernel, whose code is the same in both, served as the control. Over the 42 batches it took between 0.99 and 1.05 of its earlier time, and between 0.99 and 1.01 in all but one. Every kernel returned the same signs in both revisions.
+The `tile_` calls take each lane through the stages of the scalar call and return its three values as tiles. In the revision before, they started at the FP64 filter and returned a tile of signs. Both revisions ran on the RTX PRO 6000 Blackwell MIG 1g.24gb with NVRTC 13.2 at a block width of 32. Three processes per revision alternated under the exclusive GPU lock, and each timed 41 replays of a captured graph per kernel. Each rotation held one pair of kernels that take the same arrays, in shuffled order: the scalar and the tile call for the signs, or one call with and without the estimate. On the batches of a million calls a kernel's time depends on the kernel that ran before it. The scalar FP32 `orient2d` kernel takes 25 µs after itself and 38 µs after the kernel that also stores the estimates, which in turn takes 47 µs after itself and 27 µs after the sign-only kernel. A rotation over all four kernels therefore misstates the sign-only times of those batches, and no rotation gives the cost of the estimate on them. The scalar kernel, whose code is the same in both revisions, took between 0.98 and 1.01 of its earlier time over the 42 batches. Every kernel returned the same signs in both revisions.
 
-**Signs.** Median microseconds for an easy batch of 1,048,576 calls, which the first stage certifies where a family has one:
+**Signs.** Median microseconds for an easy batch of 1,048,576 calls, which the first stage certifies where a family has one. Bold marks the faster of the two tile revisions. The scalar call is the reference that a tile call can approach on a batch without retries:
 
-| Predicate | Sites | Scalar | Tile, before | Tile, now | Now / before |
+| Predicate | Sites | Scalar (reference) | Tile, before | Tile, now | Now / before |
 | --- | --- | ---: | ---: | ---: | ---: |
-| `orient2d` | FP32 | **37.1** | 131.3 | 58.6 | 0.45 |
-| `orient2d` | FP64 | **164.4** | 165.3 | 166.1 | 1.00 |
-| `orient3d` | FP32 | **160.5** | 267.9 | 162.3 | 0.61 |
-| `orient3d` | FP64 | 295.9 | 297.2 | **295.6** | 0.99 |
-| `incircle` | FP32 | **117.3** | 266.4 | 119.6 | 0.45 |
-| `incircle` | FP64 | **268.9** | 272.7 | 272.8 | 1.00 |
-| `incircle_weighted` | FP32 | **160.7** | 339.8 | 162.9 | 0.48 |
-| `incircle_weighted` | FP64 | **344.3** | 348.7 | 348.5 | 1.00 |
-| `insphere` | FP32 | **504.7** | 514.7 | 514.9 | 1.00 |
-| `insphere` | FP64 | 607.2 | **526.3** | 526.7 | 1.00 |
-| `insphere_weighted` | FP32 | **598.6** | 610.4 | 610.2 | 1.00 |
-| `insphere_weighted` | FP64 | 725.4 | 627.4 | **627.1** | 1.00 |
+| `orient2d` | FP32 | 25.0 | 131.4 | **54.8** | 0.42 |
+| `orient2d` | FP64 | 154.9 | 156.0 | **155.5** | 1.00 |
+| `orient3d` | FP32 | 155.5 | 268.7 | **156.1** | 0.58 |
+| `orient3d` | FP64 | 289.8 | 291.8 | **289.1** | 0.99 |
+| `incircle` | FP32 | 109.2 | 266.3 | **109.8** | 0.41 |
+| `incircle` | FP64 | 268.9 | **272.5** | 272.6 | 1.00 |
+| `incircle_weighted` | FP32 | 156.0 | 339.4 | **156.5** | 0.46 |
+| `incircle_weighted` | FP64 | 343.9 | 348.2 | **347.8** | 1.00 |
+| `insphere` | FP32 | 505.3 | **514.6** | 514.9 | 1.00 |
+| `insphere` | FP64 | 606.6 | **525.5** | 525.7 | 1.00 |
+| `insphere_weighted` | FP32 | 598.2 | **610.2** | 610.3 | 1.00 |
+| `insphere_weighted` | FP64 | 725.1 | 626.6 | **626.6** | 1.00 |
 
-The FP64 circle tests and both precisions of the sphere tests have no first stage, and their tile calls did not change. With the coordinates scaled out of the first stage's exponent window, so that it declines every call, the tile call took between 1.00 and 1.02 of its earlier time for five of the six families that have the stage, and 1.29 for FP64 `orient3d` (297.1 to 382.2 µs; the scalar call takes 466.9 µs). A batch in which 1% of the calls need the expansion took 0.98 to 1.01 of its earlier time over the twelve pairs of family and precision, and a batch of 256 calls that all need it 1.00 to 1.01, so the synchronization that ends each shared expansion has no measurable cost. Every sign-only kernel kept its stack size, and its register count stayed the same or fell: FP32 `orient2d` (46 to 42), FP64 `orient2d` (60 to 58).
+The FP64 circle tests and both precisions of the sphere tests have no first stage, and their tile calls did not change. With the coordinates scaled out of the first stage's exponent window, so that it declines every call, the tile call took between 1.00 and 1.03 of its earlier time for five of the six families that have the stage, and 1.31 for FP64 `orient3d` (291.9 to 381.6 µs; the scalar call takes 467.5 µs). A batch in which 1% of the calls need the expansion took 0.98 to 1.01 of its earlier time over the twelve pairs of family and precision, and a batch of 256 calls that all need it 1.00 to 1.01, so the synchronization that ends each shared expansion has no measurable cost. Every sign-only kernel kept its stack size, and its register count stayed the same or fell: FP32 `orient2d` (46 to 42), FP64 `orient2d` (60 to 58).
 
-**Estimates.** Time of the tile call with `estimate=True` over the time of the tile call for the signs, on the same batches:
+On the easy batch the tile call now takes 1.00 to 1.02 of the scalar time, with two exceptions. For the FP64 sphere tests it takes 0.87 and 0.86. For FP32 `orient2d`, the cheapest test, it takes 2.2 times as long, because the fixed cost of a tile call is visible there. A scalar kernel launched in 32-thread blocks takes 36.7 µs against 25.0 µs in 64-thread or wider blocks, and 40.1 µs through `wp.launch_tiled()`. The reduction that asks whether any lane retries brings it to 41.8 µs, and the scan that gives each lane its index in the block to 53.9 µs. With 64-thread blocks the tile call takes 46.8 µs. The same scan and reduction added to the scalar FP32 `orient3d` kernel change its 156 µs by less than 1 µs. Asking whether any lane retries before the scan, with one more reduction, took the `orient2d` batch from 54.6 to 49.1 µs. It left the other batches without retries at 0.95 to 1.00 of their time and those with retries at 0.99 to 1.03, and is not adopted.
 
-| Predicate | Sites | Easy batch | First stage declines | 1% need the expansion | All need the expansion |
-| --- | --- | ---: | ---: | ---: | ---: |
-| `orient2d` | FP32 | 1.08 | 1.06 | 1.28 | 2.47 |
-| `orient2d` | FP64 | 1.05 | 1.05 | 1.85 | 3.08 |
-| `orient3d` | FP32 | 1.03 | 1.02 | 1.32 | 2.01 |
-| `orient3d` | FP64 | 1.06 | 1.00 | 1.74 | 2.36 |
-| `incircle` | FP32 | 1.01 | 1.02 | 1.35 | 1.64 |
-| `incircle` | FP64 | 1.00 |  | 1.65 | 1.99 |
-| `incircle_weighted` | FP32 | 1.02 | 1.02 | 1.26 | 1.46 |
-| `incircle_weighted` | FP64 | 1.00 |  | 1.60 | 1.88 |
-| `insphere` | FP32 | 1.01 |  | 1.08 | 1.10 |
-| `insphere` | FP64 | 1.00 |  | 1.16 | 1.19 |
-| `insphere_weighted` | FP32 | 1.01 |  | 1.06 | 1.08 |
-| `insphere_weighted` | FP64 | 1.00 |  | 1.14 | 1.17 |
+**Estimates.** On a batch without retries the estimate adds no arithmetic: a certified lane returns the value that its certifying stage computed. What such a batch of a million calls costs more is the second output array of the benchmark kernel, which the rotation cannot separate from the order of the kernels, so no ratio is given for it. With retries, on batches of 8,192 FP32 or 1,024 FP64 calls of which 1% need the expansion and of 256 calls that all need it, the time of the tile call with `estimate=True` over the time of the tile call for the signs is:
 
-A certified lane takes its estimate from the stage that certified it, at up to 8% more than the sign. A lane that needs the expansion also converts the shared digits, and its block waits for it. When every call needs the expansion, the conversions of a block run one after another and the estimate costs up to 3.08 times the signs (FP64 `orient2d`). The scalar call is the faster one on such a batch with or without the estimate. With 1% of the calls in need of the expansion, median microseconds per batch of 8,192 FP32 or 1,024 FP64 calls:
+| Predicate | Sites | 1% need the expansion | All need the expansion |
+| --- | --- | ---: | ---: |
+| `orient2d` | FP32 | 1.30 | 2.47 |
+| `orient2d` | FP64 | 1.85 | 3.08 |
+| `orient3d` | FP32 | 1.31 | 2.01 |
+| `orient3d` | FP64 | 1.72 | 2.36 |
+| `incircle` | FP32 | 1.34 | 1.64 |
+| `incircle` | FP64 | 1.65 | 1.99 |
+| `incircle_weighted` | FP32 | 1.24 | 1.45 |
+| `incircle_weighted` | FP64 | 1.60 | 1.88 |
+| `insphere` | FP32 | 1.08 | 1.10 |
+| `insphere` | FP64 | 1.16 | 1.19 |
+| `insphere_weighted` | FP32 | 1.06 | 1.08 |
+| `insphere_weighted` | FP64 | 1.14 | 1.17 |
+
+A lane that needs the expansion converts the shared digits, and its block waits for it. When every call needs the expansion, the conversions of a block run one after another and the estimate costs up to 3.08 times the signs (FP64 `orient2d`). The scalar call is the faster one on such a batch with or without the estimate. With 1% of the calls in need of the expansion, in median microseconds per batch:
 
 | Predicate | Sites | Scalar, signs | Scalar, estimate | Tile, signs | Tile, estimate |
 | --- | --- | ---: | ---: | ---: | ---: |
-| `orient2d` | FP32 | **11.5** | **14.0** | 12.5 | 16.0 |
-| `orient2d` | FP64 | **14.6** | **26.9** | 16.4 | 30.2 |
-| `orient3d` | FP32 | 19.1 | **21.8** | **17.8** | 23.6 |
-| `orient3d` | FP64 | 23.9 | **38.2** | **22.8** | 39.6 |
-| `incircle` | FP32 | 33.1 | 36.0 | **26.5** | **35.9** |
-| `incircle` | FP64 | 42.0 | 63.9 | **30.7** | **50.6** |
-| `incircle_weighted` | FP32 | 40.4 | 42.9 | **27.8** | **34.9** |
-| `incircle_weighted` | FP64 | 48.4 | 74.4 | **34.1** | **54.5** |
-| `insphere` | FP32 | 312.9 | 307.0 | **138.2** | **149.0** |
-| `insphere` | FP64 | 358.6 | 464.2 | **92.9** | **107.6** |
-| `insphere_weighted` | FP32 | 418.4 | 414.4 | **125.8** | **133.1** |
-| `insphere_weighted` | FP64 | 982.9 | 1029.0 | **102.0** | **116.7** |
+| `orient2d` | FP32 | **11.5** | **14.0** | 12.3 | 15.9 |
+| `orient2d` | FP64 | **14.7** | **26.8** | 16.4 | 30.3 |
+| `orient3d` | FP32 | 19.2 | **21.8** | **18.0** | 23.6 |
+| `orient3d` | FP64 | 23.9 | **38.2** | **23.1** | 39.7 |
+| `incircle` | FP32 | 32.8 | **36.0** | **26.9** | 36.2 |
+| `incircle` | FP64 | 42.1 | 64.0 | **30.6** | **50.7** |
+| `incircle_weighted` | FP32 | 40.1 | 43.0 | **28.0** | **34.8** |
+| `incircle_weighted` | FP64 | 48.5 | 73.8 | **34.2** | **54.7** |
+| `insphere` | FP32 | 313.1 | 309.1 | **137.5** | **148.9** |
+| `insphere` | FP64 | 358.4 | 462.1 | **93.1** | **107.7** |
+| `insphere_weighted` | FP32 | 412.4 | 409.5 | **125.3** | **132.9** |
+| `insphere_weighted` | FP64 | 982.5 | 1020.8 | **102.1** | **116.7** |
 
 Bold marks the faster call for the signs and the faster call for the estimate.
 
-A tile kernel with the estimate compiled to between 50 and 122 registers and to the stack of its sign-only kernel, 48 to 640 bytes per thread. The FP64 scalar kernels with the estimate compiled to 255 registers and 4.7 to 10.2 KB of stack. The owner reads the shared digits in place for this reason. A first version copied them into every lane and converted the owner's copy with the scalar code. Its FP64 kernels compiled to 255 registers and 2.7 to 6.5 KB of stack, and its estimate cost up to 2.57 times the signs with 1% of the calls in need of the expansion and up to 4.30 times with all of them (now 1.85 and 3.08).
+A tile kernel with the estimate compiled to between 50 and 122 registers and to the stack of its sign-only kernel, 48 to 640 bytes per thread. The FP64 scalar kernels with the estimate compiled to 255 registers and 4.7 to 10.2 KB of stack. The owner reads the shared digits in place for this reason. A first version copied them into every lane and converted the owner's copy with the scalar code. Its FP64 kernels compiled to 255 registers and 2.7 to 6.5 KB of stack. Its estimate cost up to 2.57 times the signs with 1% of the calls in need of the expansion and up to 4.30 times with all of them, where the version that reads in place costs 1.85 and 3.08.
 
-On one core of the AMD EPYC 9B45, where a block is one lane wide, two processes per revision alternated. The sign-only tile call took 0.56 to 0.76 of its earlier time on the easy batch for the six pairs with a first stage and 1.06 to 1.19 when the stage declines every call. The estimate cost 0.91 to 1.57 times the signs over all batches, and the control took 0.93 to 1.09 of its earlier time. On both devices every tile estimate was bit-identical to the scalar estimate of the same sites.
+On one core of the AMD EPYC 9B45, where a block is one lane wide, two processes per revision alternated. The sign-only tile call took 0.56 to 0.76 of its earlier time on the easy batch for the six pairs with a first stage and 1.06 to 1.19 when the stage declines every call. The estimate cost 0.97 to 1.56 times the signs on the batches with retries, and the control took 0.89 to 1.10 of its earlier time. With no other lane to share an expansion with, the tile call takes 0.97 to 4.28 of the scalar time on the easy batch. In the unit tests and in a comparison on extreme inputs, every tile estimate is bit-identical to the scalar estimate of the same sites on both devices.
 
 #### Caller compiler-flag timings
 
@@ -870,7 +872,7 @@ gpu_run exclusive uv run --with scipy -m tools.experiments.profile_ffhull_predic
 
 #### Does the FP64 orientation exponent test generalize?
 
-Keep the exponent test as the first stage of scalar FP64 `orient3d`. Independent callers show a benefit when most calls certify here and predicate arithmetic accounts for a material part of runtime. The test has a measurable cost when it declines most calls. These results apply to scalar signs. Estimates and split filters use different entry points. The tile calls run the same first stage before their filter. When it declines every call of an FP64 `orient3d` batch, the tile call takes 1.29 times as long as without it. [Measurements](#scalar-stages-and-the-estimate-in-the-tile-calls)
+Keep the exponent test as the first stage of scalar FP64 `orient3d`. Independent callers show a benefit when most calls certify here and predicate arithmetic accounts for a material part of runtime. The test has a measurable cost when it declines most calls. These results apply to scalar signs. Estimates and split filters use different entry points. The tile calls run the same first stage before their filter. When it declines every call of an FP64 `orient3d` batch, the tile call takes 1.31 times as long as without it. [Measurements](#scalar-stages-and-the-estimate-in-the-tile-calls)
 
 **Correctness.** The [bound](#implemented-arithmetic) uses only the four stored sites. For the largest absolute translated coordinate `M` with binary exponent `e`, the test uses `2^(3e − 37)` as a sufficient determinant magnitude. This threshold is at most eight times the previous `2^-40 M³` threshold. The exponent window keeps the calculation in the previously justified range. An inconclusive test, including a possible zero, takes the previous exact path. Uniform power-of-two rescaling within the window preserves the mathematical comparison. Crossing the window can change which stage supplies the sign.
 
