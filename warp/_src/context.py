@@ -651,9 +651,18 @@ class Function:
             if fallback is not None:
                 return fallback
 
+        # A template is chosen like a declared overload: one whose tile parameters have the
+        # shapes of the arguments wins, and the first that differs only in a tile shape is
+        # the fallback. Only the chosen template is instantiated.
+        template = None
+        template_supplied_types = None
         for f in self.user_templates.values():
-            if not warp._src.codegen.func_match_args(f, arg_types, kwarg_types):
+            if not warp._src.codegen.func_match_args(f, arg_types, kwarg_types, tile_shape_mismatches=shape_mismatches):
+                shape_mismatches.clear()
                 continue
+
+            same_tile_shapes = not shape_mismatches
+            shape_mismatches.clear()
 
             # The match above bound every argument to a parameter, so positional
             # arguments fill the leading parameters and the others are named.
@@ -675,39 +684,53 @@ class Function:
                     args_matched = False
                     break
 
-            if args_matched:
-                # instantiate this function with the specified argument types,
-                # taking the type of each argument left out from its default
+            if not args_matched:
+                continue
 
-                overload_annotations = {}
-                for name, template_type in f.input_types.items():
-                    if name in supplied_types:
-                        arg_type = supplied_types[name]
-                    else:
-                        arg_type = warp._src.types.strip_reference(warp._src.codegen.get_arg_type(f.defaults[name]))
+            if same_tile_shapes:
+                template = f
+                template_supplied_types = supplied_types
+                break
 
-                    if warp._src.types.is_warp_function_annotation(template_type) and isinstance(arg_type, Function):
-                        overload_annotations[name] = template_type
-                    else:
-                        overload_annotations[name] = arg_type
+            if template is None:
+                template = f
+                template_supplied_types = supplied_types
 
-                ovl = shallowcopy(f)
-                ovl.adj = warp._src.codegen.Adjoint(f.func, overload_annotations, source=f.adj.source)
-                ovl.input_types = overload_annotations
-                ovl.value_func = None
-                ovl.generic_parent = f
+        if template is not None:
+            # instantiate this function with the specified argument types,
+            # taking the type of each argument left out from its default
+            f = template
+            supplied_types = template_supplied_types
 
-                sig = warp._src.types.get_signature(
-                    list(overload_annotations.values()), func_name=self.key, arg_names=list(overload_annotations.keys())
-                )
-                if any(warp._src.types.is_tile(t) for t in overload_annotations.values()):
-                    # The generated code declares tile parameters as template parameters, so
-                    # instantiations that differ only in a tile type need distinct names.
-                    suffix = hashlib.sha256(sig.encode("utf-8")).hexdigest()[:12]
-                    ovl.native_func = f"{f.native_func}_tile_{suffix}"
-                self.user_overloads[sig] = ovl
+            overload_annotations = {}
+            for name, template_type in f.input_types.items():
+                if name in supplied_types:
+                    arg_type = supplied_types[name]
+                else:
+                    arg_type = warp._src.types.strip_reference(warp._src.codegen.get_arg_type(f.defaults[name]))
 
-                return ovl
+                if warp._src.types.is_warp_function_annotation(template_type) and isinstance(arg_type, Function):
+                    overload_annotations[name] = template_type
+                else:
+                    overload_annotations[name] = arg_type
+
+            ovl = shallowcopy(f)
+            ovl.adj = warp._src.codegen.Adjoint(f.func, overload_annotations, source=f.adj.source)
+            ovl.input_types = overload_annotations
+            ovl.value_func = None
+            ovl.generic_parent = f
+
+            sig = warp._src.types.get_signature(
+                list(overload_annotations.values()), func_name=self.key, arg_names=list(overload_annotations.keys())
+            )
+            if any(warp._src.types.is_tile(t) for t in overload_annotations.values()):
+                # The generated code declares tile parameters as template parameters, so
+                # instantiations that differ only in a tile type need distinct names.
+                suffix = hashlib.sha256(sig.encode("utf-8")).hexdigest()[:12]
+                ovl.native_func = f"{f.native_func}_tile_{suffix}"
+            self.user_overloads[sig] = ovl
+
+            return ovl
 
         # failed  to find overload
         return None

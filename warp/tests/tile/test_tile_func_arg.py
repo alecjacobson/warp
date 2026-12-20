@@ -466,6 +466,17 @@ def tile_orientation_code(t: wp.tile[float, 11, 1]):
 
 
 @wp.func
+def tile_orientation_code_with_value(t: wp.tile[float, 1, 11], value: Any):
+    """Return 1 for a row tile and a value of any type."""
+    return 1
+
+
+@wp.func
+def tile_orientation_code_with_value(t: wp.tile[float, 11, 1], value: Any):
+    return 2
+
+
+@wp.func
 def query_kind_code(t: wp.tile[float, 4], query: wp.MeshQuery):
     """Return 1 for a mesh query of any kind."""
     return 1
@@ -607,6 +618,22 @@ def test_declared_tile_overloads_by_shape(test, device):
     assert_np_equal(out.numpy(), np.array([1, 2]))
 
 
+def test_generic_tile_overloads_by_shape(test, device):
+    """Resolve generic overloads that differ only in the order of their tile dimensions."""
+
+    @wp.kernel(enable_backward=False, module="unique")
+    def compute():
+        row = wp.tile_ones(dtype=float, shape=(1, 11))
+        column = wp.tile_ones(dtype=float, shape=(11, 1))
+        # The second call finds the first overload already instantiated for a row tile.
+        wp.expect_eq(tile_orientation_code_with_value(row, 1), 1)
+        wp.expect_eq(tile_orientation_code_with_value(column, 1), 2)
+        wp.expect_eq(tile_orientation_code_with_value(column, 1.0), 2)
+        wp.expect_eq(tile_orientation_code_with_value(row, 1.0), 1)
+
+    wp.launch_tiled(compute, dim=[1], block_dim=BLOCK_DIM, device=device)
+
+
 def test_declared_tile_overloads_query_kind_first(test, device):
     """Choose a declared overload by the kind of its query before the shape of its tile."""
 
@@ -720,6 +747,9 @@ add_function_test(
 )
 add_function_test(
     TestTileFuncArg, "test_declared_tile_overloads_by_shape", test_declared_tile_overloads_by_shape, devices=devices
+)
+add_function_test(
+    TestTileFuncArg, "test_generic_tile_overloads_by_shape", test_generic_tile_overloads_by_shape, devices=devices
 )
 add_function_test(
     TestTileFuncArg,
