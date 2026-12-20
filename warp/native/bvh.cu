@@ -508,28 +508,30 @@ __global__ void compute_total_bounds(
 
     const int tid = blockStart + threadIdx.x;
 
-    if (tid < num_items) {
-        vec3 lower = item_lowers[tid];
-        vec3 upper = item_uppers[tid];
+    // The reductions and the barrier between them are block-wide operations, so every lane of the block calls them,
+    // also in the last block, where the lanes past the last item have nothing to load. numValid keeps those lanes
+    // out of the results.
+    const bool valid = tid < num_items;
+    const vec3 lower = valid ? item_lowers[tid] : vec3(0.0f);
+    const vec3 upper = valid ? item_uppers[tid] : vec3(0.0f);
 
-        vec3 block_upper = BlockReduce(temp_storage).Reduce(upper, Vec3Max, numValid);
+    vec3 block_upper = BlockReduce(temp_storage).Reduce(upper, Vec3Max, numValid);
 
-        // sync threads because second reduce uses same temp storage as first
-        __syncthreads();
+    // sync threads because second reduce uses same temp storage as first
+    __syncthreads();
 
-        vec3 block_lower = BlockReduce(temp_storage).Reduce(lower, Vec3Min, numValid);
+    vec3 block_lower = BlockReduce(temp_storage).Reduce(lower, Vec3Min, numValid);
 
-        // an item is as large as the longest edge of its bounds
-        const vec3 edges = upper - lower;
-        const float size = wp::max(edges[0], wp::max(edges[1], edges[2]));
-        const float block_min_size = BlockReduceSize(temp_storage_size).Reduce(size, MinF32(), numValid);
+    // an item is as large as the longest edge of its bounds
+    const vec3 edges = upper - lower;
+    const float size = wp::max(edges[0], wp::max(edges[1], edges[2]));
+    const float block_min_size = BlockReduceSize(temp_storage_size).Reduce(size, MinF32(), numValid);
 
-        if (threadIdx.x == 0) {
-            // write out block results, expanded by the radius
-            atomic_max(total_upper, block_upper);
-            atomic_min(total_lower, block_lower);
-            atomic_min(&key_state->min_item_size, block_min_size);
-        }
+    if (threadIdx.x == 0) {
+        // write out block results, expanded by the radius
+        atomic_max(total_upper, block_upper);
+        atomic_min(total_lower, block_lower);
+        atomic_min(&key_state->min_item_size, block_min_size);
     }
 }
 
