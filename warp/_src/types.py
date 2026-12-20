@@ -7071,8 +7071,11 @@ class Bvh:
               primitive: between 10 and 21 bits per axis without groups, and at most 18 with 1024 groups. When
               ``False``, the group id keeps a 32-bit field and the Morton code 10 bits per axis, as in Warp 1.20
               and earlier. Finer Morton codes matter for scenes that mix very different scales, where many
-              primitives would otherwise share one code and the tree would degrade; a scene of a single scale
-              keeps 10 bits, because more would only slow the build down.
+              primitives would otherwise share one code and the tree would degrade. The code keeps 10 bits per
+              axis while the scene is at most 1024 times as wide as its smallest primitive, measured by the
+              longest edge of their bounds, and takes one more bit for each doubling of that ratio, up to the
+              limit above. More bits than that would only slow the build down. A scene with a primitive of zero
+              size, such as a point, takes the limit.
 
         Note:
             **Explanation of BVH constructors:**
