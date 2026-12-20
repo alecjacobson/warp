@@ -36,8 +36,8 @@ def generic_affine(x: Any, scale: float = 2.0, offset: Any = 0.0):
 def test_generic_func_keyword_arguments():
     """Instantiate a generic function from calls that pass arguments by keyword."""
     wp.expect_eq(generic_affine(x=3.0), 6.0)
-    # A keyword argument after a parameter that keeps its default
-    wp.expect_eq(generic_affine(3.0, offset=1.0), 7.0)
+    # A keyword argument after a parameter that keeps its default, with types not instantiated before
+    wp.expect_eq(generic_affine(wp.vec2(3.0), offset=wp.vec2(1.0)), wp.vec2(7.0))
     v = wp.vec3(1.0, 2.0, 3.0)
     wp.expect_eq(generic_affine(offset=wp.vec3(1.0), scale=3.0, x=v), wp.vec3(4.0, 7.0, 10.0))
 

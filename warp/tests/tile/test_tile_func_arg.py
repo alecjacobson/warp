@@ -607,15 +607,15 @@ def test_generic_func_tuple_of_tiles_two_shapes(test, device):
 def test_declared_tile_overloads_by_shape(test, device):
     """Resolve declared overloads that differ only in the order of their tile dimensions."""
 
+    # Every lane of the block checks its own results, so no lane writes a shared output.
     @wp.kernel(enable_backward=False, module="unique")
-    def compute(out: wp.array[int]):
-        out[0] = tile_orientation_code(wp.tile_ones(dtype=float, shape=(1, 11)))
-        out[1] = tile_orientation_code(wp.tile_ones(dtype=float, shape=(11, 1)))
+    def compute():
+        row = wp.tile_ones(dtype=float, shape=(1, 11))
+        column = wp.tile_ones(dtype=float, shape=(11, 1))
+        wp.expect_eq(tile_orientation_code(row), 1)
+        wp.expect_eq(tile_orientation_code(column), 2)
 
-    out = wp.zeros(2, dtype=int, device=device)
-    wp.launch_tiled(compute, dim=[1], outputs=[out], block_dim=BLOCK_DIM, device=device)
-
-    assert_np_equal(out.numpy(), np.array([1, 2]))
+    wp.launch_tiled(compute, dim=[1], block_dim=BLOCK_DIM, device=device)
 
 
 def test_generic_tile_overloads_by_shape(test, device):
@@ -638,19 +638,16 @@ def test_declared_tile_overloads_query_kind_first(test, device):
     """Choose a declared overload by the kind of its query before the shape of its tile."""
 
     @wp.kernel(enable_backward=False, module="unique")
-    def compute(mesh: wp.uint64, out: wp.array[int]):
+    def compute(mesh: wp.uint64):
         query = wp.mesh_query_aabb(mesh, wp.vec3(-1.0, -1.0, -1.0), wp.vec3(1.0, 1.0, 1.0))
-        out[0] = query_kind_code(wp.tile_ones(dtype=float, shape=4), query)
-        out[1] = query_kind_code(wp.tile_ones(dtype=float, shape=8), query)
+        # The overload for AABB queries takes both calls, although the first tile has another shape.
+        wp.expect_eq(query_kind_code(wp.tile_ones(dtype=float, shape=4), query), 2)
+        wp.expect_eq(query_kind_code(wp.tile_ones(dtype=float, shape=8), query), 2)
 
     points = wp.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=wp.vec3, device=device)
     indices = wp.array([0, 1, 2], dtype=int, device=device)
     mesh = wp.Mesh(points=points, indices=indices)
-    out = wp.zeros(2, dtype=int, device=device)
-    wp.launch_tiled(compute, dim=[1], inputs=[mesh.id], outputs=[out], block_dim=BLOCK_DIM, device=device)
-
-    # The overload for AABB queries takes both calls, although the first tile has another shape.
-    assert_np_equal(out.numpy(), np.array([2, 2]))
+    wp.launch_tiled(compute, dim=[1], inputs=[mesh.id], block_dim=BLOCK_DIM, device=device)
 
 
 def test_func_replay_concrete_tile_shape(test, device):
