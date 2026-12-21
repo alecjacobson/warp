@@ -140,6 +140,12 @@ def mesh_read_adjacency_kernel(
 
 
 @wp.kernel
+def copy_points_kernel(points: wp.array[wp.vec3], saved_points: wp.array[wp.vec3]):
+    tid = wp.tid()
+    saved_points[tid] = points[tid]
+
+
+@wp.kernel
 def mesh_query_point_kernel(
     mesh_id: wp.handle,
     query_points: wp.array[wp.vec3],
@@ -407,6 +413,42 @@ def test_apic_mesh_topology_resave_positions(test, device):
         wp.capture_launch(loaded)
         loaded.get_param("results", results)
     np.testing.assert_array_equal(results.numpy(), expected)
+
+
+def test_apic_mesh_topology_resave_replaced_points(test, device):
+    """Save the points assigned to a mesh since the last save beside the array that a kernel still reads."""
+    for extra_points in ([], [[7, 7, 7], [8, 8, 8]]):
+        with test.subTest(extra_points=len(extra_points)):
+            # The mesh starts on the first three entries of an array that a kernel reads in full.
+            all_points = wp.array([[0, 0, -2], [1, 0, -2], [0, 1, -2], *extra_points], dtype=wp.vec3, device=device)
+            indices = wp.array([0, 1, 2], dtype=int, device=device)
+            mesh = wp.Mesh(all_points[:3], indices, support_sign_normal_with_topology=True)
+            positions = wp.array([[0.25, 0.25, 0.0]], dtype=wp.vec3, device=device)
+            results = wp.zeros((1, 5), device=device)
+            saved_points = wp.zeros(len(all_points), dtype=wp.vec3, device=device)
+            wp.load_module(device=device)
+            with wp.ScopedCapture(device=device, apic=True, force_module_load=False) as capture:
+                wp.launch(mesh_topology_query_kernel, 1, inputs=[mesh.id, positions, results], device=device)
+                wp.launch(copy_points_kernel, len(all_points), inputs=[all_points, saved_points], device=device)
+            outputs = {"results": results, "saved_points": saved_points}
+            with tempfile.TemporaryDirectory() as tmpdir:
+                path = os.path.join(tmpdir, "resave_replaced_points")
+                wp.capture_save(capture.graph, path, outputs=outputs)
+                # Give the mesh a new array, on the other side of the query point.
+                mesh.points = wp.array([[0, 0, 2], [1, 0, 2], [0, 1, 2]], dtype=wp.vec3, device=device)
+                mesh.refit()
+                wp.capture_launch(capture.graph)
+                expected = results.numpy().copy()
+                np.testing.assert_array_equal(expected, [[1, -1, 0.25, 0.25, 2]])
+                wp.capture_save(capture.graph, path, outputs=outputs)
+                loaded = wp.capture_load(path, device=device)
+                results.zero_()
+                saved_points.zero_()
+                wp.capture_launch(loaded)
+                loaded.get_param("results", results)
+                loaded.get_param("saved_points", saved_points)
+            np.testing.assert_array_equal(results.numpy(), expected)
+            np.testing.assert_array_equal(saved_points.numpy(), all_points.numpy())
 
 
 def test_apic_mesh_query_point(test, device):
@@ -1146,6 +1188,12 @@ add_function_test(
     TestApicMesh,
     "test_apic_mesh_topology_resave_positions",
     test_apic_mesh_topology_resave_positions,
+    devices=devices,
+)
+add_function_test(
+    TestApicMesh,
+    "test_apic_mesh_topology_resave_replaced_points",
+    test_apic_mesh_topology_resave_replaced_points,
     devices=devices,
 )
 add_function_test(TestApicMesh, "test_apic_mesh_query_point", test_apic_mesh_query_point, devices=devices)

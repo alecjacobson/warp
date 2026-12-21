@@ -1446,7 +1446,7 @@ bool apic_register_cpu_mesh(APICState* state, uint64_t mesh_id)
     if (!state || mesh_id == 0)
         return true;
 
-    for (const auto& rec : state->mesh_records) {
+    for (auto& rec : state->mesh_records) {
         if (rec.original_ptr != mesh_id)
             continue;
         // A saved mesh with adjacency must be one that existed: the adjacency describes
@@ -1455,9 +1455,14 @@ bool apic_register_cpu_mesh(APICState* state, uint64_t mesh_id)
         // argument, so take a new snapshot of all of them here.
         wp::Mesh mesh;
         if (rec.triangle_neighbors_region_id != 0 && wp::mesh_get_descriptor_host(mesh_id, mesh)) {
-            // A larger snapshot belongs to an array that starts with the mesh's data.
-            // This save has already copied that array, so leave it whole.
-            auto refresh = [&](uint32_t region_id, uint64_t size, uint32_t element_size, const void* data) {
+            // An array assigned to the mesh since the last save has a region of its own,
+            // so find the region of each array again. A larger snapshot belongs to an
+            // array that starts with the mesh's data. This save has already copied that
+            // array, so leave it whole.
+            auto refresh = [&](uint32_t& region_id, uint64_t size, uint32_t element_size, const void* data) {
+                region_id = wp_apic_register_memory_region_by_ptr(
+                    state, reinterpret_cast<uint64_t>(data), size, element_size
+                );
                 const auto region = state->memory_regions.find(region_id);
                 if (region == state->memory_regions.end() || region->second.size <= size)
                     wp_apic_register_memory_region(state, region_id, size, element_size, data);
