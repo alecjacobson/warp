@@ -376,6 +376,33 @@ def test_topology_sign_translated(test, device):
         np.testing.assert_array_equal(query_mesh(mesh, inside + shift, 0.05)[0], 1)
 
 
+def test_topology_sign_corner_order(test, device):
+    """Return the same hits whichever corner of the closest triangle is listed first."""
+    for vertices, point, miss_radius, hit_radius, closest in (
+        # The closest feature is the vertex at the origin, about 1.56e-8 away. An offset formed from
+        # a corner one unit away would round the displacement to zero.
+        ([[1, 1, 0], [0, 0, 0], [-1, 1, 0]], [1.0e-8, -1.2e-8, 0], 1.4e-8, 1.7e-8, [0, 0, 0]),
+        # The closest feature is the edge on the diagonal, about 1e-5 away, and the third corner is
+        # far from it. The point lies inside the bounding box, so only the triangle test can reject it.
+        (
+            [[-1000, 1000, 0], [-1, -1, 0], [1, 1, 0]],
+            [0.25 + 7.0e-6, 0.25 - 7.0e-6, 0],
+            0.5e-5,
+            2.0e-5,
+            [0.25, 0.25, 0],
+        ),
+    ):
+        points = wp.array(vertices, dtype=wp.vec3, device=device)
+        # The closest point is evaluated from all three corners, so it is as accurate as the largest one.
+        tolerance = 1.0e-6 * np.abs(vertices).max()
+        for order in ([0, 1, 2], [1, 2, 0], [2, 0, 1]):
+            mesh = wp.Mesh(points, wp.array(order, dtype=int, device=device), support_sign_normal_with_topology=True)
+            np.testing.assert_array_equal(query_mesh(mesh, [point], miss_radius)[0], 0, err_msg=f"order {order}")
+            valid, _, hit = query_mesh(mesh, [point], hit_radius)
+            np.testing.assert_array_equal(valid, 1, err_msg=f"order {order}")
+            np.testing.assert_allclose(hit, [closest], atol=tolerance, err_msg=f"order {order}")
+
+
 def test_topology_sign_thin_and_radius(test, device):
     """Retain thin faces while respecting strict query radii and collapsed faces."""
     points = wp.array([[0, 0, 0], [1, 0, 0], [0, 1.0e-7, 0]], dtype=wp.vec3, device=device)
@@ -500,6 +527,7 @@ for test_function in (
     test_pseudonormal_undefined,
     test_topology_sign_refit,
     test_topology_sign_translated,
+    test_topology_sign_corner_order,
     test_topology_sign_thin_and_radius,
     test_topology_sign_gradient,
     test_topology_sign_undefined,

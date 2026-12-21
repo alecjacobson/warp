@@ -44,8 +44,13 @@ CUDA_CALLABLE inline vec3 closest_point_to_aabb(const vec3& p, const vec3& lower
 // Closest point on triangle (a, b, c) to p, as the barycentric weights of a, b and c. ``feature``
 // receives the part of the triangle that holds the closest point, as a warp.geometry.TriangleFeature
 // value: 0-2 for the vertices a, b and c, 3-5 for the edges ab, ac and bc, and 6 for the face.
-CUDA_CALLABLE inline vec3
-closest_point_to_triangle_feature(const vec3& a, const vec3& b, const vec3& c, const vec3& p, int& feature)
+// ``offset`` receives p minus the closest point, formed from differences to a corner of that
+// feature: the vertex itself, an end of the edge, or the first corner of the face. A closest point
+// rounded in the triangle's coordinates, or a difference to a corner away from the feature, would
+// lose an offset that is small against the triangle.
+CUDA_CALLABLE inline vec3 closest_point_to_triangle_feature(
+    const vec3& a, const vec3& b, const vec3& c, const vec3& p, int& feature, vec3& offset
+)
 {
     vec3 ab = b - a;
     vec3 ac = c - a;
@@ -59,6 +64,7 @@ closest_point_to_triangle_feature(const vec3& a, const vec3& b, const vec3& c, c
         w = 0.0f;
         u = 1.0f - v - w;
         feature = 0;
+        offset = ap;
         return vec3(u, v, w);
     }
 
@@ -70,6 +76,7 @@ closest_point_to_triangle_feature(const vec3& a, const vec3& b, const vec3& c, c
         w = 0.0f;
         u = 1.0f - v - w;
         feature = 1;
+        offset = bp;
         return vec3(u, v, w);
     }
 
@@ -79,6 +86,7 @@ closest_point_to_triangle_feature(const vec3& a, const vec3& b, const vec3& c, c
         w = 0.0f;
         u = 1.0f - v - w;
         feature = 3;
+        offset = ap - v * ab;
         return vec3(u, v, w);
     }
 
@@ -90,6 +98,7 @@ closest_point_to_triangle_feature(const vec3& a, const vec3& b, const vec3& c, c
         w = 1.0f;
         u = 1.0f - v - w;
         feature = 2;
+        offset = cp;
         return vec3(u, v, w);
     }
 
@@ -99,6 +108,7 @@ closest_point_to_triangle_feature(const vec3& a, const vec3& b, const vec3& c, c
         w = d2 / (d2 - d6);
         u = 1.0f - v - w;
         feature = 4;
+        offset = ap - w * ac;
         return vec3(u, v, w);
     }
 
@@ -108,6 +118,7 @@ closest_point_to_triangle_feature(const vec3& a, const vec3& b, const vec3& c, c
         v = 1.0f - w;
         u = 1.0f - v - w;
         feature = 5;
+        offset = bp - w * (c - b);
         return vec3(u, v, w);
     }
 
@@ -116,6 +127,7 @@ closest_point_to_triangle_feature(const vec3& a, const vec3& b, const vec3& c, c
     w = vc * denom;
     u = 1.0f - v - w;
     feature = 6;
+    offset = ap - (v * ab + w * ac);
     return vec3(u, v, w);
 }
 
@@ -123,7 +135,8 @@ closest_point_to_triangle_feature(const vec3& a, const vec3& b, const vec3& c, c
 CUDA_CALLABLE inline vec2 closest_point_to_triangle(const vec3& a, const vec3& b, const vec3& c, const vec3& p)
 {
     int feature;
-    vec3 weights = closest_point_to_triangle_feature(a, b, c, p, feature);
+    vec3 offset;
+    vec3 weights = closest_point_to_triangle_feature(a, b, c, p, feature, offset);
     return vec2(weights[0], weights[1]);
 }
 

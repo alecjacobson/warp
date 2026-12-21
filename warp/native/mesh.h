@@ -659,12 +659,12 @@ CUDA_CALLABLE inline bool mesh_query_point_sign_normal_with_topology(
                 vec3 q = mesh.points[j];
                 vec3 r = mesh.points[k];
 
+                // The offset to the query point comes from the region test, which forms it from a
+                // corner of the closest feature. The distance and the sign then depend neither on
+                // where the mesh sits nor on the order of the triangle's corners.
                 int feature;
-                vec3 weights = closest_point_to_triangle_feature(p, q, r, point, feature);
-
-                // Form the offset from differences to the first vertex. A closest point rounded in
-                // mesh coordinates would make the distance and the sign depend on where the mesh sits.
-                vec3 offset = (point - p) - (weights[1] * (q - p) + weights[2] * (r - p));
+                vec3 offset;
+                vec3 weights = closest_point_to_triangle_feature(p, q, r, point, feature, offset);
                 float dist_sq = length_sq(offset);
 
                 if (dist_sq < min_dist_sq) {
