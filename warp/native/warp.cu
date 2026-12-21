@@ -845,8 +845,10 @@ void* wp_alloc_device_default(void* context, size_t s, const char* tag)
     ContextGuard guard(context);
 
     void* ptr = NULL;
-    if (!check_cuda(cudaMalloc(&ptr, s)))
+    if (!check_cuda(cudaMalloc(&ptr, s))) {
         cudaGetLastError();  // clear the reported error so later error checks don't report it again
+        return nullptr;
+    }
 
     if (g_alloc_tracker.enabled && ptr)
         g_alloc_tracker.record_alloc(ptr, s, ALLOC_KIND_DEVICE, wp_cuda_context_get_device_ordinal(context), tag);
@@ -939,8 +941,10 @@ void* wp_alloc_device_async(void* context, size_t s, void* stream_, const char* 
         return ptr;
     }
 
-    if (!check_cuda(cudaMallocAsync(&ptr, s, stream)))
+    if (!check_cuda(cudaMallocAsync(&ptr, s, stream))) {
         cudaGetLastError();  // clear the reported error so later error checks don't report it again
+        return nullptr;
+    }
 
     if (ptr) {
         // if the stream is capturing, the allocation requires special handling
@@ -1344,6 +1348,10 @@ bool wp_memcpy_p2p(void* dst_context, void* dst, void* src_context, void* src, s
 
 bool wp_memcpy_batch(void* context, void** dsts, void** srcs, size_t* sizes, size_t count, void* stream)
 {
+    // cuMemcpyBatchAsync() rejects an empty batch
+    if (count == 0)
+        return true;
+
     ContextGuard guard(context);
 
     CUstream cuda_stream;
@@ -3579,6 +3587,46 @@ int wp_cuda_thread_exchange_capture_mode(int mode)
 
 uint64_t wp_cuda_stream_get_capture_id(void* stream) { return get_capture_id(static_cast<CUstream>(stream)); }
 
+bool wp_cuda_stream_get_capture_dependencies(void* context, void* stream, void** nodes, size_t* count)
+{
+    ContextGuard guard(context);
+    CUstreamCaptureStatus status;
+    const CUgraphNode* dependencies;
+    size_t dependency_count;
+    if (!check_cu(cuStreamGetCaptureInfo_f(
+            static_cast<CUstream>(stream), &status, nullptr, nullptr, &dependencies, &dependency_count
+        )))
+        return false;
+    if (status != CU_STREAM_CAPTURE_STATUS_ACTIVE) {
+        wp::set_error_string("Warp error: stream is not capturing");
+        return false;
+    }
+    if (nodes) {
+        if (*count < dependency_count) {
+            wp::set_error_string("Warp error: capture dependency buffer is too small");
+            return false;
+        }
+        std::copy(dependencies, dependencies + dependency_count, reinterpret_cast<CUgraphNode*>(nodes));
+    }
+    *count = dependency_count;
+    return true;
+}
+
+bool wp_cuda_stream_set_capture_dependencies(void* context, void* stream, void** nodes, size_t count)
+{
+    ContextGuard guard(context);
+    CUstreamCaptureStatus status;
+    if (!check_cu(cuStreamGetCaptureInfo_f(static_cast<CUstream>(stream), &status, nullptr, nullptr, nullptr, nullptr)))
+        return false;
+    if (status != CU_STREAM_CAPTURE_STATUS_ACTIVE) {
+        wp::set_error_string("Warp error: stream is not capturing");
+        return false;
+    }
+    return check_cu(cuStreamUpdateCaptureDependencies_f(
+        static_cast<CUstream>(stream), reinterpret_cast<CUgraphNode*>(nodes), count, CU_STREAM_SET_CAPTURE_DEPENDENCIES
+    ));
+}
+
 int wp_cuda_stream_get_priority(void* stream)
 {
     int priority = 0;
@@ -3957,8 +4005,12 @@ bool wp_cuda_graph_create_exec(void* context, void* stream, void* graph, void** 
     // then the upload is required because otherwise the graph nodes that get updated might not yet be uploaded, which
     // results in undefined behavior.
     CUstream cuda_stream = static_cast<CUstream>(stream);
-    if (!check_cuda(cudaGraphUpload(graph_exec, cuda_stream)))
+    if (!check_cuda(cudaGraphUpload(graph_exec, cuda_stream))) {
+        // The caller never receives this executable, so release it here. A graph that allocates
+        // memory can't be instantiated again while it exists.
+        release_or_defer(ReleaseKind::GraphExec, context, (uint64_t)graph_exec);
         return false;
+    }
 
     if (graph_exec_ret)
         *graph_exec_ret = graph_exec;
@@ -3997,6 +4049,45 @@ void* wp_cuda_graph_insert_memcpy(void* context, void* stream, void* dst, void* 
     return node;
 }
 
+// Batch copies without explicit kinds use kernel nodes, because an instantiated memcpy node rejects
+// new pointers whose allocation type differs from the captured ones (e.g., cudaMalloc versus a mempool).
+static __global__ void graph_memcpy_kernel(void* dst, const void* src, size_t size)
+{
+    const size_t tid = size_t(blockIdx.x) * size_t(blockDim.x) + size_t(threadIdx.x);
+    const size_t stride = size_t(gridDim.x) * size_t(blockDim.x);
+    const uintptr_t alignment = uintptr_t(dst) | uintptr_t(src);
+
+    // copy the widest words the pointers are aligned for, then the remaining bytes
+    size_t offset = 0;
+    if ((alignment & 15) == 0) {
+        const size_t n = size / 16;
+        for (size_t i = tid; i < n; i += stride)
+            static_cast<uint4*>(dst)[i] = static_cast<const uint4*>(src)[i];
+        offset = n * 16;
+    } else if ((alignment & 3) == 0) {
+        const size_t n = size / 4;
+        for (size_t i = tid; i < n; i += stride)
+            static_cast<uint32_t*>(dst)[i] = static_cast<const uint32_t*>(src)[i];
+        offset = n * 4;
+    }
+    for (size_t i = offset + tid; i < size; i += stride)
+        static_cast<char*>(dst)[i] = static_cast<const char*>(src)[i];
+}
+
+// args must point to the kernel's (dst, src, size) arguments
+static cudaKernelNodeParams graph_memcpy_params(void** args, size_t size)
+{
+    const unsigned block_dim = 256;
+    const size_t words = (size + 15) / 16;
+
+    cudaKernelNodeParams params = {};
+    params.func = (void*)graph_memcpy_kernel;
+    params.gridDim = dim3(unsigned((words + block_dim - 1) / block_dim));
+    params.blockDim = dim3(block_dim);
+    params.kernelParams = args;
+    return params;
+}
+
 bool wp_cuda_graph_insert_memcpy_batch(
     void* context, void* stream, void** dsts, void** srcs, size_t* sizes, int* kinds, int count, void** nodes_ret
 )
@@ -4033,12 +4124,19 @@ bool wp_cuda_graph_insert_memcpy_batch(
             ))
             return false;
 
-        cudaMemcpyKind memcpy_kind = static_cast<cudaMemcpyKind>(kinds[i]);
         cudaGraphNode_t node = NULL;
-        if (!check_cuda(
-                cudaGraphAddMemcpyNode1D(&node, graph, capture_deps, dep_count, dsts[i], srcs[i], sizes[i], memcpy_kind)
-            ))
-            return false;
+        if (kinds) {
+            cudaMemcpyKind memcpy_kind = static_cast<cudaMemcpyKind>(kinds[i]);
+            if (!check_cuda(cudaGraphAddMemcpyNode1D(
+                    &node, graph, capture_deps, dep_count, dsts[i], srcs[i], sizes[i], memcpy_kind
+                )))
+                return false;
+        } else {
+            void* args[] = { &dsts[i], &srcs[i], &sizes[i] };
+            cudaKernelNodeParams params = graph_memcpy_params(args, sizes[i]);
+            if (!check_cuda(cudaGraphAddKernelNode(&node, graph, capture_deps, dep_count, &params)))
+                return false;
+        }
         nodes_ret[i] = node;
 
         if (!check_cu(cuStreamUpdateCaptureDependencies_f(cuda_stream, &node, 1, cudaStreamSetCaptureDependencies)))
@@ -4078,19 +4176,27 @@ bool wp_cuda_graph_update_memcpy(void* graph_exec, void* node, void* dst, void* 
 }
 
 bool wp_cuda_graph_update_memcpy_batch(
-    void* graph_exec, void** nodes, void** dsts, void** srcs, size_t* sizes, int* kinds, int count
+    void* context, void* graph_exec, void** nodes, void** dsts, void** srcs, size_t* sizes, int* kinds, int count
 )
 {
+    ContextGuard guard(context);
+
     cudaGraphExec_t cuda_graph_exec = static_cast<cudaGraphExec_t>(graph_exec);
 
     for (int i = 0; i < count; i++) {
         cudaGraphNode_t cuda_node = static_cast<cudaGraphNode_t>(nodes[i]);
-        cudaMemcpyKind memcpy_kind = static_cast<cudaMemcpyKind>(kinds[i]);
-
-        if (!check_cuda(
-                cudaGraphExecMemcpyNodeSetParams1D(cuda_graph_exec, cuda_node, dsts[i], srcs[i], sizes[i], memcpy_kind)
-            ))
-            return false;
+        if (kinds) {
+            cudaMemcpyKind memcpy_kind = static_cast<cudaMemcpyKind>(kinds[i]);
+            if (!check_cuda(cudaGraphExecMemcpyNodeSetParams1D(
+                    cuda_graph_exec, cuda_node, dsts[i], srcs[i], sizes[i], memcpy_kind
+                )))
+                return false;
+        } else {
+            void* args[] = { &dsts[i], &srcs[i], &sizes[i] };
+            cudaKernelNodeParams params = graph_memcpy_params(args, sizes[i]);
+            if (!check_cuda(cudaGraphExecKernelNodeSetParams(cuda_graph_exec, cuda_node, &params)))
+                return false;
+        }
     }
 
     return true;
@@ -4355,8 +4461,35 @@ bool wp_cuda_graph_pause_capture(void* context, void* stream, void** graph_ret)
     ContextGuard guard(context);
 
     CUstream cuda_stream = static_cast<CUstream>(stream);
-    if (!check_cuda(cudaStreamEndCapture(cuda_stream, (cudaGraph_t*)graph_ret)))
+    StreamInfo* stream_info = get_stream_info(cuda_stream);
+    if (!stream_info || !stream_info->capture) {
+        wp::set_error_string("Warp error: pause_capture requires the stream where capture began");
         return false;
+    }
+
+    // Copy the borrowed dependencies before ending capture, including any non-default edge data.
+    cudaStreamCaptureStatus status;
+    const cudaGraphNode_t* nodes = nullptr;
+    const cudaGraphEdgeData* edges = nullptr;
+    size_t count = 0;
+#if CUDA_VERSION >= 13000
+    if (!check_cuda(cudaStreamGetCaptureInfo(cuda_stream, &status, nullptr, nullptr, &nodes, &edges, &count)))
+#else
+    if (!check_cuda(cudaStreamGetCaptureInfo_v3(cuda_stream, &status, nullptr, nullptr, &nodes, &edges, &count)))
+#endif
+        return false;
+    CaptureFrontier frontier;
+    if (status == cudaStreamCaptureStatusActive && count) {
+        frontier.nodes.assign(nodes, nodes + count);
+        frontier.edges.assign(edges, edges + count);
+    }
+
+    cudaGraph_t graph = nullptr;
+    if (!check_cuda(cudaStreamEndCapture(cuda_stream, &graph)))
+        return false;
+    // An empty frontier is meaningful: the next operation may be independent of all existing nodes.
+    stream_info->capture->paused_frontiers[graph] = std::move(frontier);
+    *graph_ret = graph;
     return true;
 }
 
@@ -4366,10 +4499,6 @@ bool wp_cuda_graph_resume_capture(void* context, void* stream, void* graph)
 
     CUstream cuda_stream = static_cast<CUstream>(stream);
     cudaGraph_t cuda_graph = static_cast<cudaGraph_t>(graph);
-
-    std::vector<cudaGraphNode_t> leaf_nodes;
-    if (!get_graph_leaf_nodes(cuda_graph, leaf_nodes))
-        return false;
 
     // Resume with the same capture mode the user picked at begin time so a
     // pause/resume cycle (driven by conditional/while graph nodes) does not
@@ -4388,12 +4517,21 @@ bool wp_cuda_graph_resume_capture(void* context, void* stream, void* graph)
         wp::set_error_string("Warp error: resume_capture called on stream with no active capture");
         return false;
     }
-    cudaStreamCaptureMode resume_mode = capture->mode;
+    // A conditional body entered for the first time has no saved frontier.
+    auto& frontiers = capture->paused_frontiers;
+    auto saved = frontiers.find(cuda_graph);
+    CaptureFrontier initial;
+    if (saved == frontiers.end() && !get_graph_leaf_nodes(cuda_graph, initial.nodes))
+        return false;
 
+    const auto& frontier = saved == frontiers.end() ? initial : saved->second;
     if (!check_cuda(cudaStreamBeginCaptureToGraph(
-            cuda_stream, cuda_graph, leaf_nodes.data(), nullptr, leaf_nodes.size(), resume_mode
+            cuda_stream, cuda_graph, frontier.nodes.data(), frontier.edges.empty() ? nullptr : frontier.edges.data(),
+            frontier.nodes.size(), capture->mode
         )))
         return false;
+    if (saved != frontiers.end())
+        frontiers.erase(saved);
 
     return true;
 }
@@ -4688,14 +4826,10 @@ bool wp_cuda_graph_insert_child_graph(void* context, void* stream, void* child_g
 
     CUstream cuda_stream = static_cast<CUstream>(stream);
 
-    // Get the current stream capturing graph
-    CUstreamCaptureStatus capture_status = CU_STREAM_CAPTURE_STATUS_NONE;
-    void* cuda_graph = NULL;
-    const CUgraphNode* capture_deps = NULL;
-    size_t dep_count = 0;
-    if (!check_cu(cuStreamGetCaptureInfo_f(
-            cuda_stream, &capture_status, nullptr, (cudaGraph_t*)&cuda_graph, &capture_deps, &dep_count
-        )))
+    // CUDA's borrowed dependency array expires when the capture is paused.
+    void* cuda_graph = nullptr;
+    std::vector<CUgraphNode> capture_deps;
+    if (!get_capture_dependencies(cuda_stream, capture_deps))
         return false;
 
     if (!wp_cuda_graph_pause_capture(context, cuda_stream, &cuda_graph))
@@ -4703,7 +4837,7 @@ bool wp_cuda_graph_insert_child_graph(void* context, void* stream, void* child_g
 
     cudaGraphNode_t body_node;
     if (!check_cuda(cudaGraphAddChildGraphNode(
-            &body_node, static_cast<cudaGraph_t>(cuda_graph), capture_deps, dep_count,
+            &body_node, static_cast<cudaGraph_t>(cuda_graph), capture_deps.data(), capture_deps.size(),
             static_cast<cudaGraph_t>(child_graph)
         )))
         return false;
@@ -4792,6 +4926,25 @@ bool wp_cuda_graph_set_condition(void* context, void* stream, int arch, bool use
     ContextGuard guard(context);
 
     CUstream cuda_stream = static_cast<CUstream>(stream);
+
+    // The condition is read once the body is done: make the kernel below depend on every leaf of the body
+    // graph, not only on the branch the body left the stream on. A body that used capture dependency sets to
+    // record independent branches may write the condition in a branch it did not join.
+    CUstreamCaptureStatus capture_status = CU_STREAM_CAPTURE_STATUS_NONE;
+    cudaGraph_t body_graph = NULL;
+    if (!check_cu(cuStreamGetCaptureInfo_f(cuda_stream, &capture_status, nullptr, &body_graph, nullptr, nullptr)))
+        return false;
+    if (!body_graph || capture_status != CU_STREAM_CAPTURE_STATUS_ACTIVE) {
+        wp::set_error_string("Stream is not capturing");
+        return false;
+    }
+    std::vector<cudaGraphNode_t> leaf_nodes;
+    if (!get_graph_leaf_nodes(body_graph, leaf_nodes))
+        return false;
+    if (!check_cu(cuStreamUpdateCaptureDependencies_f(
+            cuda_stream, leaf_nodes.data(), leaf_nodes.size(), CU_STREAM_SET_CAPTURE_DEPENDENCIES
+        )))
+        return false;
 
     // launch a kernel to set the condition handle from condition pointer
     CUfunction kernel = get_conditional_kernel(context, arch, use_ptx, "set_conditional_if_handle_kernel");

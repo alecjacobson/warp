@@ -1895,6 +1895,34 @@ condition value as a counter:
 .. note::
     :func:`wp.capture_if <warp.capture_if>` and :func:`wp.capture_while <warp.capture_while>` will work even without graph capture on any device. If there is no active capture, the condition will be evaluated on the CPU and the correct branch will be executed immediately. This makes it possible to write code that works similarly with and without graph capture.
 
+CUDA graph captures can use :func:`wp.capture_get_dependencies <warp.capture_get_dependencies>` and
+:func:`wp.capture_set_dependencies <warp.capture_set_dependencies>` to record independent branches on one stream.
+This is useful when a captured step contains work on separate data, such as independent solvers or environments:
+on a single stream the graph would run them one after the other, while branches let the driver run them
+concurrently. Operations recorded from the same dependency set may run concurrently, so the caller must set
+dependencies to preserve any required ordering. Join branches before recording an operation that reads all their
+results:
+
+.. code:: python
+
+    with wp.ScopedCapture() as capture:
+        fork = wp.capture_get_dependencies()
+        tails = []
+        for array in arrays:
+            wp.capture_set_dependencies(fork)
+            wp.launch(work, dim=n, inputs=[array])
+            tails.extend(wp.capture_get_dependencies())
+        wp.capture_set_dependencies(tails)
+        wp.launch(combine, dim=n, inputs=arrays)
+
+The dependency handles are immutable :class:`wp.CaptureDependency <warp.CaptureDependency>` objects, which can be compared and
+hashed. They are valid only during the capture that returned them, and a handle of another capture is rejected.
+For CUDA interoperability, the read-only ``dependency.cuda_node`` property gives the CUDA graph node pointer as an
+integer, or ``None`` when there is no CUDA node. Pass the handle itself to ``wp.capture_set_dependencies()``.
+
+A capture started with ``apic=True`` refuses :func:`wp.capture_set_dependencies <warp.capture_set_dependencies>`:
+a saved graph does not keep dependency sets.
+
 
 .. _cpu_graphs:
 
@@ -1943,10 +1971,11 @@ CPU graph capture currently supports:
   :meth:`Tape.backward() <warp.Tape.backward>`).
 - Reusable launches created with ``wp.launch(..., record_cmd=True)`` when they
   are replayed with :meth:`Launch.launch() <warp.Launch.launch>`.
-- Memory copies (:func:`wp.copy() <warp.copy>`), and :meth:`array.zero_() <warp.array.zero_>`
-  and :meth:`array.fill_() <warp.array.fill_>` on contiguous arrays, strided views, and
-  :class:`wp.indexedarray <warp.indexedarray>`. Indexed fills read the index arrays on each
-  replay.
+- Memory copies between CPU arrays (:func:`wp.copy() <warp.copy>`),
+  :meth:`array.zero_() <warp.array.zero_>`, and :meth:`array.fill_() <warp.array.fill_>` on
+  contiguous arrays, strided views, and :class:`wp.indexedarray <warp.indexedarray>`. Indexed
+  copies and fills read the index arrays on each replay. Strided and indexed copies are
+  live-only (see the limitations below).
 - Host library helpers including
   :func:`wp.utils.array_sum() <warp.utils.array_sum>`,
   :func:`wp.utils.array_inner() <warp.utils.array_inner>`,
@@ -1991,6 +2020,11 @@ Memory allocations made during CPU capture, including temporary arrays borrowed
 by ``warp.fem`` internals, are retained for the lifetime of the graph and reused
 on replay. ``Device.is_capturing`` reports active CPU graph capture.
 
+To inspect what a capture recorded, write its operations to a DOT file with
+:func:`wp.capture_debug_dot_print() <warp.capture_debug_dot_print>`, as for CUDA graphs.
+This works for live graphs and for graphs loaded with :func:`wp.capture_load() <warp.capture_load>`
+or :func:`wp.capture_load_from_bytes() <warp.capture_load_from_bytes>`.
+
 Important CPU graph behavior and current limitations:
 
 - :func:`wp.utils.array_scan() <warp.utils.array_scan>` records ``int32``, ``float32``,
@@ -2009,11 +2043,24 @@ Important CPU graph behavior and current limitations:
   ``run_count`` array during CPU graph capture; the host-return form (``run_count=None``)
   raises :exc:`NotImplementedError`, because its capture-time host integer cannot
   represent the replay-time result.
-- Non-contiguous :func:`wp.copy() <warp.copy>`, and :meth:`array.fill_() <warp.array.fill_>`
-  or :meth:`array.zero_() <warp.array.zero_>` on arrays with negative strides or on
-  ``wp.fabricarray`` / ``wp.indexedfabricarray``, raise :exc:`NotImplementedError` inside a CPU
-  :class:`ScopedCapture`. So do strided and indexed fills with a value that holds an array, a
-  non-zero ``wp.handle``, or a texture, directly or in a struct field.
+- :func:`wp.copy() <warp.copy>` between strided or indexed CPU arrays, including
+  :meth:`array.assign() <warp.array.assign>`, is recorded for live replay, which reads the index
+  arrays' current contents. These copies cannot be saved yet, so they raise
+  :exc:`NotImplementedError` in a capture with ``apic=True``. Inside any CPU
+  :class:`ScopedCapture`, copies of arrays with negative strides, copies through non-contiguous
+  index arrays, copies to or from ``wp.fabricarray`` / ``wp.indexedfabricarray``, and copies
+  between a non-contiguous CPU array and an array on another device raise
+  :exc:`NotImplementedError`. So do ``numpy()`` and
+  ``list()`` (and so ``str()``) on a non-empty CPU ``wp.indexedarray``, because the capture does
+  not run the copy that gathers its elements.
+- A CPU graph capture does not record a :func:`wp.copy() <warp.copy>` between a contiguous CPU
+  array and an array on another device: the copy runs once during the capture, and replays
+  skip it.
+- :meth:`array.fill_() <warp.array.fill_>` or :meth:`array.zero_() <warp.array.zero_>` on arrays
+  with negative strides or on ``wp.fabricarray`` / ``wp.indexedfabricarray`` raise
+  :exc:`NotImplementedError` inside a CPU :class:`ScopedCapture`. So do strided and indexed fills
+  with a value that holds an array, a non-zero ``wp.handle``, or a texture, directly or in a
+  struct field.
 - Building a :class:`wp.Mesh <warp.Mesh>` or :class:`wp.Bvh <warp.Bvh>`, and allocating a
   volume without rebuild capacity with :meth:`Volume.allocate_by_tiles() <warp.Volume.allocate_by_tiles>` or
   :meth:`Volume.allocate_by_voxels() <warp.Volume.allocate_by_voxels>`, raise :exc:`NotImplementedError`
@@ -2595,6 +2642,10 @@ Current limitations of API Capture:
   Pre-reserving is optional for CPU replay but avoids allocation on the first
   launch. If used, call ``HashGrid.reserve()`` before capture; reserve calls
   inside CPU capture are rejected.
+- Copies between strided or indexed CPU arrays (:func:`wp.copy() <warp.copy>` and
+  :meth:`array.assign() <warp.array.assign>`) are supported by live CPU graphs captured with
+  ``apic=False``. Saveable captures cannot save them yet, so these copies raise
+  :class:`NotImplementedError` in CPU captures with ``apic=True``.
 - A CUBIN companion is specific to its compiled CUDA architecture, and PTX is
   not an unconditional cross-architecture guarantee. CUDA APIC loading can
   recover by compiling generated source packaged with
@@ -3090,6 +3141,8 @@ Bounding Volume Hierarchies (BVH)
 The :class:`wp.Bvh <warp.Bvh>` class can be used to create a BVH for a group of bounding volumes. This object can then be traversed
 to determine which parts are intersected by a ray using :func:`wp.bvh_query_ray <warp._src.lang.bvh_query_ray>` and which parts overlap
 with a certain bounding volume using :func:`wp.bvh_query_aabb() <warp._src.lang.bvh_query_aabb>`.
+A BVH built over a point cloud can also be searched for the points nearest to a position using
+:func:`wp.bvh_query_nearest() <warp._src.lang.bvh_query_nearest>` and :func:`wp.bvh_query_knn() <warp._src.lang.bvh_query_knn>`.
 
 The following snippet demonstrates how to create a :class:`wp.Bvh <warp.Bvh>` object from 100 random bounding volumes:
 
@@ -3184,6 +3237,62 @@ a specified bounding box.
 
 The kernel is nearly identical to the ray-traversal example, except we obtain ``query`` using
 :func:`wp.bvh_query_aabb() <warp._src.lang.bvh_query_aabb>`.
+
+Example: BVH Nearest Neighbors
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+To search a point cloud, build the BVH from the points themselves by passing the same array as both bounds,
+and pass that array to the query as well. :func:`wp.bvh_query_nearest() <warp._src.lang.bvh_query_nearest>`
+returns the index of the nearest point. :func:`wp.bvh_query_knn() <warp._src.lang.bvh_query_knn>` finds the
+``k`` nearest points, which :func:`wp.bvh_query_next() <warp._src.lang.bvh_query_next>` then returns from
+nearest to farthest. The following kernel replaces each point by the average of itself and its nearest
+neighbors within a radius:
+
+.. code:: python
+
+    points = wp.array(rng.random(size=(1000, 3)), dtype=wp.vec3, device="cuda:0")
+    point_bvh = wp.Bvh(lowers=points, uppers=points)
+
+
+    @wp.kernel
+    def average_neighbors(
+        bvh_id: wp.handle,
+        points: wp.array[wp.vec3],
+        radius: float,
+        averages: wp.array[wp.vec3],
+    ):
+        tid = wp.tid()
+
+        # Up to eight other points closer than radius, nearest first
+        query = wp.bvh_query_knn(bvh_id, points, points[tid], radius, 8, exclude_index=tid)
+        neighbor = wp.int32(0)
+
+        total = points[tid]
+        count = float(1.0)
+        while wp.bvh_query_next(query, neighbor):
+            total += points[neighbor]
+            count += 1.0
+
+        averages[tid] = total / count
+
+
+    averages = wp.zeros_like(points)
+
+    wp.launch(
+        kernel=average_neighbors,
+        dim=len(points),
+        inputs=[point_bvh.id, points, 0.1, averages],
+        device="cuda:0",
+    )
+
+The number of neighbors ``k`` is fixed when the kernel is compiled, so it is a literal or a ``wp.static()``
+expression. The search is exact and is not differentiable: to differentiate a distance, compute it in the kernel
+from the returned indices, and the gradient treats the choice of neighbors as fixed. After moving the points,
+call :meth:`wp.Bvh.refit() <warp.Bvh.refit>` or :meth:`wp.Bvh.rebuild() <warp.Bvh.rebuild>` before the next query.
+
+To search several point clouds from one kernel, build one BVH over all of the points with a group index per
+point and pass a group's root, from :func:`wp.bvh_get_group_root() <warp._src.lang.bvh_get_group_root>`,
+as the ``root`` argument. The search then considers only the points of that group.
 
 .. _object lifetime pitfall:
 

@@ -136,6 +136,7 @@ def default_suite(test_loader: unittest.TestLoader = unittest.defaultTestLoader)
     from warp.tests.fem.test_fem_quadrature import TestFemQuadrature
     from warp.tests.fem.test_fem_shape import TestFemShape
     from warp.tests.geometry.test_bvh import TestBvh
+    from warp.tests.geometry.test_bvh_query_knn import TestBvhQueryKnn
     from warp.tests.geometry.test_closest import TestClosest
     from warp.tests.geometry.test_delaunay import TestDelaunay
     from warp.tests.geometry.test_geometry_obb import TestGeometryOBB
@@ -226,6 +227,7 @@ def default_suite(test_loader: unittest.TestLoader = unittest.defaultTestLoader)
     )
     from warp.tests.test_external_build import TestExternalBuild
     from warp.tests.test_external_namespaces import TestExternalNamespaces
+    from warp.tests.test_external_native_values import TestExternalNativeValues
     from warp.tests.test_fabricarray import TestFabricArray
     from warp.tests.test_factory_style_array_annotations import TestFactoryStyleArrayAnnotations
     from warp.tests.test_fast_math import TestFastMath
@@ -248,6 +250,7 @@ def default_suite(test_loader: unittest.TestLoader = unittest.defaultTestLoader)
     from warp.tests.test_intersect import TestIntersect
     from warp.tests.test_iter import TestIter
     from warp.tests.test_jet import TestJet, TestJetSpace
+    from warp.tests.test_jet_matrix import TestJetMatrix
     from warp.tests.test_jet_ops import TestJetOps
     from warp.tests.test_jet_quat import TestJetQuat
     from warp.tests.test_kernel_cache import TestKernelCache
@@ -366,6 +369,7 @@ def default_suite(test_loader: unittest.TestLoader = unittest.defaultTestLoader)
         TestBool,
         TestBuiltinsResolution,
         TestBvh,
+        TestBvhQueryKnn,
         TestCaptureMode,
         TestCaptureRelease,
         TestClangCUDA,
@@ -408,6 +412,7 @@ def default_suite(test_loader: unittest.TestLoader = unittest.defaultTestLoader)
         TestEnum,
         TestExternalBuild,
         TestExternalNamespaces,
+        TestExternalNativeValues,
         TestCoreExamples,
         TestGeometryExamples,
         TestInteropExamples,
@@ -455,6 +460,7 @@ def default_suite(test_loader: unittest.TestLoader = unittest.defaultTestLoader)
         TestJetSpace,
         TestJetQuat,
         TestJetOps,
+        TestJetMatrix,
         TestKernelAttributes,
         TestKernelCache,
         TestLarge,
@@ -649,6 +655,7 @@ def debug_suite(test_loader: unittest.TestLoader = unittest.defaultTestLoader):
     from warp.tests.deterministic.test_deterministic_scatter import TestDeterministicScatter
     from warp.tests.fem.test_fem_linalg import TestFemLinalg
     from warp.tests.geometry.test_bvh import TestBvh
+    from warp.tests.geometry.test_bvh_query_knn import TestBvhQueryKnn
     from warp.tests.geometry.test_geometry_obb import TestGeometryOBB
     from warp.tests.geometry.test_grouped_bvh import TestGroupedBvh
     from warp.tests.geometry.test_hash_grid import TestHashGrid
@@ -911,6 +918,7 @@ def debug_suite(test_loader: unittest.TestLoader = unittest.defaultTestLoader):
         TestTileView,
         # Geometry
         TestBvh,
+        TestBvhQueryKnn,
         TestMesh,
         # Matrix
         TestMatLinalg,

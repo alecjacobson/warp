@@ -205,9 +205,10 @@ __global__ void compute_morton_codes(
         vec3 local = cw_mul((center - grid_lower[0]), grid_inv_edges[0]);
 
         // 10-bit Morton codes stored in lower 30bits (1024^3 effective resolution)
-        // Group stored in upper 32 bits
+        // Group stored in upper 32 bits. The keys are sorted as unsigned integers, so the sign bit of the group id
+        // is flipped to order the groups as signed integers, like the group root lookup and the CPU builders do.
         uint64_t morton_code = static_cast<uint64_t>(morton3<1024>(local[0], local[1], local[2]));
-        const uint64_t group = item_groups ? static_cast<uint32_t>(item_groups[index]) : 0u;
+        const uint64_t group = item_groups ? (static_cast<uint32_t>(item_groups[index]) ^ 0x80000000u) : 0u;
         const uint64_t key = (group << 32) | morton_code;
 
         indices[index] = index;
@@ -215,15 +216,17 @@ __global__ void compute_morton_codes(
     }
 }
 
-// compute a distance metric between adjacent keys; larger across groups
-// Using raw XOR magnitude preserves the original builder's assumptions
+// Common prefix length of adjacent sort keys, in bits (larger means more similar; smaller across groups).
+// Equal keys, i.e. primitives whose centroids fall into the same Morton cell, are told apart by their position in
+// the sorted order, as in Karras 2012, section 4: a run of equal keys then forms a balanced subtree instead of a
+// chain that is one primitive deep per primitive.
 __global__ void compute_key_deltas(const uint64_t* __restrict__ keys, int* __restrict__ deltas, int n)
 {
     const int index = blockDim.x * blockIdx.x + threadIdx.x;
 
     if (index < n) {
         const uint64_t diff = keys[index] ^ keys[index + 1];
-        deltas[index] = (diff == 0) ? 64 : __clzll(diff);
+        deltas[index] = (diff == 0) ? 64 + __clz(index ^ (index + 1)) : __clzll(diff);
     }
 }
 
@@ -266,7 +269,6 @@ __global__ void build_hierarchy(
     const int* __restrict__ deltas,
     const uint64_t* __restrict__ keys,
     int* __restrict__ num_children,
-    const int* __restrict__ primitive_indices,
     volatile int* __restrict__ range_lefts,
     volatile int* __restrict__ range_rights,
     volatile int* __restrict__ parents,
@@ -297,7 +299,7 @@ __global__ void build_hierarchy(
 
             // group away selection of parent. We need to make sure that:
             // 1) If node spans a single group and exactly one neighbor keeps us in-group, choose that side
-            // 2) Otherwise, use the original delta rule with parity tie-break to avoid ladders
+            // 2) Otherwise, use the delta rule: merge towards the neighbor with the longer common prefix
             // This is important to make sure that our tree does not mix groups until a single group root is formed.
             bool parent_right = false;
             if (left == 0) {
@@ -323,15 +325,11 @@ __global__ void build_hierarchy(
                 }
 
                 if (!decided) {
-                    // prefer side with greater common prefix
-                    if (right != n - 1 && deltas[right] >= deltas[left - 1]) {
-                        if (deltas[right] == deltas[left - 1])
-                            parent_right = (primitive_indices[left - 1] % 2) ^ (primitive_indices[right] % 2);
-                        else
-                            parent_right = true;
-                    } else {
-                        parent_right = false;
-                    }
+                    // prefer the side with the longer common prefix. The two deltas are never equal: the sort keys
+                    // are unique once equal Morton codes are told apart by position (see compute_key_deltas), and in
+                    // a sorted sequence of unique keys the neighbors on both sides of a node cannot share the same
+                    // prefix length with it.
+                    parent_right = (right != n - 1) && (deltas[right] > deltas[left - 1]);
                 }
             }
 
@@ -610,8 +608,8 @@ bool LinearBVHBuilderGPU::build(
     // build the tree and internal node bounds
     wp_launch_device(
         WP_CURRENT_CONTEXT, build_hierarchy, num_items,
-        (num_items, bvh.root, deltas, keys, num_children, bvh.primitive_indices, range_lefts, range_rights,
-         bvh.node_parents, bvh.node_lowers, bvh.node_uppers)
+        (num_items, bvh.root, deltas, keys, num_children, range_lefts, range_rights, bvh.node_parents, bvh.node_lowers,
+         bvh.node_uppers)
     );
     wp_launch_device(
         WP_CURRENT_CONTEXT, mark_packed_leaf_nodes, bvh.max_nodes,
@@ -688,6 +686,17 @@ bool bvh_create_device(
     if (constructor_type == BVH_CONSTRUCTOR_SAH || constructor_type == BVH_CONSTRUCTOR_MEDIAN)
     // CPU based constructors
     {
+        if (num_items == 0) {
+            // a tree without items has no nodes to build on the CPU or to copy to the device
+            bvh_device_on_host.leaf_size = leaf_size;
+            bvh_device_on_host.item_lowers = lowers;
+            bvh_device_on_host.item_uppers = uppers;
+            bvh_device_on_host.item_groups = groups;
+            bvh_device_on_host.context = context ? context : wp_cuda_context_get_current();
+            bvh_device_on_host.constructor_type = constructor_type;
+            return true;
+        }
+
         // copy bounds back to CPU
         std::vector<vec3> lowers_host(num_items);
         std::vector<vec3> uppers_host(num_items);
@@ -720,7 +729,7 @@ bool bvh_create_device(
             = (int*)wp_alloc_device(WP_CURRENT_CONTEXT, sizeof(int) * bvh_device_on_host.max_nodes, "(native:bvh)");
         wp::bvh_destroy_host(bvh_host);
         if (num_items > 0 && !bvh_device_on_host.node_lowers) {
-            bvh_destroy_device(bvh_device_on_host);
+            bvh_destroy_device(bvh_device_on_host, /*free_on_current_stream=*/true);
             return false;
         }
     } else if (constructor_type == BVH_CONSTRUCTOR_LBVH) {
@@ -752,13 +761,13 @@ bool bvh_create_device(
             || !bvh_device_on_host.node_counts || !bvh_device_on_host.root || !bvh_device_on_host.primitive_indices
             || !wp_memset_device(WP_CURRENT_CONTEXT, bvh_device_on_host.node_lowers, 0, node_bytes)
             || !wp_memset_device(WP_CURRENT_CONTEXT, bvh_device_on_host.node_uppers, 0, node_bytes)) {
-            bvh_destroy_device(bvh_device_on_host);
+            bvh_destroy_device(bvh_device_on_host, /*free_on_current_stream=*/true);
             return false;
         }
 
         LinearBVHBuilderGPU builder;
         if (!builder.build(bvh_device_on_host, lowers, uppers, num_items, nullptr, groups)) {
-            bvh_destroy_device(bvh_device_on_host);
+            bvh_destroy_device(bvh_device_on_host, /*free_on_current_stream=*/true);
             return false;
         }
     } else {
@@ -768,21 +777,29 @@ bool bvh_create_device(
     return true;
 }
 
-void bvh_destroy_device(BVH& bvh)
+void bvh_destroy_device(BVH& bvh, bool free_on_current_stream)
 {
     ContextGuard guard(bvh.context);
+    void* stream = wp_cuda_stream_get_current();
+    auto free_buffer = [free_on_current_stream, stream](void* ptr) {
+        if (free_on_current_stream) {
+            free_device_on_stream(WP_CURRENT_CONTEXT, ptr, stream);
+        } else {
+            wp_free_device(WP_CURRENT_CONTEXT, ptr);
+        }
+    };
 
-    wp_free_device(WP_CURRENT_CONTEXT, bvh.node_lowers);
+    free_buffer(bvh.node_lowers);
     bvh.node_lowers = NULL;
-    wp_free_device(WP_CURRENT_CONTEXT, bvh.node_uppers);
+    free_buffer(bvh.node_uppers);
     bvh.node_uppers = NULL;
-    wp_free_device(WP_CURRENT_CONTEXT, bvh.node_parents);
+    free_buffer(bvh.node_parents);
     bvh.node_parents = NULL;
-    wp_free_device(WP_CURRENT_CONTEXT, bvh.node_counts);
+    free_buffer(bvh.node_counts);
     bvh.node_counts = NULL;
-    wp_free_device(WP_CURRENT_CONTEXT, bvh.primitive_indices);
+    free_buffer(bvh.primitive_indices);
     bvh.primitive_indices = NULL;
-    wp_free_device(WP_CURRENT_CONTEXT, bvh.root);
+    free_buffer(bvh.root);
     bvh.root = NULL;
 }
 
@@ -888,8 +905,8 @@ uint64_t wp_bvh_create_device(
     // create device-side BVH descriptor
     wp::BVH* bvh_device_ptr = (wp::BVH*)wp_alloc_device(WP_CURRENT_CONTEXT, sizeof(wp::BVH), "(native:bvh)");
     if (!bvh_device_ptr || !wp_memcpy_h2d(WP_CURRENT_CONTEXT, bvh_device_ptr, &bvh_device_on_host, sizeof(wp::BVH))) {
-        wp_free_device(WP_CURRENT_CONTEXT, bvh_device_ptr);
-        wp::bvh_destroy_device(bvh_device_on_host);
+        free_device_on_stream(WP_CURRENT_CONTEXT, bvh_device_ptr, wp_cuda_stream_get_current());
+        wp::bvh_destroy_device(bvh_device_on_host, /*free_on_current_stream=*/true);
         return 0;
     }
 

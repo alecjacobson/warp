@@ -188,9 +188,12 @@ from warp._src.utils import ScopedAllocator as ScopedAllocator
 from warp._src.context import CaptureMode as CaptureMode
 from warp._src.utils import ScopedCapture as ScopedCapture
 from warp._src.context import is_conditional_graph_supported as is_conditional_graph_supported
+from warp._src.context import CaptureDependency as CaptureDependency
 from warp._src.context import Graph as Graph
 from warp._src.context import capture_begin as capture_begin
 from warp._src.context import capture_end as capture_end
+from warp._src.context import capture_get_dependencies as capture_get_dependencies
+from warp._src.context import capture_set_dependencies as capture_set_dependencies
 from warp._src.context import capture_launch as capture_launch
 from warp._src.context import capture_save as capture_save
 from warp._src.context import capture_load as capture_load
@@ -6981,6 +6984,7 @@ def bvh_query_sphere(id: uint64, center: vec3f, radius: float32 | float, root: i
             [1, 0]"""
     ...
 
+@over
 def bvh_query_next(query: BvhQuery, index: int32 | int, max_dist: float32 | float = float("inf")) -> bool:
     """Advance a BVH query to the next overlapping item and report whether one was found.
 
@@ -7031,6 +7035,136 @@ def bvh_query_next(query: BvhQuery, index: int32 | int, max_dist: float32 | floa
         .. testoutput::
 
             [[0.5, 0.5, 0.5], [2.5, 0.5, 0.5], [0.0, 0.0, 0.0]]"""
+    ...
+
+@over
+def bvh_query_next(query: Any, index: int32 | int) -> bool:
+    """Read the next neighbor of a :func:`bvh_query_knn` query, from nearest to farthest."""
+    ...
+
+def bvh_query_nearest(
+    id: uint64,
+    points: Array[vec3f],
+    point: vec3f,
+    max_dist: float32 | float,
+    exclude_index: int32 | int = -1,
+    root: int32 | int = -1,
+) -> int:
+    """Find the point nearest to a position in a point cloud indexed by a BVH.
+
+    The BVH must have been built over ``points``, in the same order, with each box containing its
+    point. ``wp.Bvh(lowers=points, uppers=points)`` builds one from the points themselves. After
+    moving points, call :meth:`warp.Bvh.refit` or :meth:`warp.Bvh.rebuild` before the next query.
+
+    The result is exact in float32 arithmetic: no eligible point is closer than the one returned,
+    and of several points at the same computed distance the one with the smallest index is returned.
+    A point is eligible if its distance to ``point`` is strictly less than ``max_dist`` and its index
+    is not ``exclude_index``. Coordinates and squared distances must be finite in float32.
+
+    The search is not differentiable. To differentiate a distance, compute it in the kernel from
+    ``points[index]``; the gradient then treats the choice of neighbor as fixed.
+
+    Args:
+        id: The BVH identifier.
+        points: The points the BVH was built over: a contiguous one-dimensional array on the
+            device of the BVH, with as many entries as the BVH has boxes.
+        point: The position to search from, in the coordinates of ``points``.
+        max_dist: The search radius; only points strictly closer are returned. Pass ``wp.inf`` to
+            search without a limit. No point is returned for a radius that is zero, negative or NaN.
+        exclude_index: The index of a point to skip, such as ``point`` itself when it is one of
+            ``points``. ``-1`` skips none.
+        root: The node to search below. Pass the result of :func:`bvh_get_group_root` to search one
+            group of a BVH built with ``groups``. ``-1`` searches the whole tree.
+
+    Returns:
+        The index in ``points`` of the nearest eligible point, or ``-1`` if there is none or if
+        ``point`` has a coordinate that is not finite.
+
+    Example:
+
+        .. testcode::
+
+            @wp.kernel
+            def nearest_points(bvh_id: wp.handle, points: wp.array[wp.vec3], queries: wp.array[wp.vec3],
+                               nearest: wp.array[int]):
+                tid = wp.tid()
+                nearest[tid] = wp.bvh_query_nearest(bvh_id, points, queries[tid], 1.5)
+
+            points = wp.array([[0, 0, 0], [1, 0, 0], [4, 0, 0]], dtype=wp.vec3)
+            bvh = wp.Bvh(lowers=points, uppers=points)
+
+            queries = wp.array([[0.2, 0, 0], [3, 0, 0], [9, 0, 0]], dtype=wp.vec3)
+            nearest = wp.zeros(3, dtype=int)
+            wp.launch(nearest_points, dim=3, inputs=[bvh.id, points, queries], outputs=[nearest])
+            print(nearest.numpy().tolist())  # nothing lies within 1.5 of the last query
+
+        .. testoutput::
+
+            [0, 2, -1]"""
+    ...
+
+def bvh_query_knn(
+    id: uint64,
+    points: Array[vec3f],
+    point: vec3f,
+    max_dist: float32 | float,
+    k: int32 | int,
+    exclude_index: int32 | int = -1,
+    root: int32 | int = -1,
+) -> Any:
+    """Find the ``k`` points nearest to a position in a point cloud indexed by a BVH.
+
+    Read the neighbors with :func:`bvh_query_next`, which returns their indices from nearest to
+    farthest, with equal computed distances ordered by index. Fewer than ``k`` indices are returned
+    when fewer points are eligible. The whole search runs in this call, so reading only some of the
+    neighbors saves no work.
+
+    The requirements on the BVH and on ``points``, the definition of an eligible point, exactness
+    and differentiability are those of :func:`bvh_query_nearest`.
+
+    Args:
+        id: The BVH identifier.
+        points: The points the BVH was built over: a contiguous one-dimensional array on the
+            device of the BVH, with as many entries as the BVH has boxes.
+        point: The position to search from, in the coordinates of ``points``.
+        max_dist: The search radius; only points strictly closer are returned. Pass ``wp.inf`` to
+            search without a limit. No point is returned for a radius that is zero, negative or NaN.
+        k: The largest number of neighbors to return: a positive integer known when the kernel is
+            compiled, that is a literal or a ``wp.static()`` expression.
+        exclude_index: The index of a point to skip, such as ``point`` itself when it is one of
+            ``points``. ``-1`` skips none.
+        root: The node to search below. Pass the result of :func:`bvh_get_group_root` to search one
+            group of a BVH built with ``groups``. ``-1`` searches the whole tree.
+
+    Returns:
+        A query holding up to ``k`` neighbors. It is opaque; pass it to :func:`bvh_query_next`.
+        Assign it to a variable without a type annotation.
+
+    Example:
+
+        .. testcode::
+
+            @wp.kernel
+            def mean_neighbor_distance(bvh_id: wp.handle, points: wp.array[wp.vec3], mean: wp.array[float]):
+                tid = wp.tid()
+                # the two nearest other points of each point
+                query = wp.bvh_query_knn(bvh_id, points, points[tid], wp.inf, 2, exclude_index=tid)
+                index = int(0)
+                total = float(0.0)
+                while wp.bvh_query_next(query, index):
+                    total += wp.length(points[index] - points[tid])
+                mean[tid] = total / 2.0
+
+            points = wp.array([[0, 0, 0], [1, 0, 0], [3, 0, 0], [7, 0, 0]], dtype=wp.vec3)
+            bvh = wp.Bvh(lowers=points, uppers=points)
+
+            mean = wp.zeros(4, dtype=float)
+            wp.launch(mean_neighbor_distance, dim=4, inputs=[bvh.id, points], outputs=[mean])
+            print(mean.numpy().tolist())
+
+        .. testoutput::
+
+            [2.0, 1.5, 2.5, 5.0]"""
     ...
 
 def bvh_query_aabb_tiled(id: uint64, low: vec3f, high: vec3f) -> BvhQueryTiled:

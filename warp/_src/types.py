@@ -3093,6 +3093,28 @@ class _BvhQuerySphere(BvhQuery):
     _wp_erase_to_ = BvhQuery
 
 
+class _BvhQueryKnn:
+    """Internal type of a k-nearest-neighbor query result; its capacity ``k`` is part of the type.
+
+    Unrelated to :class:`BvhQuery`: the search is complete when the query is created, so a
+    value only holds the selected neighbors and a cursor.
+    """
+
+
+_bvh_query_knn_types = {}
+
+
+def _bvh_query_knn_type(capacity: int) -> type:
+    """Return the :class:`_BvhQueryKnn` subclass holding up to ``capacity`` neighbors."""
+    if capacity not in _bvh_query_knn_types:
+        _bvh_query_knn_types[capacity] = type(
+            f"_BvhQueryKnn{capacity}",
+            (_BvhQueryKnn,),
+            {"_wp_native_name_": f"bvh_query_knn_t<{capacity}>", "capacity": capacity},
+        )
+    return _bvh_query_knn_types[capacity]
+
+
 class BvhQueryTiled:
     """Object used to track state during thread-block parallel BVH traversal."""
 
@@ -3724,6 +3746,19 @@ def is_native_type(t: Any) -> builtins.bool:
     return isinstance(t, type) and t in _native_value_types
 
 
+def native_value_to_ctype(value: Any, dtype: type):
+    """Use the registered ctypes layout for an instance or an equivalent ctypes class.
+
+    The buffer view retains the original value and its ctypes ownership graph.
+    A subclass can extend the layout, so pass only its registered base storage.
+    """
+    if type(value) is dtype:
+        return value
+    if isinstance(value, dtype) or types_equal(type(value), dtype):
+        return dtype.from_buffer(value)
+    raise TypeError(f"Expected native type {dtype.__name__}, got {type(value).__name__}")
+
+
 def type_is_value(t: Any) -> builtins.bool:
     """Return ``True`` if the type is a value type (scalar, vector, matrix, quaternion, or transformation)."""
     return t in value_types or type_is_composite(t)
@@ -3863,7 +3898,11 @@ def scalars_equal_generic(a, b, match_generic=True):
     if (a is handle and b is uint64) or (a is uint64 and b is handle):
         return True
 
-    return a is b
+    if a is b:
+        return True
+    # Reloaded ctypes classes can represent the same registered C++ type.
+    # add_native_type() validates the complete schema before accepting the name.
+    return is_native_type(a) and is_native_type(b) and a._wp_native_type_ is b._wp_native_type_
 
 
 def seq_match_ellipsis(a, b) -> bool:
@@ -3882,7 +3921,10 @@ def types_equal_generic(a, b, match_generic=True):
     if match_generic:
         a_is_seq = True
         a_is_tuple = True
-        if is_tuple(a):
+        if isinstance(a, type) and a is not tuple:
+            # no class is a sequence, which saves the checks below on this hot path
+            a_is_tuple = a_is_seq = False
+        elif is_tuple(a):
             a = a.types
         elif get_origin(a) is tuple:
             a = get_args(a)
@@ -3895,7 +3937,9 @@ def types_equal_generic(a, b, match_generic=True):
 
         b_is_seq = True
         b_is_tuple = True
-        if is_tuple(b):
+        if isinstance(b, type) and b is not tuple:
+            b_is_tuple = b_is_seq = False
+        elif is_tuple(b):
             b = b.types
         elif get_origin(b) is tuple:
             b = get_args(b)
@@ -3952,6 +3996,10 @@ def types_equal_generic(a, b, match_generic=True):
                 return False
 
         return True
+
+    if isinstance(a, type):
+        # none of the instance kinds below
+        return scalars_equal_generic(a, b, match_generic=match_generic)
 
     if is_array(a):
         return concrete_array_type(a) is concrete_array_type(b) and types_equal_generic(
@@ -4148,7 +4196,8 @@ def is_reference(t) -> builtins.bool:
 
 
 def strip_reference(arg: Any) -> Any:
-    if isinstance(arg, str):
+    # classes are neither references nor sequences, and the sequence check is slow
+    if isinstance(arg, (type, str)):
         return arg
 
     if is_reference(arg):
@@ -4578,7 +4627,10 @@ class array(Array[DType, NDim]):
                 arr = data
             elif isinstance(data, (list, tuple)):
                 try:
-                    ctype_arr = (dtype * len(data))(*data)
+                    values = (
+                        native_value_to_ctype(value, dtype) if is_native_type(type(value)) else value for value in data
+                    )
+                    ctype_arr = (dtype * len(data))(*values)
                     arr = np.frombuffer(ctype_arr, dtype=npdtype)
                 except Exception as e:
                     raise RuntimeError(
@@ -4753,6 +4805,9 @@ class array(Array[DType, NDim]):
                     device="cpu",
                     copy=False,
                 )
+                # The converted data owns the source's storage: a CPU graph that records
+                # the copy must keep it alive, rather than replay from freed memory.
+                src._ref = arr
                 warp.copy(self, src)
 
     def _init_from_ptr(self, ptr, dtype, shape, strides, capacity, device, pinned, deleter):
@@ -5429,15 +5484,10 @@ class array(Array[DType, NDim]):
                         f"Invalid initializer value for struct {self.dtype.cls.__name__}, expected struct instance or 0"
                     )
             elif is_native_type(self.dtype):
-                if isinstance(value, self.dtype):
-                    cvalue = value
-                elif value == 0:
+                if not isinstance(value, self.dtype) and not is_native_type(type(value)) and value == 0:
                     cvalue = self.dtype()
                 else:
-                    raise ValueError(
-                        f"Invalid initializer value for native type {self.dtype.__name__}, "
-                        f"expected {self.dtype.__name__} instance or 0"
-                    )
+                    cvalue = native_value_to_ctype(value, self.dtype)
             elif issubclass(self.dtype, ctypes.Array):
                 # vector/matrix
                 cvalue = self.dtype(value)
@@ -6160,15 +6210,30 @@ class noncontiguous_array_base(Array[DType, NDim]):
 
     # return a contiguous numpy copy
     def numpy(self):
+        self._reject_host_read_during_cpu_capture("numpy()")
         # use the CUDA default stream for synchronous behaviour with other streams
         with warp.ScopedStream(self.device.null_stream):
             return self.contiguous().numpy()
 
     # returns a flattened list of items in the array as a Python list
     def list(self):
+        self._reject_host_read_during_cpu_capture("list()")
         # use the CUDA default stream for synchronous behaviour with other streams
         with warp.ScopedStream(self.device.null_stream):
             return self.contiguous().list()
+
+    def _reject_host_read_during_cpu_capture(self, op_name: str) -> None:
+        """Raise :exc:`NotImplementedError` for a host read of this array during a CPU graph capture.
+
+        A host read of a non-contiguous array reads a contiguous copy of it. A CPU graph capture records that
+        copy instead of running it, or rejects it, so the read cannot return the array's contents. Empty
+        arrays need no copy.
+        """
+        if self.size and self.device.is_cpu and warp._src.context._get_apic_capture_for_device(self.device) is not None:
+            raise NotImplementedError(
+                f"{op_name} of a wp.{type(self).__name__} is not supported during CPU graph capture, because the "
+                "capture does not run the copy that gathers its elements; read the array outside the capture."
+            )
 
     # equivalent to wrapping src data in an array and copying to self
     def assign(self, src):
@@ -6981,7 +7046,12 @@ class BvhConstructor(enum.IntEnum):
 
 
 class Bvh:
-    """Bounding Volume Hierarchy (BVH) for accelerated spatial queries."""
+    """Bounding Volume Hierarchy (BVH) for accelerated spatial queries.
+
+    To search a point cloud for nearest neighbors, pass the points as both bounds,
+    ``Bvh(lowers=points, uppers=points)``, and call :func:`warp.bvh_query_nearest` or
+    :func:`warp.bvh_query_knn` in a kernel with the BVH's ``id`` and the same points.
+    """
 
     def __new__(cls, *args, **kwargs):
         instance = super().__new__(cls)
@@ -7013,6 +7083,7 @@ class Bvh:
               Valid choices are ``"sah"``, ``"median"``, ``"lbvh"``, ``"cubql"``, or ``None``.
               When ``None``, the default constructor will be used (see the note).
             groups: Optional array of group indices of data type :class:`warp.int32`.
+              Any ``int32`` value is a valid group index, negative values included.
             leaf_size: The number of primitives (AABBs) stored in each leaf node. The optimal value depends on the primary
               use case. For intersection queries (e.g., AABB query), a small value like 1 (the default) is generally
               recommended for optimal performance. For closest point queries, a larger value like 4 or 8 can be more
@@ -7327,7 +7398,8 @@ class Mesh:
             bvh_leaf_size: The number of primitives (AABBs) stored in each leaf node
               (see the docstring of :class:`Bvh` for more details). If ``None`` the default
               value based on the ``bvh_constructor`` will be used.
-            groups: Optional array of triangle group indices of data type :class:`warp.int32`.
+            groups: Optional array of triangle group indices of data type :class:`warp.int32`. Any ``int32`` value
+              is a valid group index, negative values included.
               Should be a 1D array with shape ``(num_tris)``.
 
         Raises:
@@ -7545,13 +7617,13 @@ class Mesh:
 
         if self.device.is_cpu:
             self._retain_assigned_arrays(self._points, points_new)
-        self._points = points_new
-        if self.device.is_cpu:
+            self._points = points_new
             self.runtime.core.wp_mesh_set_points_host(self.id, points_new.__ctype__())
             self._release_unread_arrays()
         else:
             if not self.runtime.core.wp_mesh_set_points_device(self.id, points_new.__ctype__()):
                 raise RuntimeError(f"Failed to set mesh points: {self.runtime.get_error_string()}")
+            self._points = points_new
             self.runtime.verify_cuda_device(self.device)
 
     @property
@@ -8147,7 +8219,7 @@ class Volume:
                 ("gridType", ctypes.c_uint32),
                 ("gridClass", ctypes.c_uint32),
                 ("worldBBox", ctypes.c_double * 6),
-                ("indexBBox", ctypes.c_uint32 * 6),
+                ("indexBBox", ctypes.c_int32 * 6),
                 ("voxelSize", ctypes.c_double * 3),
                 ("nameSize", ctypes.c_uint32),
                 ("nodeCount", ctypes.c_uint32 * 4),
@@ -8179,8 +8251,15 @@ class Volume:
                 ("data2", ctypes.c_uint64),
             )
 
+        class TreeData(ctypes.Structure):
+            _fields_ = (
+                ("nodeOffset", ctypes.c_int64 * 4),
+                ("nodeCount", ctypes.c_uint32 * 3),
+                ("tileCount", ctypes.c_uint32 * 3),
+                ("voxelCount", ctypes.c_uint64),
+            )
+
         NVDB_MAGIC = 0x304244566F6E614E
-        NVDB_VERSION = 32 << 21 | 3 << 10 | 3
 
         try:
             codec_int = codec_dict[codec]
@@ -8203,14 +8282,30 @@ class Volume:
                 "Saving of aliased Volumes is not supported. Use `save_to_nvdb` on the original volume, before any `load_next_grid` calls."
             )
 
-        file_header = FileHeader(NVDB_MAGIC, NVDB_VERSION, grid_data.gridCount, codec_int)
+        file_header = FileHeader(NVDB_MAGIC, grid_data.version, grid_data.gridCount, codec_int)
 
+        tree_offset = ctypes.sizeof(GridData)
+        min_root_offset = tree_offset + ctypes.sizeof(TreeData)
+        index_bbox_struct = struct.Struct("<6i")
         grid_data_offset = 0
         all_file_meta_data = []
         for i in range(file_header.gridCount):
             if i > 0:
-                grid_data = GridData.from_buffer(data[grid_data_offset : grid_data_offset + 672])
+                grid_data = GridData.from_buffer(data, grid_data_offset)
             current_grid_data = data[grid_data_offset : grid_data_offset + grid_data.gridSize]
+            tree_data = TreeData.from_buffer(current_grid_data, tree_offset)
+            # The root begins with the index-space bounding box. Node offsets are relative to TreeData.
+            root_offset = tree_offset + tree_data.nodeOffset[3]
+            if not min_root_offset <= root_offset <= len(current_grid_data) - index_bbox_struct.size:
+                raise RuntimeError("Invalid NanoVDB root offset")
+            index_bbox = index_bbox_struct.unpack_from(current_grid_data, root_offset)
+
+            grid_name = grid_data.gridName
+            name_key = 0
+            # Match NanoVDB's unsigned 64-bit stringHash for file metadata lookups.
+            for byte in grid_name:
+                name_key = (name_key * 67 + byte + (name_key >> 56)) & ((1 << 64) - 1)
+
             if codec_int == 1:  # zip compression
                 compressed_data = zlib.compress(current_grid_data)
                 compressed_size = len(compressed_data)
@@ -8224,18 +8319,23 @@ class Volume:
             file_meta_data = FileMetaData()
             file_meta_data.gridSize = grid_data.gridSize
             file_meta_data.fileSize = compressed_size
+            file_meta_data.nameKey = name_key
+            file_meta_data.voxelCount = tree_data.voxelCount
             file_meta_data.gridType = grid_data.gridType
             file_meta_data.gridClass = grid_data.gridClass
             file_meta_data.worldBBox = grid_data.worldBBox
+            file_meta_data.indexBBox[:] = index_bbox
             file_meta_data.voxelSize = grid_data.voxelSize
-            file_meta_data.nameSize = len(grid_data.gridName) + 1  # including the closing 0x0
+            file_meta_data.nameSize = len(grid_name) + 1  # including the closing 0x0
+            file_meta_data.nodeCount[:] = (*tree_data.nodeCount, 1)
+            file_meta_data.tileCount[:] = tree_data.tileCount
             file_meta_data.codec = codec_int
             file_meta_data.blindDataCount = grid_data.blindMetadataCount
-            file_meta_data.version = NVDB_VERSION
+            file_meta_data.version = grid_data.version
 
             grid_data_offset += file_meta_data.gridSize
 
-            all_file_meta_data.append((file_meta_data, grid_data.gridName, compressed_data))
+            all_file_meta_data.append((file_meta_data, grid_name, compressed_data))
 
         with open(path, "wb") as nvdb:
             nvdb.write(file_header)
@@ -9704,7 +9804,9 @@ def get_type_code(arg_type) -> str:
             "Union type annotations are only supported at Python scope and are invalid in Warp kernels/functions"
         )
     elif isinstance(arg_type, type):
-        if is_native_type(arg_type):
+        if issubclass(arg_type, _BvhQueryKnn):
+            return f"bvhqk{arg_type.capacity}"
+        elif is_native_type(arg_type):
             return f"nt{arg_type._wp_native_type_.type_code}"
         elif hasattr(arg_type, "_wp_scalar_type_"):
             # vector/matrix type

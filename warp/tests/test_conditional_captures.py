@@ -1,7 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import ctypes
 import os
+import re
+import sys
 import tempfile
 import time
 import unittest
@@ -10,7 +13,7 @@ from contextlib import nullcontext
 import numpy as np
 
 import warp as wp
-from warp._src.context import DeviceLike
+from warp._src.context import DeviceLike, capture_pause, capture_resume
 from warp.sparse import bsr_compress, bsr_from_triplets
 from warp.tests.unittest_utils import *
 from warp.tests.unittest_utils import _limited_native_pool, _require_limited_native_pool
@@ -1300,17 +1303,883 @@ def test_error_alloc_while_subgraph(test, device):
                 wp.capture_while(condition=cond, while_body=body_capture.graph)
 
 
+@wp.kernel
+def fill_value_kernel(array: wp.array[wp.float32], value: float):
+    tid = wp.tid()
+    array[tid] = value
+
+
+@wp.kernel
+def start_loop_kernel(array: wp.array[wp.float32], condition: wp.array[wp.int32], value: float):
+    tid = wp.tid()
+    array[tid] = value
+    if tid == 0:
+        condition[0] = 1
+
+
+@wp.kernel
+def sum_kernel(a: wp.array[wp.float32], b: wp.array[wp.float32], out: wp.array[wp.float32]):
+    tid = wp.tid()
+    out[tid] = a[tid] + b[tid]
+
+
+def _load_cuda_driver():
+    try:
+        driver = ctypes.CDLL("nvcuda.dll" if sys.platform == "win32" else "libcuda.so.1")
+    except OSError:
+        return None
+    driver.cuGraphGetNodes.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_size_t),
+    ]
+    driver.cuGraphGetNodes.restype = ctypes.c_int
+    driver.cuGraphGetEdges.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_size_t),
+    ]
+    driver.cuGraphGetEdges.restype = ctypes.c_int
+    return driver
+
+
+def capture_graph_edges(test, capture):
+    """Return the nodes of a captured graph, the predecessors of each node, and the descendants of each node.
+
+    Nodes are :class:`wp.CaptureDependency` handles, as :func:`wp.capture_get_dependencies` returns them.
+    """
+    driver = _load_cuda_driver()
+    if driver is None:
+        test.skipTest("CUDA driver library not found")
+    handle = capture.graph.graph
+    capture_id = capture.graph.capture_id
+
+    def wrap(pointers):
+        return [wp.CaptureDependency._create(capture_id, pointer) for pointer in pointers]
+
+    count = ctypes.c_size_t()
+    test.assertEqual(driver.cuGraphGetNodes(handle, None, ctypes.byref(count)), 0)
+    nodes = (ctypes.c_void_p * count.value)()
+    test.assertEqual(driver.cuGraphGetNodes(handle, nodes, ctypes.byref(count)), 0)
+    nodes = set(wrap(nodes[: count.value]))
+
+    count = ctypes.c_size_t()
+    test.assertEqual(driver.cuGraphGetEdges(handle, None, None, ctypes.byref(count)), 0)
+    sources = (ctypes.c_void_p * count.value)()
+    targets = (ctypes.c_void_p * count.value)()
+    test.assertEqual(driver.cuGraphGetEdges(handle, sources, targets, ctypes.byref(count)), 0)
+
+    successors = {node: set() for node in nodes}
+    predecessors = {node: set() for node in nodes}
+    for source, target in zip(wrap(sources[: count.value]), wrap(targets[: count.value]), strict=True):
+        successors[source].add(target)
+        predecessors[target].add(source)
+    descendants = {}
+    for node in nodes:
+        reached, pending = set(), list(successors[node])
+        while pending:
+            other = pending.pop()
+            if other not in reached:
+                reached.add(other)
+                pending.extend(successors[other])
+        descendants[node] = reached
+    return nodes, predecessors, descendants
+
+
+def capture_branches(arrays, values):
+    """Capture one fill per array, each in its own branch from the current dependencies; return the tails."""
+    fork = wp.capture_get_dependencies()
+    tails = []
+    for array, value in zip(arrays, values, strict=True):
+        wp.capture_set_dependencies(fork)
+        wp.launch(fill_value_kernel, dim=array.size, inputs=[array, value])
+        tails.append(wp.capture_get_dependencies())
+    return tails
+
+
+def test_capture_dependencies_branches(test, device):
+    with wp.ScopedDevice(device):
+        n = 1024
+        a, b, out = wp.zeros(n, dtype=wp.float32), wp.zeros(n, dtype=wp.float32), wp.zeros(n, dtype=wp.float32)
+        wp.load_module(device=device)
+
+        with wp.ScopedCapture(force_module_load=False) as capture:
+            test.assertEqual(wp.capture_get_dependencies(), ())
+            tails = capture_branches((a, b), (3.0, 4.0))
+            wp.capture_set_dependencies(tails[0] + tails[1])
+            wp.launch(sum_kernel, dim=n, inputs=[a, b, out])
+            (join,) = wp.capture_get_dependencies()
+
+        nodes, predecessors, _descendants = capture_graph_edges(test, capture)
+        (left,), (right,) = tails
+        test.assertEqual(nodes, {left, right, join})
+        test.assertEqual(predecessors[left], set())
+        test.assertEqual(predecessors[right], set())
+        test.assertEqual(predecessors[join], {left, right})
+
+        for value in (1.0, 2.0):
+            out.fill_(value)
+            wp.capture_launch(capture.graph)
+            np.testing.assert_array_equal(out.numpy(), np.full(n, 7.0, dtype=np.float32))
+
+
+def test_capture_dependencies_handles(test, device):
+    with wp.ScopedDevice(device):
+        n = 16
+        a = wp.zeros(n, dtype=wp.float32)
+        wp.load_module(device=device)
+
+        with wp.ScopedCapture(force_module_load=False) as first:
+            wp.launch(fill_value_kernel, dim=n, inputs=[a, 1.0])
+            (stale,) = wp.capture_get_dependencies()
+            test.assertIsInstance(stale.cuda_node, int)
+            test.assertGreater(stale.cuda_node, 0)
+            test.assertEqual(stale.cuda_node, stale._node)
+            with test.assertRaises(AttributeError):
+                stale.cuda_node = 0
+            with test.assertRaises(AttributeError):
+                del stale.cuda_node
+
+        test.assertIsInstance(stale, wp.CaptureDependency)
+        test.assertEqual(stale._capture_id, first.graph.capture_id)
+        # handles compare and hash by what they name
+        same = wp.CaptureDependency._create(stale._capture_id, stale._node)
+        test.assertEqual(stale, same)
+        test.assertEqual(len({stale, same}), 1)
+        test.assertNotEqual(stale, wp.CaptureDependency._create(stale._capture_id + 1, stale._node))
+        test.assertNotEqual(stale, stale._node)
+        # a handle is opaque: it cannot be constructed, changed or emptied, and does not print what it names
+        with test.assertRaisesRegex(TypeError, "capture_get_dependencies"):
+            wp.CaptureDependency(stale._capture_id, stale._node)
+        with test.assertRaises(AttributeError):
+            stale._node = 0
+        with test.assertRaises(AttributeError):
+            stale.other = 0
+        with test.assertRaises(AttributeError):
+            del stale._node
+        test.assertIn(stale, {same})
+        test.assertFalse(hasattr(stale, "capture_id"))
+        test.assertNotIn(f"{stale._node:x}", repr(stale))
+
+        with wp.ScopedCapture(force_module_load=False) as second:
+            wp.launch(fill_value_kernel, dim=n, inputs=[a, 2.0])
+            (node,) = wp.capture_get_dependencies()
+            # a handle kept from an earlier capture, and a bare pointer, are refused before reaching CUDA
+            with test.assertRaisesRegex(RuntimeError, "node of another capture"):
+                wp.capture_set_dependencies((stale,))
+            with test.assertRaisesRegex(TypeError, "expects CaptureDependency handles"):
+                wp.capture_set_dependencies((node.cuda_node,))
+            # the capture is intact and the dependency set unchanged
+            test.assertEqual(wp.capture_get_dependencies(), (node,))
+            wp.launch(fill_value_kernel, dim=n, inputs=[a, 3.0])
+
+        wp.capture_launch(second.graph)
+        np.testing.assert_array_equal(a.numpy(), np.full(n, 3.0, dtype=np.float32))
+
+
+@unittest.skipUnless(wp.is_conditional_graph_supported(), "Conditional graph nodes not supported")
+def test_capture_dependencies_handles_conditional(test, device):
+    with wp.ScopedDevice(device):
+        n = 16
+        a = wp.zeros(n, dtype=wp.float32)
+        condition = wp.ones(1, dtype=wp.int32)
+        wp.load_module(device=device)
+        seen = {}
+
+        def body():
+            # the body is captured into a graph of its own: a handle of the enclosing capture is refused
+            seen["body"] = wp.capture_get_dependencies()
+            with test.assertRaisesRegex(RuntimeError, "node of another capture"):
+                wp.capture_set_dependencies(seen["before"])
+            wp.launch(fill_value_kernel, dim=n, inputs=[a, 5.0])
+            seen["inside"] = wp.capture_get_dependencies()
+
+        with wp.ScopedCapture(force_module_load=False) as capture:
+            wp.launch(fill_value_kernel, dim=n, inputs=[a, 1.0])
+            seen["before"] = wp.capture_get_dependencies()
+            wp.capture_if(condition, on_true=body)
+            (after,) = wp.capture_get_dependencies()
+            # handles taken before the conditional are still valid after it
+            test.assertEqual(after._capture_id, seen["before"][0]._capture_id)
+            wp.capture_set_dependencies(dependencies=seen["before"] + (after,))
+            wp.launch(fill_value_kernel, dim=n, inputs=[a, 7.0])
+
+        test.assertEqual(seen["body"], ())
+        test.assertNotEqual(seen["inside"][0]._capture_id, seen["before"][0]._capture_id)
+        wp.capture_launch(capture.graph)
+        np.testing.assert_array_equal(a.numpy(), np.full(n, 7.0, dtype=np.float32))
+
+
+def test_capture_dependencies_not_capturing(test, device):
+    with wp.ScopedDevice(device), suppress_native_error_output():
+        with test.assertRaisesRegex(RuntimeError, "stream is not capturing"):
+            wp.capture_get_dependencies()
+        with test.assertRaisesRegex(RuntimeError, "stream is not capturing"):
+            wp.capture_set_dependencies(())
+
+
+@unittest.skipUnless(wp.is_conditional_graph_supported(), "Conditional graph nodes not supported")
+def test_capture_while_dependencies(test, device):
+    with wp.ScopedDevice(device):
+        n = 4
+        a, b, out = wp.zeros(n, dtype=wp.float32), wp.zeros(n, dtype=wp.float32), wp.zeros(n, dtype=wp.float32)
+        condition = wp.zeros(1, dtype=wp.int32)
+        wp.load_module(device=device)
+
+        with wp.ScopedCapture(force_module_load=False) as capture:
+            (left,), (right,) = capture_branches((a, b), (1.0, 5.0))
+            wp.capture_set_dependencies((left,))
+            wp.launch(start_loop_kernel, dim=n, inputs=[a, condition, 3.0])
+            (start,) = wp.capture_get_dependencies()
+            wp.capture_while(condition, launch_multiply_by_two_until_limit, array=a, cond=condition, limit=100.0)
+            # the loop leaves the while node as the only dependency, not every leaf of the graph
+            (loop,) = wp.capture_get_dependencies()
+            launch_multiply_by_three(a)
+            (after,) = wp.capture_get_dependencies()
+            wp.capture_set_dependencies((after, right))
+            wp.launch(sum_kernel, dim=n, inputs=[a, b, out])
+
+        _nodes, predecessors, descendants = capture_graph_edges(test, capture)
+        # the loop and the work after it depend on the first branch only
+        test.assertIn(loop, descendants[start])
+        test.assertEqual(predecessors[after], {loop})
+        test.assertNotIn(loop, descendants[right])
+        test.assertNotIn(after, descendants[right])
+        test.assertNotIn(right, descendants[left])
+
+        for _ in range(2):
+            out.zero_()
+            condition.zero_()
+            wp.capture_launch(capture.graph)
+            # 3.0 doubles until it passes the limit at 192.0, then triples
+            np.testing.assert_array_equal(out.numpy(), np.full(n, 192.0 * 3.0 + 5.0, dtype=np.float32))
+
+
+@unittest.skipUnless(wp.is_conditional_graph_supported(), "Conditional graph nodes not supported")
+def test_capture_if_dependencies(test, device):
+    with wp.ScopedDevice(device):
+        n = 4
+        a, b, out = wp.zeros(n, dtype=wp.float32), wp.zeros(n, dtype=wp.float32), wp.zeros(n, dtype=wp.float32)
+        condition = wp.zeros(1, dtype=wp.int32)
+        wp.load_module(device=device)
+
+        for on_true, on_false in (
+            (launch_multiply_by_two, None),
+            (None, launch_multiply_by_three),
+            (launch_multiply_by_two, launch_multiply_by_three),
+        ):
+            with wp.ScopedCapture(force_module_load=False) as capture:
+                (left,), (right,) = capture_branches((a, b), (3.0, 5.0))
+                wp.capture_set_dependencies((left,))
+                wp.capture_if(condition, on_true, on_false, array=a)
+                # the branch leaves the conditional node as the only dependency, not every leaf of the graph
+                (branch,) = wp.capture_get_dependencies()
+                launch_multiply_by_five(a)
+                (after,) = wp.capture_get_dependencies()
+                wp.capture_set_dependencies((after, right))
+                wp.launch(sum_kernel, dim=n, inputs=[a, b, out])
+
+            _nodes, predecessors, descendants = capture_graph_edges(test, capture)
+            # the conditional and the work after it depend on the first branch only
+            test.assertIn(branch, descendants[left])
+            test.assertEqual(predecessors[after], {branch})
+            test.assertNotIn(branch, descendants[right])
+            test.assertNotIn(after, descendants[right])
+            test.assertNotIn(right, descendants[left])
+
+            for cond in (0, 1):
+                condition.fill_(cond)
+                wp.capture_launch(capture.graph)
+                taken = on_true if cond else on_false
+                factor = {None: 1.0, launch_multiply_by_two: 2.0, launch_multiply_by_three: 3.0}[taken]
+                expected = 3.0 * factor * 5.0 + 5.0
+                np.testing.assert_array_equal(out.numpy(), np.full(n, expected, dtype=np.float32))
+
+
+@wp.kernel
+def slow_clear_kernel(cond: wp.array(dtype=wp.int32), iterations: int):
+    x = float(0.0)
+    for _i in range(iterations):
+        x = wp.sin(x + 1.0)
+    cond[0] = int(0.0 * x)
+
+
+@wp.kernel
+def increment_kernel(counter: wp.array(dtype=wp.int32)):
+    counter[0] = counter[0] + 1
+
+
+@unittest.skipUnless(wp.is_conditional_graph_supported(), "Capture pause/resume requires CUDA 12.4")
+def test_capture_dependencies_pause(test, device):
+    """A temporary pause preserves even an empty frontier or a subset of the graph leaves."""
+    with wp.ScopedDevice(device):
+        a, b, c = (wp.zeros(4, dtype=float) for _ in range(3))
+        wp.load_module(device=device)
+        with wp.ScopedCapture(force_module_load=False) as capture:
+            (left,), (right,) = capture_branches((a, b), (1.0, 2.0))
+            wp.capture_set_dependencies(())
+            capture_resume(capture_pause())
+            test.assertEqual(wp.capture_get_dependencies(), ())
+            wp.launch(fill_value_kernel, dim=4, inputs=[c, 3.0])
+            (root,) = wp.capture_get_dependencies()
+
+            wp.capture_set_dependencies((left,))
+            capture_resume(capture_pause())
+            test.assertEqual(wp.capture_get_dependencies(), (left,))
+            launch_multiply_by_two(a)
+            (after,) = wp.capture_get_dependencies()
+
+            wp.capture_set_dependencies((after, right))
+            capture_resume(capture_pause())
+            test.assertEqual(set(wp.capture_get_dependencies()), {after, right})
+
+        _, predecessors, _ = capture_graph_edges(test, capture)
+        test.assertEqual(predecessors[root], set())
+        test.assertEqual(predecessors[after], {left})
+        wp.capture_launch(capture.graph)
+        np.testing.assert_array_equal(a.numpy(), 2.0)
+        np.testing.assert_array_equal(b.numpy(), 2.0)
+        np.testing.assert_array_equal(c.numpy(), 3.0)
+
+
+@unittest.skipUnless(wp.is_conditional_graph_supported(), "Capture pause/resume requires CUDA 12.4")
+def test_capture_dependencies_pause_edge_data(test, device):
+    """Pausing must preserve the outgoing port and dependency type of programmatic edges."""
+    driver = _load_cuda_driver()
+    if driver is None or device.arch < 90:
+        test.skipTest("Requires the CUDA driver and programmatic dependent launch support")
+
+    with wp.ScopedDevice(device):
+        a = wp.zeros(4, dtype=float)
+        wp.load_module(device=device)
+        stream = ctypes.c_void_p(wp.get_stream().cuda_stream)
+        with wp.ScopedCapture(force_module_load=False) as capture:
+            wp.launch(fill_value_kernel, dim=4, inputs=[a, 1.0])
+            (node,) = wp.capture_get_dependencies()
+            dependency = ctypes.c_void_p(node.cuda_node)
+            update = driver.cuStreamUpdateCaptureDependencies_v2
+            # CUgraphEdgeData contains the output port, input port, type and five reserved bytes.
+            # Use the programmatic and launch-order ports with CU_GRAPH_DEPENDENCY_TYPE_PROGRAMMATIC.
+            for port in (1, 2):
+                data = (ctypes.c_ubyte * 8)(port, 0, 1)
+                test.assertEqual(update(stream, ctypes.byref(dependency), data, ctypes.c_size_t(1), 1), 0)
+                capture_resume(capture_pause())
+                status, count = ctypes.c_int(), ctypes.c_size_t()
+                nodes, edges = ctypes.POINTER(ctypes.c_void_p)(), ctypes.c_void_p()
+                test.assertEqual(
+                    driver.cuStreamGetCaptureInfo_v3(
+                        stream,
+                        ctypes.byref(status),
+                        None,
+                        None,
+                        ctypes.byref(nodes),
+                        ctypes.byref(edges),
+                        ctypes.byref(count),
+                    ),
+                    0,
+                )
+                test.assertEqual(count.value, 1)
+                test.assertEqual(nodes[0], node.cuda_node)
+                test.assertTrue(edges.value)
+                test.assertEqual(ctypes.string_at(edges, 8), bytes(data))
+            # Restore an ordinary dependency before Warp ends capture.
+            test.assertEqual(update(stream, ctypes.byref(dependency), None, ctypes.c_size_t(1), 1), 0)
+        wp.capture_launch(capture.graph)
+        np.testing.assert_array_equal(a.numpy(), 1.0)
+
+
+@unittest.skipUnless(wp.is_conditional_graph_supported(), "Conditional graph nodes not supported")
+def test_capture_while_condition_unjoined_branch(test, device):
+    with wp.ScopedDevice(device):
+        condition = wp.ones(1, dtype=wp.int32)
+        counter = wp.zeros(1, dtype=wp.int32)
+        wp.load_module(device=device)
+
+        def body():
+            # the condition is cleared, slowly, in a branch that the body does not join
+            fork = wp.capture_get_dependencies()
+            wp.launch(slow_clear_kernel, dim=1, inputs=[condition, 1000000])
+            wp.capture_set_dependencies(fork)
+            wp.launch(increment_kernel, dim=1, inputs=[counter])
+
+        with wp.ScopedCapture(force_module_load=False) as capture:
+            wp.capture_while(condition, body)
+
+        for _ in range(3):
+            condition.fill_(1)
+            counter.zero_()
+            wp.capture_launch(capture.graph)
+            # the loop reads the condition after the whole body: one iteration
+            test.assertEqual(counter.numpy()[0], 1)
+
+
+@unittest.skipUnless(wp.is_conditional_graph_supported(), "Conditional graph nodes not supported")
+def test_capture_dependencies_nested(test, device):
+    with wp.ScopedDevice(device):
+        n = 4
+        a, b, out = wp.zeros(n, dtype=wp.float32), wp.zeros(n, dtype=wp.float32), wp.zeros(n, dtype=wp.float32)
+        condition = wp.zeros(1, dtype=wp.int32)
+        inner = wp.ones(1, dtype=wp.int32)
+        wp.load_module(device=device)
+        inside = []
+
+        def body():
+            # a conditional in the body of the loop: it keeps its own node as the only dependency of the body
+            wp.capture_if(inner, launch_multiply_by_three, array=a)
+            inside.append(wp.capture_get_dependencies())
+            # Pausing this body must not overwrite the saved parent frontier.
+            capture_resume(capture_pause())
+            test.assertEqual(wp.capture_get_dependencies(), inside[-1])
+            launch_multiply_by_two_until_limit(a, condition, 100.0)
+
+        with wp.ScopedCapture(force_module_load=False) as capture:
+            (left,), (right,) = capture_branches((a, b), (1.0, 5.0))
+            wp.capture_set_dependencies((left,))
+            wp.launch(start_loop_kernel, dim=n, inputs=[a, condition, 3.0])
+            wp.capture_while(condition, body)
+            (loop,) = wp.capture_get_dependencies()
+            launch_multiply_by_five(a)
+            (after,) = wp.capture_get_dependencies()
+            wp.capture_set_dependencies((after, right))
+            wp.launch(sum_kernel, dim=n, inputs=[a, b, out])
+
+        test.assertEqual([len(d) for d in inside], [1])
+        _nodes, predecessors, descendants = capture_graph_edges(test, capture)
+        # the loop and the work after it depend on the first branch only
+        test.assertEqual(predecessors[after], {loop})
+        test.assertNotIn(loop, descendants[right])
+        test.assertNotIn(after, descendants[right])
+
+        for _ in range(2):
+            out.zero_()
+            condition.zero_()
+            wp.capture_launch(capture.graph)
+            # 3.0 is tripled then doubled until it passes the limit at 108.0, then multiplied by five
+            np.testing.assert_array_equal(out.numpy(), np.full(n, 108.0 * 5.0 + 5.0, dtype=np.float32))
+
+
+@unittest.skipUnless(wp.is_conditional_graph_supported(), "Conditional graph nodes not supported")
+def test_capture_dependencies_body_raises(test, device):
+    with wp.ScopedDevice(device):
+        n = 4
+        a, b = wp.zeros(n, dtype=wp.float32), wp.zeros(n, dtype=wp.float32)
+        condition = wp.zeros(1, dtype=wp.int32)
+        wp.load_module(device=device)
+
+        def failing(array):
+            launch_multiply_by_two(array)
+            raise ValueError("body")
+
+        for conditional in (wp.capture_if, wp.capture_while):
+            with wp.ScopedCapture(force_module_load=False) as capture:
+                (left,), (right,) = capture_branches((a, b), (3.0, 5.0))
+                wp.capture_set_dependencies((left,))
+                with test.assertRaises(ValueError):
+                    conditional(condition, failing, array=a)
+                # a body that raises leaves the conditional node as the only dependency too
+                (branch,) = wp.capture_get_dependencies()
+                launch_multiply_by_five(a)
+                (after,) = wp.capture_get_dependencies()
+
+            _nodes, predecessors, descendants = capture_graph_edges(test, capture)
+            test.assertIn(branch, descendants[left])
+            test.assertEqual(predecessors[after], {branch})
+            test.assertNotIn(after, descendants[right])
+
+
+def test_capture_dependencies_staged_fill(test, device):
+    # Before CUDA 12.4 the capture is not paused to stage the value: the staging storage is allocated in the
+    # capture, which needs memory pools.
+    if not wp.is_conditional_graph_supported() and not wp.is_mempool_enabled(device):
+        test.skipTest("Staging a fill value during capture requires memory pools before CUDA 12.4")
+
+    with wp.ScopedDevice(device):
+        n = 4
+        a, b = wp.zeros(n, dtype=wp.float32), wp.zeros(n, dtype=wp.float32)
+        # a fill value over 3968 bytes is staged in device memory, with the capture paused
+        vec_type = wp.types.vector(length=1000, dtype=wp.float32)
+        v = wp.zeros(2, dtype=vec_type)
+        value = vec_type(*([7.0] * 1000))
+        wp.load_module(device=device)
+
+        for root in (False, True):
+            with wp.ScopedCapture(force_module_load=False) as capture:
+                wp.launch(fill_value_kernel, dim=n, inputs=[a, 1.0])
+                (left,), (right,) = capture_branches((a, b), (3.0, 5.0))
+                wp.capture_set_dependencies(() if root else (right,))
+                v.fill_(value)
+                (fill,) = wp.capture_get_dependencies()
+
+            # the fill stays in the branch it was captured in
+            _nodes, _predecessors, descendants = capture_graph_edges(test, capture)
+            test.assertNotIn(fill, descendants[left])
+            test.assertEqual(fill in descendants[right], not root)
+
+            v.zero_()
+            wp.capture_launch(capture.graph)
+            np.testing.assert_array_equal(v.numpy(), np.full((2, 1000), 7.0, dtype=np.float32))
+
+
+def test_capture_dependencies_apic(test, device):
+    with wp.ScopedDevice(device):
+        n = 16
+        a, b = wp.zeros(n, dtype=wp.float32), wp.zeros(n, dtype=wp.float32)
+        wp.load_module(device=device)
+
+        with wp.ScopedCapture(apic=True, force_module_load=False) as capture:
+            wp.launch(fill_value_kernel, dim=n, inputs=[a, 1.0])
+            before = wp.capture_get_dependencies()
+            # a saved graph does not keep dependency sets: the graph loaded from it would order work that the
+            # live graph left independent, so changing them is refused
+            with test.assertRaisesRegex(RuntimeError, "apic=True"):
+                wp.capture_set_dependencies(())
+            with test.assertRaisesRegex(RuntimeError, "apic=True"):
+                wp.capture_set_dependencies(before)
+            # the capture is intact and the dependency set unchanged
+            test.assertEqual(wp.capture_get_dependencies(), before)
+            wp.launch(fill_value_kernel, dim=n, inputs=[b, 2.0])
+            (last,) = wp.capture_get_dependencies()
+
+        # the second fill follows the first one in the live graph, as it will in a saved one
+        _nodes, predecessors, _descendants = capture_graph_edges(test, capture)
+        test.assertEqual(predecessors[last], set(before))
+
+        wp.capture_launch(capture.graph)
+        np.testing.assert_array_equal(a.numpy(), np.full(n, 1.0, dtype=np.float32))
+        np.testing.assert_array_equal(b.numpy(), np.full(n, 2.0, dtype=np.float32))
+
+
 devices = get_test_devices()
 cuda_devices = get_cuda_test_devices()
 cuda_devices_with_mempool = get_cuda_test_devices_with_mempool()
 
 
 class TestConditionalCaptures(unittest.TestCase):
-    pass
+    def test_graph_debug_dot_print_cpu_conditionals(self):
+        """Export CPU ``capture_if()`` and ``capture_while()`` bodies as numbered DOT subgraphs."""
+        with wp.ScopedDevice("cpu"):
+            array = wp.array([1.0, 2.0, 3.0, 4.0], dtype=wp.float32)
+            cond = wp.array([1], dtype=wp.int32)
+
+            def launch_while_body(array):
+                launch_multiply_by_two_until_limit(array, cond, 100.0)
+                wp.capture_if(cond, on_true=launch_multiply_by_eleven, array=array)
+
+            wp.load_module()
+            with wp.ScopedCapture(force_module_load=False) as capture:
+                launch_multiply_by_two(array)
+                wp.capture_if(cond, on_true=launch_multiply_by_three, on_false=launch_multiply_by_five, array=array)
+                wp.capture_if(cond, on_false=launch_multiply_by_seven, array=array)
+                wp.capture_while(cond, while_body=launch_while_body, array=array)
+
+        # A launch is labelled by its kernel's name in the module the graph retains.
+        (module_exec,) = capture.graph.module_execs
+        two_name = module_exec.get_kernel_mangled_name(multiply_by_two_kernel)
+        three_name = module_exec.get_kernel_mangled_name(multiply_by_three_kernel)
+        five_name = module_exec.get_kernel_mangled_name(multiply_by_five_kernel)
+        seven_name = module_exec.get_kernel_mangled_name(multiply_by_seven_kernel)
+        two_limited_name = module_exec.get_kernel_mangled_name(multiply_by_two_kernel_limited)
+        eleven_name = module_exec.get_kernel_mangled_name(multiply_by_eleven_kernel)
+
+        dot = export_debug_dot(capture.graph, verbose=False)
+
+        expected = (
+            "digraph dot {\n"
+            "subgraph cluster_1 {\n"
+            'label="graph_1" graph[style="dashed"];\n'
+            f'"graph_1_node_0"[style="bold" shape="octagon" label="0\\n{two_name}"];\n'
+            '"graph_1_node_1"[style="bold" shape="record" label="{CONDITIONAL | {ID | 1} '
+            '| {Conditional Type | IF} | {True | graph_2} | {False | graph_3}}"];\n'
+            '"graph_1_node_2"[style="bold" shape="record" label="{CONDITIONAL | {ID | 2} '
+            '| {Conditional Type | IF} | {False | graph_4}}"];\n'
+            '"graph_1_node_3"[style="bold" shape="record" label="{CONDITIONAL | {ID | 3} '
+            '| {Conditional Type | WHILE} | {True | graph_5}}"];\n'
+            '"graph_1_node_0" -> "graph_1_node_1";\n'
+            '"graph_1_node_1" -> "graph_1_node_2";\n'
+            '"graph_1_node_2" -> "graph_1_node_3";\n'
+            "}\n"
+            "subgraph cluster_2 {\n"
+            'label="graph_2" graph[style="dashed"];\n'
+            f'"graph_2_node_0"[style="bold" shape="octagon" label="0\\n{three_name}"];\n'
+            "}\n"
+            "subgraph cluster_3 {\n"
+            'label="graph_3" graph[style="dashed"];\n'
+            f'"graph_3_node_0"[style="bold" shape="octagon" label="0\\n{five_name}"];\n'
+            "}\n"
+            "subgraph cluster_4 {\n"
+            'label="graph_4" graph[style="dashed"];\n'
+            f'"graph_4_node_0"[style="bold" shape="octagon" label="0\\n{seven_name}"];\n'
+            "}\n"
+            "subgraph cluster_5 {\n"
+            'label="graph_5" graph[style="dashed"];\n'
+            f'"graph_5_node_0"[style="bold" shape="octagon" label="0\\n{two_limited_name}"];\n'
+            '"graph_5_node_1"[style="bold" shape="record" label="{CONDITIONAL | {ID | 1} '
+            '| {Conditional Type | IF} | {True | graph_6}}"];\n'
+            '"graph_5_node_0" -> "graph_5_node_1";\n'
+            "}\n"
+            "subgraph cluster_6 {\n"
+            'label="graph_6" graph[style="dashed"];\n'
+            f'"graph_6_node_0"[style="bold" shape="octagon" label="0\\n{eleven_name}"];\n'
+            "}\n"
+            "}\n"
+        )
+        self.assertEqual(dot, expected)
+
+    def test_graph_debug_dot_print_cpu_conditionals_verbose(self):
+        """Export the condition's region and offset of CPU conditionals in verbose mode."""
+        with wp.ScopedDevice("cpu"):
+            array = wp.array([1.0, 2.0, 3.0, 4.0], dtype=wp.float32)
+            flags = wp.array([1, 1], dtype=wp.int32)
+            loop_cond = wp.array([1], dtype=wp.int32)
+
+            wp.load_module()
+            with wp.ScopedCapture(force_module_load=False) as capture:
+                wp.capture_if(flags[0:1], on_true=launch_multiply_by_three, array=array)
+                wp.capture_if(flags[1:2], on_false=launch_multiply_by_five, array=array)
+                wp.capture_while(
+                    loop_cond, while_body=launch_multiply_by_two_until_limit, array=array, cond=loop_cond, limit=100.0
+                )
+
+        dot = export_debug_dot(capture.graph, verbose=True)
+
+        first = re.search(
+            r'"graph_1_node_0"\[style="bold" shape="record" label="\{CONDITIONAL \| \{ID \| 0\} '
+            r"\| \{Conditional Type \| IF\} \| \{True \| graph_2\} "
+            r'\| \{condition \| region (\d+), offset 0\}\}"\];\n',
+            dot,
+        )
+        self.assertIsNotNone(first)
+        second = re.search(
+            r'"graph_1_node_1"\[style="bold" shape="record" label="\{CONDITIONAL \| \{ID \| 1\} '
+            r"\| \{Conditional Type \| IF\} \| \{False \| graph_3\} "
+            r'\| \{condition \| region (\d+), offset 4\}\}"\];\n',
+            dot,
+        )
+        self.assertIsNotNone(second)
+        loop = re.search(
+            r'"graph_1_node_2"\[style="bold" shape="record" label="\{CONDITIONAL \| \{ID \| 2\} '
+            r"\| \{Conditional Type \| WHILE\} \| \{True \| graph_4\} "
+            r'\| \{condition \| region (\d+), offset 0\}\}"\];\n',
+            dot,
+        )
+        self.assertIsNotNone(loop)
+        # Both flags live in one array, and the loop condition in another.
+        self.assertEqual(second.group(1), first.group(1))
+        self.assertNotEqual(loop.group(1), first.group(1))
+
+    def test_graph_debug_dot_print_cpu_graph_branch(self):
+        """Export each reference to a CPU graph branch as its own DOT subgraph."""
+        with wp.ScopedDevice("cpu"):
+            array = wp.array([1.0, 2.0, 3.0, 4.0], dtype=wp.float32)
+            cond = wp.array([1], dtype=wp.int32)
+
+            wp.load_module()
+            with wp.ScopedCapture(force_module_load=False) as two_capture:
+                launch_multiply_by_two(array)
+            with wp.ScopedCapture(force_module_load=False) as three_capture:
+                launch_multiply_by_three(array)
+
+            # The third branch reuses the first graph's child slot.
+            with wp.ScopedCapture(force_module_load=False) as capture:
+                wp.capture_if(cond, on_true=two_capture.graph)
+                wp.capture_if(cond, on_true=three_capture.graph)
+                wp.capture_if(cond, on_true=two_capture.graph)
+
+        (module_exec,) = two_capture.graph.module_execs
+        two_name = module_exec.get_kernel_mangled_name(multiply_by_two_kernel)
+        three_name = module_exec.get_kernel_mangled_name(multiply_by_three_kernel)
+
+        dot = export_debug_dot(capture.graph, verbose=False)
+
+        expected = (
+            "digraph dot {\n"
+            "subgraph cluster_1 {\n"
+            'label="graph_1" graph[style="dashed"];\n'
+            '"graph_1_node_0"[style="bold" shape="record" label="{CONDITIONAL | {ID | 0} '
+            '| {Conditional Type | IF} | {True | graph_2}}"];\n'
+            '"graph_1_node_1"[style="bold" shape="record" label="{CONDITIONAL | {ID | 1} '
+            '| {Conditional Type | IF} | {True | graph_3}}"];\n'
+            '"graph_1_node_2"[style="bold" shape="record" label="{CONDITIONAL | {ID | 2} '
+            '| {Conditional Type | IF} | {True | graph_4}}"];\n'
+            '"graph_1_node_0" -> "graph_1_node_1";\n'
+            '"graph_1_node_1" -> "graph_1_node_2";\n'
+            "}\n"
+            "subgraph cluster_2 {\n"
+            'label="graph_2" graph[style="dashed"];\n'
+            '"graph_2_node_0"[style="solid" shape="rectangle" label="0\\ngraph_5"];\n'
+            "}\n"
+            "subgraph cluster_3 {\n"
+            'label="graph_3" graph[style="dashed"];\n'
+            '"graph_3_node_0"[style="solid" shape="rectangle" label="0\\ngraph_6"];\n'
+            "}\n"
+            "subgraph cluster_4 {\n"
+            'label="graph_4" graph[style="dashed"];\n'
+            '"graph_4_node_0"[style="solid" shape="rectangle" label="0\\ngraph_7"];\n'
+            "}\n"
+            "subgraph cluster_5 {\n"
+            'label="graph_5" graph[style="dashed"];\n'
+            f'"graph_5_node_0"[style="bold" shape="octagon" label="0\\n{two_name}"];\n'
+            "}\n"
+            "subgraph cluster_6 {\n"
+            'label="graph_6" graph[style="dashed"];\n'
+            f'"graph_6_node_0"[style="bold" shape="octagon" label="0\\n{three_name}"];\n'
+            "}\n"
+            "subgraph cluster_7 {\n"
+            'label="graph_7" graph[style="dashed"];\n'
+            f'"graph_7_node_0"[style="bold" shape="octagon" label="0\\n{two_name}"];\n'
+            "}\n"
+            "}\n"
+        )
+        self.assertEqual(dot, expected)
+
+    def test_graph_debug_dot_print_cpu_nested_graph_branch(self):
+        """Resolve a graph branch's own child graphs against its own table, as replay does.
+
+        Python records child graphs only inside branch bodies, but the native API also lets a
+        capture record one at its top level, so a branch graph can hold child graphs of its own.
+        """
+        runtime = wp._src.context.runtime
+        with wp.ScopedDevice("cpu"):
+            array = wp.array([1.0, 2.0, 3.0, 4.0], dtype=wp.float32)
+            cond = wp.array([1], dtype=wp.int32)
+
+            wp.load_module()
+            with wp.ScopedCapture(force_module_load=False) as three_capture:
+                launch_multiply_by_three(array)
+            with wp.ScopedCapture(force_module_load=False) as five_capture:
+                launch_multiply_by_five(array)
+
+            with wp.ScopedCapture(force_module_load=False) as nested_capture:
+                launch_multiply_by_two(array)
+                self.assertTrue(
+                    runtime.core.wp_apic_record_child_graph(
+                        runtime._apic_capture.apic_state, three_capture.graph.apic_state
+                    ),
+                    runtime.get_error_string(),
+                )
+            nested_capture.graph._apic_child_graphs.append(three_capture.graph)
+
+            # The outer graph's first child is five_capture, and the nested graph's is three_capture.
+            with wp.ScopedCapture(force_module_load=False) as capture:
+                wp.capture_if(cond, on_true=five_capture.graph)
+                wp.capture_if(cond, on_true=nested_capture.graph)
+
+        (module_exec,) = nested_capture.graph.module_execs
+        two_name = module_exec.get_kernel_mangled_name(multiply_by_two_kernel)
+        three_name = module_exec.get_kernel_mangled_name(multiply_by_three_kernel)
+        five_name = module_exec.get_kernel_mangled_name(multiply_by_five_kernel)
+
+        dot = export_debug_dot(capture.graph, verbose=False)
+
+        expected = (
+            "digraph dot {\n"
+            "subgraph cluster_1 {\n"
+            'label="graph_1" graph[style="dashed"];\n'
+            '"graph_1_node_0"[style="bold" shape="record" label="{CONDITIONAL | {ID | 0} '
+            '| {Conditional Type | IF} | {True | graph_2}}"];\n'
+            '"graph_1_node_1"[style="bold" shape="record" label="{CONDITIONAL | {ID | 1} '
+            '| {Conditional Type | IF} | {True | graph_3}}"];\n'
+            '"graph_1_node_0" -> "graph_1_node_1";\n'
+            "}\n"
+            "subgraph cluster_2 {\n"
+            'label="graph_2" graph[style="dashed"];\n'
+            '"graph_2_node_0"[style="solid" shape="rectangle" label="0\\ngraph_4"];\n'
+            "}\n"
+            "subgraph cluster_3 {\n"
+            'label="graph_3" graph[style="dashed"];\n'
+            '"graph_3_node_0"[style="solid" shape="rectangle" label="0\\ngraph_5"];\n'
+            "}\n"
+            "subgraph cluster_4 {\n"
+            'label="graph_4" graph[style="dashed"];\n'
+            f'"graph_4_node_0"[style="bold" shape="octagon" label="0\\n{five_name}"];\n'
+            "}\n"
+            "subgraph cluster_5 {\n"
+            'label="graph_5" graph[style="dashed"];\n'
+            f'"graph_5_node_0"[style="bold" shape="octagon" label="0\\n{two_name}"];\n'
+            '"graph_5_node_1"[style="solid" shape="rectangle" label="1\\ngraph_6"];\n'
+            '"graph_5_node_0" -> "graph_5_node_1";\n'
+            "}\n"
+            "subgraph cluster_6 {\n"
+            'label="graph_6" graph[style="dashed"];\n'
+            f'"graph_6_node_0"[style="bold" shape="octagon" label="0\\n{three_name}"];\n'
+            "}\n"
+            "}\n"
+        )
+        self.assertEqual(dot, expected)
 
 
 # tests with graph capture
 add_function_test(TestConditionalCaptures, "test_if_capture", test_if_capture, devices=cuda_devices)
+add_function_test(
+    TestConditionalCaptures,
+    "test_capture_dependencies_branches",
+    test_capture_dependencies_branches,
+    devices=cuda_devices,
+)
+add_function_test(
+    TestConditionalCaptures,
+    "test_capture_dependencies_handles",
+    test_capture_dependencies_handles,
+    devices=cuda_devices,
+)
+add_function_test(
+    TestConditionalCaptures,
+    "test_capture_dependencies_handles_conditional",
+    test_capture_dependencies_handles_conditional,
+    devices=cuda_devices,
+)
+add_function_test(
+    TestConditionalCaptures,
+    "test_capture_dependencies_apic",
+    test_capture_dependencies_apic,
+    devices=cuda_devices,
+)
+add_function_test(
+    TestConditionalCaptures,
+    "test_capture_dependencies_not_capturing",
+    test_capture_dependencies_not_capturing,
+    devices=cuda_devices,
+)
+add_function_test(
+    TestConditionalCaptures, "test_capture_while_dependencies", test_capture_while_dependencies, devices=cuda_devices
+)
+add_function_test(
+    TestConditionalCaptures, "test_capture_if_dependencies", test_capture_if_dependencies, devices=cuda_devices
+)
+add_function_test(
+    TestConditionalCaptures,
+    "test_capture_while_condition_unjoined_branch",
+    test_capture_while_condition_unjoined_branch,
+    devices=cuda_devices,
+)
+add_function_test(
+    TestConditionalCaptures, "test_capture_dependencies_pause", test_capture_dependencies_pause, devices=cuda_devices
+)
+add_function_test(
+    TestConditionalCaptures,
+    "test_capture_dependencies_pause_edge_data",
+    test_capture_dependencies_pause_edge_data,
+    devices=cuda_devices,
+)
+add_function_test(
+    TestConditionalCaptures,
+    "test_capture_dependencies_nested",
+    test_capture_dependencies_nested,
+    devices=cuda_devices,
+)
+add_function_test(
+    TestConditionalCaptures,
+    "test_capture_dependencies_body_raises",
+    test_capture_dependencies_body_raises,
+    devices=cuda_devices,
+)
+add_function_test(
+    TestConditionalCaptures,
+    "test_capture_dependencies_staged_fill",
+    test_capture_dependencies_staged_fill,
+    devices=cuda_devices,
+)
 add_function_test(
     TestConditionalCaptures, "test_if_capture_with_subgraph", test_if_capture_with_subgraph, devices=devices
 )

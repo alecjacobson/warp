@@ -202,12 +202,15 @@ def get_closure_vars(func: Callable) -> dict[str, Any]:
     return result
 
 
-def resolve_closure_or_global(func: Callable, name: str):
-    """Look up *name* in the function's closure variables, falling back to globals."""
-    closure_vars = get_closure_vars(func)
-    if name in closure_vars:
-        return closure_vars[name]
-    return func.__globals__.get(name)
+def resolve_closure_or_global(func: Callable, name: str, *, default=None):
+    """Resolve a Python name. An empty closure cell still shadows the global."""
+    freevars = func.__code__.co_freevars
+    if name in freevars:
+        try:
+            return func.__closure__[freevars.index(name)].cell_contents
+        except ValueError:
+            return default
+    return func.__globals__.get(name, default)
 
 
 def get_annotations(obj: Any) -> Mapping[str, Any]:
@@ -430,26 +433,56 @@ def is_external_constant_params_arg(arg) -> bool:
     return isinstance(arg.type, Struct)
 
 
-def iter_ast_nodes_of_types(root: ast.AST, *types: type):
-    """Like ``(n for n in ast.walk(root) if type(n) in types)`` but faster.
+def _is_range_loop(loop):
+    """Identify the range syntax lowered directly by Warp's loop compiler."""
+    return (
+        isinstance(loop.iter, ast.Call)
+        and isinstance(loop.iter.func, ast.Name)
+        and loop.iter.func.id == "range"
+        and 1 <= len(loop.iter.args) <= 3
+    )
 
-    Inlines ``ast.walk``'s field iteration over a ``deque``, preserving its
-    breadth-first order, so it is a drop-in even where order matters. Exact-type
-    match; AST node classes are never subclassed in practice.
-    """
-    todo = deque((root,))
+
+def _iter_reference_nodes(tree, body_bindings):
+    """Yield reference nodes and their dotted names in breadth-first order, recording live body reads."""
+    definition = tree.body[0]
+    todo = deque([definition])
+    reference_types = (ast.Name, ast.Attribute, ast.Call, ast.Assign)
+    # Only unique declarations need to distinguish a body read from an annotation,
+    # decorator, or branch already pruned by declaration-time static evaluation.
+    excluded = set() if body_bindings is not None else None
     while todo:
         node = todo.popleft()
-        if type(node) in types:
-            yield node
+        excluded_from_body = excluded is not None and node in excluded
+        kind = type(node)
+        if kind in reference_types:
+            key = _dotted_name(node.func if kind is ast.Call else node)
+            if body_bindings is not None and not excluded_from_body and key is not None:
+                if kind in (ast.Name, ast.Attribute) and isinstance(node.ctx, ast.Load):
+                    body_bindings.add(key)
+            yield node, key
+        if excluded is not None and not excluded_from_body:
+            if node is definition:
+                excluded.update(ast.iter_child_nodes(node))
+                excluded.difference_update(definition.body)
+            elif kind is ast.For and _is_range_loop(node):
+                excluded.add(node.iter.func)
+            elif kind in (ast.If, ast.IfExp) and isinstance(node.test, ast.Constant):
+                if type(node.test.value) is builtins.bool:
+                    dead = node.orelse if node.test.value else node.body
+                    excluded.update(dead if isinstance(dead, list) else [dead])
         for field in node._fields:
             value = getattr(node, field, None)
             if type(value) is list:
                 for child in value:
                     if isinstance(child, ast.AST):
                         todo.append(child)
+                        if excluded_from_body:
+                            excluded.add(child)
             elif isinstance(value, ast.AST):
                 todo.append(value)
+                if excluded_from_body:
+                    excluded.add(value)
 
 
 def _is_texture_type(var_type: type) -> bool:
@@ -466,6 +499,23 @@ def _aggregate_vars(var_type):
     if warp._src.types.is_native_type(var_type):
         return var_type._wp_native_vars_
     return var_type.vars
+
+
+def _constant_field(owner, name, dtype):
+    """Recover the declared Warp scalar type when reading a captured field."""
+    value = getattr(owner, name)
+    if dtype is warp._src.types.handle:
+        dtype = uint64
+    if dtype in warp._src.types.scalar_and_bool_types:
+        value = getattr(value, "value", value)
+        # Native ctypes fields store half floats as bits. Warp struct accessors already decode them.
+        if isinstance(owner, ctypes.Structure):
+            if dtype is float16:
+                value = half_bits_to_float(value)
+            elif dtype is bfloat16:
+                value = bfloat16_bits_to_float(value)
+        return dtype(value)
+    return value
 
 
 def _make_struct_field_constructor(field: str, var_type: type):
@@ -631,9 +681,7 @@ def _make_struct_field_setter(cls, field: str, var_type: type):
     def set_native_value(inst, value):
         if value is None:
             value = var_type()
-        if not isinstance(value, var_type):
-            raise TypeError(f"Struct field '{field}' expects {var_type.__name__}, got {type(value).__name__}")
-        setattr(inst._ctype, field, value)
+        setattr(inst._ctype, field, warp._src.types.native_value_to_ctype(value, var_type))
 
     def set_vector_value(inst, value):
         # vector/matrix type, e.g. vec3
@@ -1293,16 +1341,29 @@ def _plain_parameter_count(signature: inspect.Signature) -> int | None:
     return None
 
 
+def _func_plain_parameter_count(func) -> int | None:
+    signature = func.signature
+    count = func.__dict__.get("_plain_parameter_count")
+    if count is None or count[0] is not signature:
+        count = func._plain_parameter_count = (signature, _plain_parameter_count(signature))
+    return count[1]
+
+
+def _bind(func, args, kwargs) -> inspect.BoundArguments:
+    """Return ``func.signature.bind(*args, **kwargs)``, skipping its cost for plain positional calls."""
+    if not kwargs and len(args) == _func_plain_parameter_count(func):
+        return inspect.BoundArguments(func.signature, dict(zip(func.signature.parameters, args, strict=True)))
+    return func.signature.bind(*args, **kwargs)
+
+
 def func_match_args(func, arg_types, kwarg_types, allow_erasure=False):
     signature = func.signature
     if type(arg_types) is tuple and kwarg_types == {} and func.defaults == {}:
         # binding positional arguments to such parameters succeeds exactly when the counts are equal,
         # so skip Signature.bind(), which is costly on this hot path
-        count = func.__dict__.get("_plain_parameter_count")
-        if count is None or count[0] is not signature:
-            count = func._plain_parameter_count = (signature, _plain_parameter_count(signature))
-        if count[1] is not None:
-            return len(arg_types) == count[1] and _match_bound_arg_types(func, arg_types, allow_erasure)
+        count = _func_plain_parameter_count(func)
+        if count is not None:
+            return len(arg_types) == count and _match_bound_arg_types(func, arg_types, allow_erasure)
 
     try:
         # Try to bind the given arguments to the function's signature.
@@ -1350,14 +1411,13 @@ def _match_bound_arg_types(func, bound_arg_types, allow_erasure):
         param_type = strip_reference(func_arg_type)
 
         # Handle array polymorphism (e.g., passing a fixed array to a function taking an array).
-        func_concrete = concrete_array_type(param_type)
-        bound_concrete = concrete_array_type(bound_arg_type_stripped)
-        if (
-            is_array(param_type)
-            and (issubclass(func_concrete, bound_concrete) or issubclass(bound_concrete, func_concrete))
-            and types_equal_generic(param_type.dtype, bound_arg_type_stripped.dtype, match_generic=True)
-        ):
-            continue
+        if is_array(param_type):
+            func_concrete = concrete_array_type(param_type)
+            bound_concrete = concrete_array_type(bound_arg_type_stripped)
+            if (
+                issubclass(func_concrete, bound_concrete) or issubclass(bound_concrete, func_concrete)
+            ) and types_equal_generic(param_type.dtype, bound_arg_type_stripped.dtype, match_generic=True):
+                continue
 
         # check arg type matches input variable type
         if not types_equal_generic(param_type, bound_arg_type_stripped):
@@ -1679,7 +1739,7 @@ def resolve_reference_tid_aliases(adj, local_variables) -> frozenset[str]:
 
     # Seed direct ``wp.tid()`` aliases and record local-to-local edges in reverse
     # so resolved sources can propagate to their dependent names.
-    for node in adj.syntax().reference_nodes:
+    for node, _ in adj.syntax().references:
         if not isinstance(node, ast.Assign):
             continue
 
@@ -1831,6 +1891,10 @@ def specialize_callable_func(func, callable_arg_values):
 
 
 def get_arg_type(arg: Var | Any) -> type:
+    if type(arg) is Var and isinstance(arg.type, type):
+        # the common case, which the checks below would return unchanged
+        return arg.type
+
     arg = strip_reference(arg)
 
     if isinstance(arg, Var):
@@ -1961,6 +2025,9 @@ class _NonUnrolledConstantRange(NamedTuple):
         return f"{iterator} {comparison} {self.start}"
 
 
+_UNBOUND = object()
+
+
 def _dotted_name(node) -> str | None:
     """Return ``"a.b.c"`` for a ``Name``-rooted attribute chain, else ``None``."""
     parts = []
@@ -1980,24 +2047,29 @@ class _TreeSyntax:
         "assigned_name_ids",
         "assignment_call_dims",
         "assignment_call_name_ids",
-        "reference_keys",
-        "reference_nodes",
+        "body_bindings",
+        "references",
     )
 
-    def __init__(self, tree):
-        self.reference_nodes = tuple(iter_ast_nodes_of_types(tree, ast.Name, ast.Attribute, ast.Call, ast.Assign))
-        # per node, the dotted name it resolves (a call's callee); scans resolve each one once, so
-        # resolution must depend on nothing else from the node
-        self.reference_keys = tuple(
-            _dotted_name(node.func if type(node) is ast.Call else node) if type(node) is not ast.Assign else None
-            for node in self.reference_nodes
-        )
+    def __init__(self, tree, *, check_bindings=False):
+        self.body_bindings = set() if check_bindings else None
+        # Both hashing and dependency tracking resolve a dotted name once.
+        # Keep every call site because arguments and unpacking arity can differ.
+        seen = set()
+        references = []
+        for node, key in _iter_reference_nodes(tree, self.body_bindings):
+            if key is not None and type(node) is not ast.Call:
+                if key in seen:
+                    continue
+                seen.add(key)
+            references.append((node, key))
+        self.references = tuple(references)
         names = set()
         # Unpacking arity of direct assignment calls, for ``wp.tid()`` dimension inference, and
         # their bare callee names, so ``get_references()`` only resolves tid aliases when needed.
         call_dims = {}
         call_name_ids = set()
-        for node in self.reference_nodes:
+        for node, _ in self.references:
             if not isinstance(node, ast.Assign):
                 continue
             pending = list(node.targets)
@@ -2015,6 +2087,23 @@ class _TreeSyntax:
         self.assigned_name_ids = frozenset(names)
         self.assignment_call_dims = call_dims
         self.assignment_call_name_ids = frozenset(call_name_ids)
+
+
+class _ReferenceBindings:
+    """Record unresolved body reads during declaration-time hashing."""
+
+    def __init__(self):
+        self.incomplete = False
+        self.fallback_names = set()
+
+    def record(self, obj):
+        native_type = type(obj) if isinstance(obj, ctypes.Structure) else obj
+        if obj is None or (
+            isinstance(native_type, type)
+            and issubclass(native_type, ctypes.Structure)
+            and not warp._src.types.is_native_type(native_type)
+        ):
+            self.incomplete = True
 
 
 class _SharedFunctionSource:
@@ -3020,9 +3109,9 @@ class Adjoint:
 
         # Bind the positional and keyword arguments to the function's signature
         # in order to process them as Python does it.
-        bound_args: inspect.BoundArguments = func.signature.bind(*args, **kwargs)
+        bound_args = _bind(func, args, kwargs)
         if arg_nodes is not None or kwarg_nodes is not None:
-            bound_arg_nodes = func.signature.bind(*(arg_nodes or ()), **(kwarg_nodes or {})).arguments
+            bound_arg_nodes = _bind(func, arg_nodes or (), kwarg_nodes or {}).arguments
         else:
             bound_arg_nodes = {}
 
@@ -3885,7 +3974,8 @@ class Adjoint:
         c = adj.eval(cond)
         c = adj.load(c)
 
-        adj.add_forward(f"if (({c.emit()}) == false) goto end_{cond_block.label};")
+        # Negate instead of comparing to false: arrays and half-precision types support `!` but not `== false`.
+        adj.add_forward(f"if (!({c.emit()})) goto end_{cond_block.label};")
 
         # being block around loop
         adj.begin_block()
@@ -4221,6 +4311,8 @@ class Adjoint:
             return True
         if is_array(var_type):
             return Adjoint.type_contains_native_value(var_type.dtype)
+        if isinstance(var_type, tuple_t):
+            return any(Adjoint.type_contains_native_value(t) for t in var_type.types)
         return False
 
     def emit_Attribute(adj, node, aggregate=None, *, as_target=False):
@@ -4230,27 +4322,29 @@ class Adjoint:
         if aggregate is None:
             aggregate = adj.eval(node.value)
 
+        if isinstance(aggregate, Var):
+            dtype = strip_reference(aggregate.type)
+            if (
+                warp._src.types.is_native_type(dtype)
+                and node.attr not in _aggregate_vars(dtype)
+                and any(name == node.attr for name, *_ in getattr(dtype, "_fields_", ()))
+            ):
+                raise WarpCodegenAttributeError(f"Native field '{dtype.__name__}.{node.attr}' is not exposed to Warp")
+
         try:
             if isinstance(aggregate, Var) and aggregate.constant is not None:
                 # this case may occur when the attribute is a constant, e.g.: `IntEnum.A.value`
-                if warp._src.types.is_native_type(type(aggregate.constant)):
+                owner = aggregate.constant
+                if isinstance(owner, StructInstance) or warp._src.types.is_native_type(type(owner)):
+                    field = _aggregate_vars(aggregate.type).get(node.attr)
                     try:
-                        return adj.add_constant(getattr(aggregate.constant, node.attr))
+                        return adj.add_constant(
+                            _constant_field(owner, node.attr, field.type if field is not None else None)
+                        )
                     except AttributeError as e:
                         raise WarpCodegenAttributeError(
-                            f"Native type '{type(aggregate.constant).__name__}' has no field '{node.attr}'"
+                            f"Type '{type(owner).__name__}' has no field '{node.attr}'"
                         ) from e
-
-                if isinstance(aggregate.constant, StructInstance):
-                    # read the field at compile time, keeping its declared type
-                    field_type = _aggregate_vars(aggregate.type)[node.attr].type
-                    value = getattr(aggregate.constant, node.attr)
-                    if field_type is warp._src.types.handle:
-                        field_type = warp._src.types.uint64
-                    if field_type in warp._src.types.scalar_and_bool_types:
-                        # unwrap Warp scalars first so that e.g. wp.float64(inf) is not wrapped twice
-                        value = field_type(getattr(value, "value", value))
-                    return adj.add_constant(value)
 
                 # vector, quaternion, and transform constants use the regular component access below
                 if not isinstance(aggregate.constant, ctypes.Array):
@@ -4585,13 +4679,7 @@ class Adjoint:
 
     # returns a constant range() if unrollable, otherwise None
     def get_unroll_range(adj, loop):
-        if (
-            not isinstance(loop.iter, ast.Call)
-            or not isinstance(loop.iter.func, ast.Name)
-            or loop.iter.func.id != "range"
-            or len(loop.iter.args) == 0
-            or len(loop.iter.args) > 3
-        ):
+        if not _is_range_loop(loop):
             return None
 
         # if all range() arguments are numeric constants we will unroll
@@ -4948,16 +5036,25 @@ class Adjoint:
         return result
 
     def emit_native_type_constructor(adj, native_type, node):
-        """Emit default or explicitly enabled aggregate construction."""
+        """Emit native default, copy, or explicitly enabled aggregate construction."""
         info = native_type._wp_native_type_
         if not node.args and not node.keywords:
             output = adj.add_var(native_type)
             adj.add_forward(f"{output.emit()} = {info.native_name}();")
             return output
 
+        source = None
+        if len(node.args) == 1 and not node.keywords:
+            source = adj.resolve_arg(node.args[0])
+            if types_equal(strip_reference(source.type), native_type):
+                output = adj.add_var(native_type)
+                source_expr = f"*({source.emit()})" if is_reference(source.type) else source.emit()
+                adj.add_forward(f"{output.emit()} = {source_expr};")
+                return output
+
         if info.initializer != "aggregate":
             raise WarpCodegenError(
-                f"Native type '{info.native_name}' only supports default construction; "
+                f"Native type '{info.native_name}' only supports default or copy construction; "
                 "register it with initializer='aggregate' to expose field construction"
             )
 
@@ -4968,7 +5065,7 @@ class Adjoint:
                 f"Native type '{info.native_name}' expects {len(fields)} constructor arguments, got {len(node.args)}"
             )
         for name, arg_node in zip(fields, node.args, strict=False):
-            values[name] = adj.resolve_arg(arg_node)
+            values[name] = source if source is not None else adj.resolve_arg(arg_node)
         for keyword in node.keywords:
             if keyword.arg is None:
                 raise WarpCodegenError("Native type constructors do not support **kwargs")
@@ -6379,10 +6476,11 @@ class Adjoint:
             reverse_operation = f"atomic_{operation}"
 
         adj.add_forward(forward_statement, replay=f"// {forward_statement}")
-        adj.add_reverse(
-            f"wp::adj_array_{reverse_operation}_slot({array_expression}, {adj.array_slot_adjoint(array_root)}, "
-            f"{rhs.emit_adj()}, {slot_accessor}, {index_expressions});"
-        )
+        if not adj.type_contains_native_value(slot.type):
+            adj.add_reverse(
+                f"wp::adj_array_{reverse_operation}_slot({array_expression}, {adj.array_slot_adjoint(array_root)}, "
+                f"{rhs.emit_adj()}, {slot_accessor}, {index_expressions});"
+            )
         adj._mark_array_write(array_root)
         return True
 
@@ -6615,7 +6713,8 @@ class Adjoint:
 
             adj.add_forward(f"{aggregate.emit()}.{attr_var.label} = {rhs.emit()};")
 
-            adj.add_reverse(f"{aggregate.emit_adj()}.{attr_var.label} = {{}};")
+            if not adj.type_contains_native_value(attr_var.type):
+                adj.add_reverse(f"{aggregate.emit_adj()}.{attr_var.label} = {{}};")
             if adj.is_differentiable_value_type(attr_var.type):
                 adj.add_reverse(f"{rhs.emit_adj()} += {aggregate.emit_adj()}.{attr_var.label};")
 
@@ -7053,45 +7152,49 @@ class Adjoint:
 
     # helper to evaluate expressions of the form
     # obj1.obj2.obj3.attr in the function's global scope
-    def resolve_path(adj, path):
-        if len(path) == 0:
+    def resolve_path(adj, path, *, binding_check=None):
+        if not path or (binding_check is None and path[0] in adj.symbols):
             return None
 
-        # if root is overshadowed by local symbols, bail out
-        if path[0] in adj.symbols:
+        root = path[0]
+        expr = resolve_closure_or_global(adj.func, root, default=_UNBOUND)
+        if expr is _UNBOUND and root not in adj.func.__code__.co_freevars:
+            # Warp types and Python builtins can be used without a module prefix.
+            expr = getattr(warp, root, __builtins__.get(root, _UNBOUND))
+            if binding_check is not None and expr is not _UNBOUND:
+                binding_check.fallback_names.add(root)
+        if expr is _UNBOUND:
             return None
 
-        # look up in closure/global variables
-        expr = adj.resolve_external_reference(path[0])
-
-        # Support Warp types in kernels without the module suffix (e.g. v = vec3(0.0,0.2,0.4)):
-        if expr is None:
-            expr = getattr(warp, path[0], None)
-
-        # look up in builtins
-        if expr is None:
-            expr = __builtins__.get(path[0])
-
-        if expr is not None:
-            for i in range(1, len(path)):
-                if hasattr(expr, path[i]):
-                    expr = getattr(expr, path[i])
-                elif i < len(path) - 1:
-                    # Intermediate attribute doesn't exist - path is invalid.
-                    # Only the last element is allowed to be missing (e.g., for builtin functions
-                    # like wp.tid() where 'tid' is not an attribute of the warp module but is
-                    # looked up in builtin_functions by emit_Call).
-                    return None
-
+        for i, attr in enumerate(path[1:], 1):
+            value = getattr(expr, attr, _UNBOUND)
+            if value is _UNBOUND and expr is warp:
+                # wp.adjoint is special syntax; internal builtins need no Python attribute.
+                if attr == "adjoint":
+                    continue
+                value = warp._src.context.builtin_functions.get(attr, _UNBOUND)
+            if value is _UNBOUND:
+                # Call lowering supplies the diagnostic for a missing module member.
+                if binding_check is None and i == len(path) - 1 and isinstance(expr, types.ModuleType):
+                    return expr
+                return None
+            expr = value
         return expr
 
     # retrieves a dictionary of all closure and global variables and their values
     # to be used in the evaluation context of wp.static() expressions
     def get_static_evaluation_context(adj):
         # variables captured in closure have precedence over global vars
-        vars_dict = adj.func.__globals__ | get_closure_vars(adj.func)
-
-        return vars_dict
+        closure = get_closure_vars(adj.func)
+        namespace = adj.func.__globals__ | closure
+        freevars = adj.func.__code__.co_freevars
+        if len(closure) < len(freevars):
+            unbound = freevars - closure.keys()
+            for name in unbound:
+                namespace.pop(name, None)
+            if unbound.intersection(adj.func.__builtins__):
+                namespace["__builtins__"] = {k: v for k, v in adj.func.__builtins__.items() if k not in unbound}
+        return namespace
 
     def is_static_expression(adj, func):
         return (
@@ -7525,31 +7628,27 @@ class Adjoint:
         # return the Python code corresponding to the given AST node
         return ast.get_source_segment(adj.source, node)
 
-    def syntax(adj) -> _TreeSyntax:
-        """Return the syntax-only facts of ``adj.tree``, walked once and shared per tree.
+    def syntax(adj, *, check_bindings=False) -> _TreeSyntax:
+        """Share syntax across adjoints, resolving Python bindings at each use.
 
-        ``Adjoint.get_references`` (module hashing) and ``Module._find_references`` (dependency
-        tracking) share this traversal but resolve its nodes separately, each at its own time:
-        resolving at hash time would miss transitive dependency edges at registration, and
-        resolving at registration would make hashes stale if a referenced global is rebound
-        before the first build.
-
-        Assumes ``adj.tree`` is structurally final before the first call. Adjoints whose tree is
-        transformed never share it, and ``wp.static`` substitution gives the adjoint its own
-        tree view and detaches it from the shared entry.
+        If a unique declaration calls a helper already scanned in an ordinary module,
+        upgrade its cached syntax to record which body references need bindings.
         """
-        if adj._syntax is None:
-            shared = adj._shared_source
-            if shared is None:
-                adj._syntax = _TreeSyntax(adj.tree)
-            else:
-                if shared.syntax is None:
-                    shared.syntax = _TreeSyntax(shared.tree)
-                adj._syntax = shared.syntax
-        return adj._syntax
+        shared = adj._shared_source
+        syntax = shared.syntax if shared is not None else adj._syntax
+        if syntax is None or (check_bindings and syntax.body_bindings is None):
+            syntax = _TreeSyntax(adj.tree, check_bindings=check_bindings)
+            if check_bindings:
+                code = adj.func.__code__
+                external = (set(code.co_names) | set(code.co_freevars)) - set(code.co_varnames) - set(code.co_cellvars)
+                syntax.body_bindings = {key for key in syntax.body_bindings if key.partition(".")[0] in external}
+            if shared is not None:
+                shared.syntax = syntax
+        adj._syntax = syntax
+        return syntax
 
     def get_references(
-        adj,
+        adj, *, binding_check=None
     ) -> tuple[dict[str, Any], dict[Any, Any], dict[warp._src.context.Function, Any], dict[str, Any]]:
         """Traverse ``adj.tree`` for referenced constants, types, functions, and name bindings.
 
@@ -7559,6 +7658,9 @@ class Adjoint:
         the source also names both ``f`` and ``g``. A name that refers to a host function or
         a Python built-in maps to the built-in that a call through it runs.
 
+        The declaration-time binding check records missing names and implicit builtin lookups
+        so the decorator can determine which declarations may share a Python kernel.
+
         As a side effect, also sets ``adj.kernel_dim`` (the thread-grid dimension inferred from
         ``wp.tid()``) and ``adj.tid_extent_limit_candidate``. They are folded into this
         traversal rather than walked separately because ``get_references`` already visits every
@@ -7566,12 +7668,13 @@ class Adjoint:
         code generation records exact reachability before an oversized launch is rejected.
         """
 
-        # ``syntax.reference_nodes`` is breadth-first, not source-ordered. Collect locals
+        # ``syntax.references`` is breadth-first, not source-ordered. Collect locals
         # up front to match Python's function-scope semantics and avoid resolving a
         # local call target as an unrelated global before visiting its assignment.
-        syntax = adj.syntax()
+        syntax = adj.syntax(check_bindings=binding_check is not None)
         local_variables = syntax.assigned_name_ids
 
+        body_bindings = syntax.body_bindings if binding_check is not None else ()
         constants: dict[str, Any] = {}
         types: dict[Struct | type, Any] = {}
         functions: dict[warp._src.context.Function, Any] = {}
@@ -7589,17 +7692,14 @@ class Adjoint:
         # Shared single traversal (see syntax()); resolved here at hash time. A dotted name resolves
         # to the same object throughout a scan, as the module hash assumes until code generation,
         # so each is resolved once.
-        resolved_names = set()
         call_funcs = {}
-        for node, key in zip(syntax.reference_nodes, syntax.reference_keys, strict=True):
-            if key is not None and type(node) is not ast.Call:
-                if key in resolved_names:
-                    continue
-                resolved_names.add(key)
-
+        for node, key in syntax.references:
             if isinstance(node, ast.Name) and node.id not in local_variables:
-                # look up in closure/global variables
-                obj = adj.resolve_external_reference(node.id)
+                if key in body_bindings:
+                    obj = adj.resolve_path((key,), binding_check=binding_check)
+                    binding_check.record(obj)
+                else:
+                    obj = adj.resolve_external_reference(node.id)
                 if warp._src.types.is_value(obj):
                     constants[node.id] = obj
                 elif obj is not None and node.id not in arg_names and not isinstance(obj, ModuleType):
@@ -7610,7 +7710,12 @@ class Adjoint:
                         bindings[node.id] = binding
 
             elif isinstance(node, ast.Attribute):
-                obj, path = adj.resolve_static_expression(node, eval_types=False)
+                if key in body_bindings:
+                    path = key.split(".")
+                    obj = adj.resolve_path(path, binding_check=binding_check)
+                    binding_check.record(obj)
+                else:
+                    obj, path = adj.resolve_static_expression(node, eval_types=False)
                 if warp._src.types.is_value(obj):
                     constants[".".join(path)] = obj
                 elif obj is not None:
@@ -8367,7 +8472,7 @@ def constant_str(value):
                 f"Captured constants of opaque native type '{info.native_name}' are not supported; "
                 "pass the value as a kernel argument"
             )
-        arg_str = ", ".join(constant_str(getattr(value, name)) for name, _ in info.fields)
+        arg_str = ", ".join(constant_str(_constant_field(value, name, dtype)) for name, dtype in info.fields)
         return f"{info.native_name}{{{arg_str}}}"
 
     elif issubclass(value_type, StructInstance):
