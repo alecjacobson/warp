@@ -7486,11 +7486,8 @@ class Mesh:
         :func:`warp.geometry.mesh_query_point_sign_normal_with_topology` requires."""
         self._triangle_neighbors = None
         if support_sign_normal_with_topology:
-            from warp._src.geometry.delaunay import tri_tri_adjacency  # noqa: PLC0415
-
-            self._triangle_neighbors = tri_tri_adjacency(
-                indices.reshape((-1, 3)), vertex_count=len(points), return_neighbor_edge_indices=False
-            ).flatten()
+            # filled in once the indices have been checked with the creation of the native mesh
+            self._triangle_neighbors = warp.empty(indices.size, dtype=int32, device=self.device)
 
         if bvh_constructor is None:
             if self.device.is_cpu:
@@ -7559,6 +7556,8 @@ class Mesh:
         if not self.id:
             raise RuntimeError(f"Failed to create mesh: {self.runtime.get_error_string()}")
 
+        self._refit_topology()
+
     def __del__(self):
         if not self.id:
             return
@@ -7619,8 +7618,6 @@ class Mesh:
                 ``"debug"`` and no graph capture is in progress.
         """
 
-        if rebuild_topology:
-            self._refit_topology()
         if self.device.is_cpu:
             if not self.runtime.core.wp_mesh_refit_host(self.id):
                 raise RuntimeError(f"Failed to refit mesh: {self.runtime.get_error_string()}")
@@ -7629,6 +7626,9 @@ class Mesh:
             if not self.runtime.core.wp_mesh_refit_device(self.id):
                 raise RuntimeError(f"Failed to refit mesh: {self.runtime.get_error_string()}")
             self.runtime.verify_cuda_device(self.device)
+        # The refit checks the indices, so rebuild the adjacency from them afterwards.
+        if rebuild_topology:
+            self._refit_topology()
 
     def _refit_topology(self):
         if self._triangle_neighbors is not None:

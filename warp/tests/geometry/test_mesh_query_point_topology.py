@@ -482,6 +482,30 @@ class TestMeshQueryPointTopology(unittest.TestCase):
             self.assertEqual(valid.numpy()[0], expected_valid)
             self.assertIn(message, output)
 
+    def test_topology_index_out_of_range(self):
+        """Reject an out-of-range index before building adjacency from the indices."""
+        points = wp.array([[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1]], dtype=wp.vec3, device="cpu")
+        with suppress_native_error_output():
+            with self.assertRaisesRegex(RuntimeError, r"Failed to create mesh: .*index 4 at position 11 .*\[0, 4\)"):
+                wp.Mesh(
+                    points,
+                    wp.array([0, 2, 1, 0, 3, 2, 0, 1, 3, 1, 2, 4], dtype=int, device="cpu"),
+                    support_sign_normal_with_topology=True,
+                )
+
+        mesh = make_tetrahedron("cpu")
+        adjacency = wp.empty(len(mesh.indices), dtype=int, device="cpu")
+        wp.launch(read_adjacency_kernel, len(adjacency), inputs=[mesh.id, adjacency], device="cpu")
+        expected = adjacency.numpy().copy()
+        # Swap the first two faces, which changes the adjacency, and put the last index out of range.
+        mesh.indices.assign([0, 3, 2, 0, 2, 1, 0, 1, 3, 1, 2, 4])
+        with suppress_native_error_output():
+            with self.assertRaisesRegex(RuntimeError, r"Failed to refit mesh: .*index 4 at position 11 .*\[0, 4\)"):
+                mesh.refit(rebuild_topology=True)
+        # The adjacency is not rebuilt from indices that the refit rejected.
+        wp.launch(read_adjacency_kernel, len(adjacency), inputs=[mesh.id, adjacency], device="cpu")
+        np.testing.assert_array_equal(adjacency.numpy(), expected)
+
     def test_pseudonormal_callback_cache(self):
         """Invalidate cached queries when only their pseudonormal callback changes."""
         wrapper = inspect.getsource(wp.geometry.mesh_query_point_sign_normal_with_topology.func)
